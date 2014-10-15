@@ -1037,6 +1037,8 @@ src/lib/tm.c
 src/lib/tm.h
 src/lib/tokenizer.c
 src/lib/tokenizer.h
+src/lib/tpool.c
+src/lib/tpool.h
 src/lib/tqsort.c
 src/lib/tqsort.h
 src/lib/trie.c

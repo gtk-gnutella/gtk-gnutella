@@ -68,6 +68,7 @@
 #include "teq.h"
 #include "thread.h"
 #include "tm.h"
+#include "tpool.h"
 #include "tsig.h"
 #include "vmea.h"
 #include "waiter.h"
@@ -94,7 +95,7 @@ static void G_NORETURN
 usage(void)
 {
 	fprintf(stderr,
-		"Usage: %s [-hejsvwxABCDEFHIKMNOPQRSUVWX]\n"
+		"Usage: %s [-hejsvwxABCDEFHIKLMNOPQRSUVWX]\n"
 		"       [-a type] [-b size] [-c CPU]\n"
 		"       [-f count] [-n count] [-r percent] [-t ms] [-T msecs]\n"
 		"       [-z fn1,fn2...]\n"
@@ -122,6 +123,7 @@ usage(void)
 		"  -H : test thread interrupts\n"
 		"  -I : test inter-thread waiter signaling\n"
 		"  -K : test thread cancellation\n"
+		"  -L : test the thread pools\n"
 		"  -M : monitors tennis match via waiters\n"
 		"  -N : add broadcast noise during tennis session\n"
 		"  -O : test thread stack overflow\n"
@@ -2487,6 +2489,68 @@ test_interrupts(void)
 		"interrupt_acks=%d (expected 1)", interrupt_acks);
 }
 
+static void *
+pool_job(void *arg)
+{
+	int v = pointer_to_int(arg);
+	uint stid = thread_small_id();
+
+	s_message("%s(%d) starting in thread #%u: %s",
+		G_STRFUNC, v, stid, thread_id_name(stid));
+
+	thread_sleep_ms(1000);
+
+	return int_to_pointer(v + v);
+}
+
+static void
+pool_job_ack(void *result, void *arg)
+{
+	int v = pointer_to_int(arg);
+	int res = pointer_to_int(result);
+
+	s_message("%s(%d) in %s: result=%d",
+		G_STRFUNC, v, thread_name(), res);
+}
+
+static void
+test_thread_pools(void)
+{
+	tpool_t *tp, *xtp, *dtp;
+	int i;
+
+	tp = tpool_create("test", 2, 4, 2);
+
+	xtp = tpool_get("test");
+	g_assert(tp == xtp);
+	dtp = tpool_get("unknown");	/* Default pool */
+	g_assert(dtp != NULL);
+	g_assert(tp != dtp);
+
+	xtp = tpool_get("");		/* Default pool */
+	g_assert(dtp == xtp);
+
+	tpool_delete(tp, FALSE);
+	xtp = tpool_get("test");
+	g_assert(xtp == dtp);		/* Since "test" was deleted */
+
+	tp = tpool_create("test", 2, 4, 2);
+	xtp = tpool_get("test");
+	g_assert(tp == xtp);
+
+	for (i = 0; i < 2; i++) {
+		tpool_run(tp, pool_job, int_to_pointer(i));
+	}
+
+	for (i = 2; i < 7; i++) {
+		void *arg = int_to_pointer(i);
+		tpool_run_full(tp, pool_job, arg, pool_job_ack, arg);
+	}
+
+	tpool_delete(tp, TRUE);
+	tpool_close();
+}
+
 static unsigned
 get_number(const char *arg, int opt)
 {
@@ -2514,9 +2578,9 @@ main(int argc, char **argv)
 	bool inter = FALSE, forking = FALSE, aqueue = FALSE, rwlock = FALSE;
 	bool signals = FALSE, barrier = FALSE, overflow = FALSE, memory = FALSE;
 	bool stats = FALSE, teq = FALSE, cancel = FALSE, dam = FALSE, evq = FALSE;
-	bool interrupts = FALSE, qlock = FALSE;
+	bool interrupts = FALSE, qlock = FALSE, tpool = FALSE;
 	unsigned repeat = 1, play_time = 0;
-	const char options[] = "a:b:c:ef:hjn:r:st:vwxz:ABCDEFHIKMNOPQRST:UVWX";
+	const char options[] = "a:b:c:ef:hjn:r:st:vwxz:ABCDEFHIKLMNOPQRST:UVWX";
 
 	progstart(argc, argv);
 	thread_set_main(TRUE);		/* We're the main thread, we can block */
@@ -2550,6 +2614,9 @@ main(int argc, char **argv)
 			break;
 		case 'K':			/* test thread cancellation */
 			cancel = TRUE;
+			break;
+		case 'L':			/* test thread pools */
+			tpool = TRUE;
 			break;
 		case 'M':			/* monitor tennis match */
 			monitor = TRUE;
@@ -2737,6 +2804,9 @@ main(int argc, char **argv)
 
 	if (evq)
 		test_evq(repeat);
+
+	if (tpool)
+		test_thread_pools();
 
 	/*
 	 * Print final statistics.

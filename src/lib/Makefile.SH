@@ -329,6 +329,7 @@ LSRC = \
 	tmalloc.c \
 	tm.c \
 	tokenizer.c \
+	tpool.c \
 	tqsort.c \
 	trie.c \
 	trie_fmt.c \
@@ -553,6 +554,7 @@ LOBJ = \
 	tmalloc.o \
 	tm.o \
 	tokenizer.o \
+	tpool.o \
 	tqsort.o \
 	trie.o \
 	trie_fmt.o \

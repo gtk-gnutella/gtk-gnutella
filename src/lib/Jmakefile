@@ -257,6 +257,7 @@ LSRC = \
 	tmalloc.c \
 	tm.c \
 	tokenizer.c \
+	tpool.c \
 	tqsort.c \
 	trie.c \
 	trie_fmt.c \
