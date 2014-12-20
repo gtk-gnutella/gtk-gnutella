@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2008-2009, Raphael Manfredi
+ * Copyright (c) 2008-2009, 2014-2015 Raphael Manfredi
  *
  *----------------------------------------------------------------------
  * This file is part of gtk-gnutella.
@@ -28,32 +28,159 @@
  * DBM wrapper for transparent serialization / deserialization
  * of data structures and cache management.
  *
+ * This DBM wrapping layer (DBMW) sits on top of the DBMAP layer, which in
+ * turn abstracts a DB interface that can be backed by a hash table in RAM or
+ * a DBM on disk.
+ *
+ * Through DBMW, one can access serialized data structures directly, without
+ * having to manually deserialize the data.  Likewise, data structures are
+ * serialized before being written to the underlying DBMAP layer.
+ *
+ * The non-concurrent version of the access API is merely (with simplified
+ * signatures):
+ *
+ *     dbmw_read(key)        -- get data structure associated with key
+ *     dbmw_write(key, val)  -- store data structure val associated with key
+ *     dbmw_delete(key)      -- delete key
+ *     dbmw_exists(key)      -- check whether key is present
+ *
+ * There are also high-level iterators to invoke callbacks on all the items
+ * present in the database:
+ *
+ *     dbmw_foreach(cb, arg)
+ *     dbmw_foreach_remove(cbr, arg)
+ *
+ * Because deserialized values returned via dbmw_read() are directly pointing
+ * to the cached version, where they can be modified directly in-cache and
+ * written back via dbmw_write(), the API needs to be modifed for concurrency.
+ *
+ * When DBMW is marked as thread-safe, the simple dbmw_read() and dbmw_write()
+ * calls are dangerous and generate a loud warning when called, unless the
+ * database lock was obtained first thanks to:
+ *
+ *     dbmw_lock()            -- get lock on cache (exclusivity)
+ *     dbmw_unlock()          -- release lock on cache
+ *
+ * If a data is supposed to be read, possibly modified and then written back,
+ * one must use:
+ *
+ *     dbmw_read_lock(key)            -- get locked cached version of value
+ *     <read, modify value>
+ *     dbmw_write_unlock(key, val)    -- writes value, then unlock key
+ *     dbmw_write_locked(key, val)    -- writes locked value, keep it locked
+ *     dbmw_delete_unlock(key)        -- delete key, then unlock it
+ *
+ * To simply read the (cached) data, making sure they remain consistent whilst
+ * we peruse them, use:
+ *
+ *     dbmw_read_lock(key)            -- get locked cached version of value
+ *     <read, DO NOT modify value>
+ *     dbmw_key_unlock(key)           -- unlock the key, no write
+ *
+ * To simplify code that knows it will read the value and never write it back,
+ * one can use:
+ *
+ *     dbmw_read_private(key)         -- get thread-private version of value
+ *
+ * That value will be automatically reclaimed the next time a private read
+ * is made (even for the same key, since then we get the most up-to-date copy
+ * of the value) or when the DBMW layer is destroyed.  Attempting to issue a
+ * dbmw_write() on that value will be trapped and cause a fatal error when
+ * the DBMW layer is flagged for thread-safety.
+ *
+ * Using dbmw_read_private() avoids having to lock the cache and does not
+ * require (nor expects) a call to dbmw_key_unlock() later.
+ *
+ * To prevent mistakes, a CRC32 of the serialized cached value is computed and
+ * checked each time the data is accessed to make sure it has not been
+ * accidentally tampered with (e.g. by getting a read-locked value, unlocking
+ * it and then modifying it in-place).  This is only done when the DBMW layer
+ * was flagged for thread-safety.
+ *
  * @author Raphael Manfredi
- * @date 2008-2009
+ * @date 2008-2009, 2014-2015
  */
 
 #include "common.h"
 
+/*
+ * Debugging options.
+ */
+
+/**
+ * When DBMW_CRC32_FRAMES is set, the stackframe used to compute the CRC32 of
+ * the cached entry is preserved.
+ *
+ * This lets us provide additional context when a "stale value" is detected,
+ * namely a cached entry that has been altered from userland outside of lock
+ * protection boundaries.
+ */
+#if 0
+#define DBMW_CRC32_FRAMES
+#endif
+
 #include "dbmw.h"
 
+#include "atomic.h"
 #include "bstr.h"
+#include "crc.h"
 #include "dbmap.h"
 #include "debug.h"
+#include "hashing.h"
 #include "hashlist.h"
+#include "log.h"
 #include "map.h"
 #include "misc.h"				/* For english_strerror() */
+#include "mutex.h"
 #include "pmsg.h"
+#include "pow2.h"
 #include "pslist.h"
+#include "rwlock.h"
+#include "spinlock.h"
 #include "stacktrace.h"
 #include "stringify.h"
+#include "thread.h"
+#include "usrlock.h"
 #include "walloc.h"
+#include "xmalloc.h"
 #include "zalloc.h"
 
 #include "override.h"			/* Must be the last header included */
 
 #define DBMW_CACHE	128			/**< Default amount of items to cache */
+#define DBMW_CRC32	0xffffffff	/**< Initial CRC32 value */
 
-enum dbmw_magic { DBMW_MAGIC = 0x28e7e7d2U };
+enum dbmw_magic          { DBMW_MAGIC = 0x28e7e7d2 };
+enum dbmw_threaded_magic { DBMW_THREADED_MAGIC = 0x2eea5355 };
+
+/**
+ * Thread-private returned values.
+ *
+ * These are the result of dbmw_read_private() calls and are meant to be lazily
+ * collected at the next call from the same thread.
+ */
+struct dbmw_returns {
+	void *data;					/**< Value data */
+	size_t len;					/**< Length of data */
+};
+
+/**
+ * Thread-safe extensions to the DBM wrapper.
+ */
+struct dbmw_threaded {
+	enum dbmw_threaded_magic magic;
+	pmsg_t *mb;					/**< Message block used for CRC32 computation */
+	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
+	mutex_t lock;				/**< DBMW object lock */
+	struct dbmw_returns *ret;	/**< Array of per-thread returned values */
+};
+
+static inline void
+dbmw_threaded_check(const struct dbmw_threaded *dmt)
+{
+	g_assert(dmt != NULL);
+	g_assert(DBMW_THREADED_MAGIC == dmt->magic);
+}
 
 /**
  * Our DBM wrapper.
@@ -66,10 +193,11 @@ struct dbmw {
 	bstr_t *bs;					/**< Binary stream used for deserialization */
 	hash_list_t *keys;			/**< LRU list of keys cached */
 	map_t *values;				/**< Map of values cached */
-	uint64 r_access;			/**< Number of read accesses */
-	uint64 w_access;			/**< Number of write accesses */
-	uint64 r_hits;				/**< Number of read cache hits */
-	uint64 w_hits;				/**< Number of write cache hits */
+	AU64(r_access);				/**< Number of read accesses */
+	AU64(w_access);				/**< Number of write accesses */
+	AU64(r_hits);				/**< Number of read cache hits */
+	AU64(w_hits);				/**< Number of write cache hits */
+	AU64(lost_flush);			/**< Lost values due to errors during flushes */
 	size_t key_size;			/**< Size of keys (constant or maximum) */
 	dbmap_keylen_t key_len;		/**< Optional, computes actual key length */
 	size_t value_size;			/**< Maximum size of values (structure) */
@@ -81,6 +209,7 @@ struct dbmw {
 	dbmw_free_t valfree;		/**< Free routine for deserialized values */
 	const dbg_config_t *dbg;	/**< Optional debugging */
 	dbg_config_t *dbmap_dbg;	/**< Object created for DBMAP debugging */
+	struct dbmw_threaded *mt;	/**< Multi-threaded extension */
 	int error;					/**< Last errno value */
 	unsigned ioerr:1;			/**< Had I/O error */
 	unsigned count_needs_sync:1;/**< Whether we need to sync to get count */
@@ -95,7 +224,164 @@ dbmw_check(const dbmw_t *dw)
 }
 
 /**
- * A cached entry (deserialized value).
+ * Lock the DBMW object, if flagged thread-safe.
+ */
+#define DBMW_LOCK(d) G_STMT_START {			\
+	if ((d)->mt != NULL) {					\
+		dbmw_threaded_check((d)->mt);		\
+		mutex_lock(&(d)->mt->lock);			\
+	}										\
+} G_STMT_END
+
+/**
+ * Unlock the DBMW object, if flagged thread-safe.
+ */
+#define DBMW_UNLOCK(d) G_STMT_START {		\
+	if ((d)->mt != NULL) {					\
+		dbmw_threaded_check((d)->mt);		\
+		mutex_unlock(&(d)->mt->lock);		\
+	}										\
+} G_STMT_END
+
+/**
+ * Assert that the DBMW object is locked if flagged thread-safe.
+ */
+#define assert_dbmw_is_locked(d) G_STMT_START {		\
+	if ((d)->mt != NULL) {							\
+		dbmw_threaded_check((d)->mt);				\
+		assert_mutex_is_owned(&(d)->mt->lock);		\
+	}												\
+} G_STMT_END
+
+/**
+ * Read-lock the cache, if DBMW was flagged thread-safe.
+ */
+#define DBMW_READ_LOCK(d) G_STMT_START {	\
+	if ((d)->mt != NULL) {					\
+		dbmw_threaded_check((d)->mt);		\
+		rwlock_rlock(&(d)->mt->cache_lock);	\
+	}										\
+} G_STMT_END
+
+/**
+ * Read-unlock the cache, if DBMW was flagged thread-safe.
+ */
+#define DBMW_READ_UNLOCK(d) G_STMT_START {		\
+	if ((d)->mt != NULL) {						\
+		dbmw_threaded_check((d)->mt);			\
+		rwlock_runlock(&(d)->mt->cache_lock);	\
+	}											\
+} G_STMT_END
+
+/**
+ * Write-lock the cache, if DBMW was flagged thread-safe.
+ */
+#define DBMW_WRITE_LOCK(d) G_STMT_START {	\
+	if ((d)->mt != NULL) {					\
+		dbmw_threaded_check((d)->mt);		\
+		rwlock_wlock(&(d)->mt->cache_lock);	\
+	}										\
+} G_STMT_END
+
+/**
+ * Write-unlock the cache, if DBMW was flagged thread-safe.
+ */
+#define DBMW_WRITE_UNLOCK(d) G_STMT_START {		\
+	if ((d)->mt != NULL) {						\
+		dbmw_threaded_check((d)->mt);			\
+		rwlock_wunlock(&(d)->mt->cache_lock);	\
+	}											\
+} G_STMT_END
+
+/**
+ * Lock the read or write cache lock, if DBMW was flagged thread-safe.
+ */
+#define DBMW_RW_LOCK(d,wr) G_STMT_START {		\
+	if ((d)->mt != NULL) {						\
+		dbmw_threaded_check((d)->mt);			\
+		if (wr)									\
+			rwlock_wlock(&(d)->mt->cache_lock);	\
+		else									\
+			rwlock_rlock(&(d)->mt->cache_lock);	\
+	}											\
+} G_STMT_END
+
+/**
+ * Unlock the read or write cache lock, if DBMW was flagged thread-safe.
+ */
+#define DBMW_RW_UNLOCK(d,wr) G_STMT_START {			\
+	if ((d)->mt != NULL) {							\
+		dbmw_threaded_check((d)->mt);				\
+		if (wr)										\
+			rwlock_wunlock(&(d)->mt->cache_lock);	\
+		else										\
+			rwlock_runlock(&(d)->mt->cache_lock);	\
+	}												\
+} G_STMT_END
+
+/**
+ * Try to upgrade the read-lock into a write-lock, when DBMW is thread-safe.
+ *
+ * @return TRUE if lock was upgraded, or we're not running in thread-safe mode.
+ */
+static inline bool
+DBMW_UPGRADE_LOCK_TRY(dbmw_t *dw)
+{
+	if (dw->mt != NULL) {
+		dbmw_threaded_check(dw->mt);
+		return rwlock_upgrade(&dw->mt->cache_lock);
+	}
+
+	return TRUE;
+}
+
+/**
+ * Downgrade a write-lock into a read-lock, when DBMW is thread-safe.
+ */
+static inline void
+DBMW_DOWNGRADE_LOCK(dbmw_t *dw)
+{
+	if (dw->mt != NULL) {
+		dbmw_threaded_check(dw->mt);
+		rwlock_downgrade(&dw->mt->cache_lock);
+	}
+}
+
+/**
+ * Is the DBMW write-locked?
+ *
+ * @return TRUE if the write-lock is held, or if we're not running in
+ * thread-safe mode.
+ */
+static inline bool
+DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
+{
+	if (dw->mt != NULL) {
+		dbmw_threaded_check(dw->mt);
+		return rwlock_is_owned(&dw->mt->cache_lock);
+	}
+
+	return TRUE;
+}
+
+/**
+ * Assert that the cache lock is owned, when DBMW was flagged thread-safe.
+ */
+#define dbmw_assert_is_locked(d) G_STMT_START {			\
+	if ((d)->mt != NULL) {								\
+		dbmw_threaded_check((d)->mt);					\
+		assert_rwlock_is_owned(&(d)->mt->cache_lock);	\
+	}													\
+} G_STMT_END
+
+/**
+ * A cached entry (deserialized value). 
+ *
+ * For compaction reason, we use a 32-bit value to store the length of the
+ * data, not a size_t because we know we will never handle values that are
+ * larger than 2^32 bytes through a DB that can be backed by SDBM.  This lets
+ * us nicely align the cached structure on both 32 and 64-bit architectures
+ * without wasting trailing bytes for padding.
  *
  * A clean item found in the DB has dirty=FALSE, absent=FALSE.
  * A dirty item (new or modified) has dirty=TRUE, absent=FALSE.
@@ -103,13 +389,94 @@ dbmw_check(const dbmw_t *dw)
  * A deleted item has dirty=TRUE, absent=TRUE.
  */
 struct cached {
-	void *data;					/**< Value data */
-	size_t len;					/**< Length of data */
-	unsigned dirty:1;			/**< Whether entry is dirty */
-	unsigned absent:1;			/**< Whether entry is absent from database */
-	unsigned traversed:1;		/**< Whether entry was traversed by iteration */
-	unsigned removable:1;		/**< Entry must be removed after iteration? */
+	void *data;				/**< Value data */
+	uint32 len;				/**< Length of data */
+	/* Next uint32 is a bit field */
+	uint32 dirty:1;			/**< Whether entry is dirty */
+	uint32 absent:1;		/**< Whether entry is absent from database */
+	uint32 traversed:1;		/**< Whether entry was traversed by iteration */
+	uint32 skipped:1;		/**< Whether entry was skipped by iteration */
+	uint32 removable:1;		/**< Entry must be removed after iteration? */
+	uint32 mt:1;			/**< Has multi-threaded extension */
 };
+
+/**
+ * A cached entry (deserialized value) for multi-threaded DBMW access.
+ *
+ * Structures of this form always have cached.mt = TRUE but are mostly
+ * given as "struct cached".
+ *
+ * There is no per-entry lock: we instead use an array of spinlocks indexed
+ * by a hash of the structure address to avoid bloat on each cached entry.
+ */
+struct cached_threaded {
+	struct cached cached;		/**< The common part */
+#ifdef DBMW_CRC32_FRAMES
+	const struct stackatom *cf;	/**< Call frame at CRC32 computation time */
+#endif
+	usrlock_t *ulock;			/**< User lock to control the entry */
+	uint32 crc32;				/**< The CRC32 of the serialized form */
+	uint32 last_bad_crc32;		/**< Last bad reported CRC32 */
+	time_t ctime;				/**< CRC32 computation time */
+};
+
+/**
+ * To avoid embedding a spinlock in each cached_threaded structure and
+ * at the same time avoid too much lock contention between separate entries,
+ * we use an array of spinlocks to create the critical sections.
+ *
+ * The actual spinlock to use is obtained by hashing the structure pointer and
+ * then indexing within the array.
+ */
+static spinlock_t dbmw_cached_locks[] = {
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 4 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 8 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 12 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 16 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 20 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 24 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 28 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 32 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 36 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 40 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 44 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 48 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 52 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 56 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 60 */
+	SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT, SPINLOCK_INIT,	/* 64 */
+};
+
+#define DBMW_CACHED_HASH_MASK	(N_ITEMS(dbmw_cached_locks) - 1)
+
+/**
+ * Get spinlock to use based on the cached entry address.
+ */
+static inline spinlock_t *
+dbmw_get_cached_lock(const struct cached_threaded * const ct)
+{
+	STATIC_ASSERT(IS_POWER_OF_2(DBMW_CACHED_HASH_MASK + 1));
+
+	return &dbmw_cached_locks[pointer_hash_fast(ct) & DBMW_CACHED_HASH_MASK];
+}
+
+#define CACHED_LOCK(x)			spinlock(dbmw_get_cached_lock(x))
+#define CACHED_UNLOCK(x)		spinunlock(dbmw_get_cached_lock(x))
+#define CACHED_IS_LOCKED(x)		spinlock_is_held(dbmw_get_cached_lock(x))
+
+/**
+ * Cast a "struct cached *" to a "struct cached_threaded *" structure.
+ *
+ * @return NULL if the structure was not a multi-threaded version.
+ */
+static inline struct cached_threaded *
+dbmw_cast_to_cached_threaded(const struct cached *c)
+{
+	if (!c->mt)
+		return NULL;
+
+	return (struct cached_threaded *) c;
+}
 
 /**
  * Computes key length.
@@ -132,6 +499,8 @@ dbmw_keylen(const dbmw_t *dw, const void *key)
 bool
 dbmw_has_ioerr(const dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	return dw->ioerr;
 }
 
@@ -141,6 +510,8 @@ dbmw_has_ioerr(const dbmw_t *dw)
 const char *
 dbmw_strerror(const dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	return english_strerror(dw->error);
 }
 
@@ -150,6 +521,8 @@ dbmw_strerror(const dbmw_t *dw)
 enum dbmap_type
 dbmw_map_type(const dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	return dbmap_type(dw->dm);
 }
 
@@ -159,6 +532,8 @@ dbmw_map_type(const dbmw_t *dw)
 const char *
 dbmw_name(const dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	return dw->name;
 }
 
@@ -168,6 +543,12 @@ dbmw_name(const dbmw_t *dw)
 size_t
 dbmw_count(dbmw_t *dw)
 {
+	size_t count;
+
+	dbmw_check(dw);
+
+	DBMW_READ_LOCK(dw);
+
 	/*
 	 * Must write pending new items first and delete removed items to allow
 	 * proper count in the underlying map.
@@ -176,7 +557,11 @@ dbmw_count(dbmw_t *dw)
 	if (dw->count_needs_sync)
 		dbmw_sync(dw, DBMW_SYNC_CACHE);
 
-	return dbmap_count(dw->dm) + dw->cached;
+	count = dbmap_count(dw->dm) + dw->cached;
+
+	DBMW_READ_UNLOCK(dw);
+
+	return count;
 }
 
 /**
@@ -207,10 +592,10 @@ dbmw_create(dbmap_t *dm, const char *name,
 {
 	dbmw_t *dw;
 
-	g_assert(pack == NULL || value_size);
+	g_assert(pack == NULL || value_size != 0);
 	g_assert((pack != NULL) == (unpack != NULL));
 	g_assert(valfree == NULL || unpack != NULL);
-	g_assert(dm);
+	g_assert(dm != NULL);
 
 	WALLOC0(dw);
 	dw->magic = DBMW_MAGIC;
@@ -259,7 +644,7 @@ dbmw_create(dbmap_t *dm, const char *name,
 	 * whether serialization stays within the imposed boundaries.
 	 */
 
-	if (dw->pack) {
+	if (dw->pack != NULL) {
 		dw->bs = bstr_create();
 		dw->mb = pmsg_new(PMSG_P_DATA, NULL, dw->value_data_size + 1);
 	}
@@ -292,50 +677,367 @@ dbmw_create(dbmap_t *dm, const char *name,
 }
 
 /**
- * Write back cached value to disk.
- * @return TRUE on success
+ * Mark the DBMW wrapper as thread-safe.
+ *
+ * This means one can then safely share the DBMW wrapper object between threads
+ * and keep the underlying database consistent.
+ */
+void
+dbmw_thread_safe(dbmw_t *dw)
+{
+	struct dbmw_threaded *mt;
+
+	dbmw_check(dw);
+
+	if G_UNLIKELY(dw->mt != NULL) {
+		s_carp("%s(): spurious call ignored", G_STRFUNC);
+		return;
+	}
+
+	g_assert_log(0 == map_count(dw->values),
+		"%s(): must be called before being used (cache count is %zu)",
+		G_STRFUNC, map_count(dw->values));
+
+	WALLOC0(dw->mt);
+	mt = dw->mt;
+	mt->magic = DBMW_THREADED_MAGIC;
+	if (dw->pack != NULL)
+		mt->mb = pmsg_new(PMSG_P_DATA, NULL, dw->value_data_size + 1);
+	rwlock_init(&mt->cache_lock);
+	mutex_init(&mt->lock);
+}
+
+/**
+ * Grab the cache write-lock to perform updates atomically.
+ *
+ * It is possible to lock the database several times as long as each locking
+ * is paired with a corresponding unlocking in the execution flow.
+ *
+ * The DBMW layer must have been marked thread-safe already.
+ */
+void
+dbmw_lock(dbmw_t *dw)
+{
+	dbmw_check(dw);
+	g_assert_log(dw->mt != NULL,
+		"%s(): DBMW \"%s\" not marked thread-safe", G_STRFUNC, dw->name);
+
+	DBMW_WRITE_LOCK(dw);
+}
+
+/**
+ * Release the cache write-lock.
+ *
+ * The DBMW layer must have been marked thread-safe already and locked by
+ * the calling thread.
+ */
+void
+dbmw_unlock(dbmw_t *dw)
+{
+	dbmw_check(dw);
+	g_assert_log(dw->mt != NULL,
+		"%s(): DBMW \"%s\" not marked thread-safe", G_STRFUNC, dw->name);
+
+	DBMW_WRITE_UNLOCK(dw);
+}
+
+/**
+ * Report that the computed CRC32 for the cached entry is bad.
+ *
+ * @param dw		the DBMW object to which the cached entry belongs
+ * @param key		the key in the database for which we have a cached entry
+ * @param ct		the cached (threaded) entry with known CRC32
+ * @param crc32		the computed CRC32 that is mismatching with the known one
+ * @param caller	the name of the calling routine we want to log
+ */
+void
+dbmw_report_bad_crc32(const dbmw_t *dw, const void *key,
+	struct cached_threaded *ct, uint32 crc32, const char *caller)
+{
+	bool first = ct->crc32 == ct->last_bad_crc32;
+
+	g_assert(CACHED_IS_LOCKED(ct));
+
+	ct->last_bad_crc32 = crc32;
+
+	/* Don't s_carp() as this is asynchronous wrt data change */
+	s_critical("%s(): DBMW \"%s\" concurrent %sdata tampering "
+		"detected for cached entry %p in last %s, CRC32=0x%x",
+		caller, dw->name, first ? "" : "additional ", ct,
+		compact_time(delta_time(tm_time(), ct->ctime)), crc32);
+
+#ifdef DBMW_CRC32_FRAMES
+	s_warning("%s(): CRC32 computed from:", caller);
+	stacktrace_atom_decorate(stderr, ct->cf,
+		STACKTRACE_F_ORIGIN | STACKTRACE_F_SOURCE);
+#endif	/* DBMW_CRC32_FRAMES */
+
+	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ALL)) {
+		struct cached *entry = &ct->cached;
+		dbg_ds_log(dw->dbg, dw, "%s(): %s key=%s "
+			"(CRC32=0x%x, expected 0x%x, computed %s ago)",
+			caller, entry->dirty ? "dirty" : "clean",
+			dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+			crc32, ct->crc32,
+			compact_time(delta_time(tm_time(), ct->ctime)));
+	}
+}
+
+/**
+ * Lock cached entry from userland.
+ *
+ * @attention
+ * We must hold at least the read lock on the DBMW cache.  If we are holding
+ * the write lock, the cache must be in a consistent state because the write
+ * lock will be released if we have to wait for the user lock on the entry.
+ *
+ * @param dw		the DBMW object
+ * @param c			the (multi-threaded) cached entry to lock
+ * @param wlocked	whether the DBMW object is write-locked already
+ */
+static void
+dbmw_entry_lock(const dbmw_t *dw, struct cached *c, bool wlocked)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	dbmw_threaded_check(dw->mt);
+	g_assert(rwlock_is_used(&dw->mt->cache_lock));	/* At least read-locked */
+	g_assert(ct != NULL);							/* Is multi-threaded */
+	g_assert(!wlocked || rwlock_is_owned(&dw->mt->cache_lock));
+
+	/*
+	 * The user lock protecting the cached entry is created atomically
+	 * if not already present.
+	 *
+	 * We use recursive locks to allow a user thread to freely call routines
+	 * that will request a lock on the record without having to bother whether
+	 * it already owns the lock.  The purpose of the user lock is to grant
+	 * the thread exclusive access (i.e. provides the mutex semantics).  This
+	 * naturally requires that the thread properly unlocks each lock it takes.
+	 */
+
+	switch (usrlock_recursive_create_lock(&ct->ulock)) {
+	case USRLOCK_OK:
+		break;
+	case USRLOCK_DEADLOCK:
+		/*
+		 * This is a deadlock among all the held user locks that would happen
+		 * if we were to call usrlock_wait(), based on the user locks that
+		 * this thread already owns.
+		 */
+		s_error("%s(): deadlock condition detected", G_STRFUNC);
+	case USRLOCK_WAIT:
+		/*
+		 * Before waiting on the user lock, we need to release all the locks
+		 * we are holding and we will grab them again afterwards.
+		 * This routine must therefore be called with a consistent DBMW cache
+		 * and not in the middle of an update operation.
+		 *
+		 * NOTA BENE: we cannot create deadlocks here by releasing our lock,
+		 * waiting for the user lock, and grabbing our lock again because
+		 * low-level locks and user locks are not in the same "space".  All
+		 * user locks are long-lasting and when we wait for a user lock we
+		 * are not holding any low-level lock.
+		 */
+
+		DBMW_RW_UNLOCK(dw, wlocked);
+
+		/* The r/w lock must be the only lock we had upon entry */
+		thread_assert_no_locks(G_STRFUNC);
+
+		usrlock_wait();			/* Wait for the lock */
+
+		/*
+		 * Now that we got the user lock on the cached entry, regrab the cache
+		 * lock we had upon entry.
+		 */
+
+		DBMW_RW_LOCK(dw, wlocked);
+		break;
+	}
+}
+
+/**
+ * Unlock cached entry (userland lock).
+ */
+static void
+dbmw_entry_unlock(const dbmw_t *dw, struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	dbmw_threaded_check(dw->mt);
+	g_assert(rwlock_is_used(&dw->mt->cache_lock));	/* At least read-locked */
+	g_assert(ct != NULL);
+
+	usrlock_unlock(ct->ulock);
+}
+
+/**
+ * Unlock cached entry (userland lock), if locked by thread.
+ */
+static void
+dbmw_entry_unlock_if_needed(const dbmw_t *dw, struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	dbmw_threaded_check(dw->mt);
+	g_assert(rwlock_is_used(&dw->mt->cache_lock));	/* At least read-locked */
+	g_assert(ct != NULL);
+
+	if (ct->ulock != NULL && usrlock_is_owned(ct->ulock))
+		usrlock_unlock(ct->ulock);
+}
+
+/**
+ * Check whether cached entry is locked from userland.
  */
 static bool
-write_back(dbmw_t *dw, const void *key, struct cached *value)
+dbmw_entry_is_user_locked(const struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	if (ct != NULL && ct->ulock != NULL)
+		return usrlock_is_held(ct->ulock);
+
+	return FALSE;
+}
+
+/**
+ * Serialize value if necessary.
+ *
+ * On entry, the DBMW object must be locked to guarantee exclusive access
+ * on the serialization buffer.
+ *
+ * @param dw		the DBMW object
+ * @param mb		the message block to use for serialization
+ * @param entry		the cached entry holding the value
+ * @param dptr		datum pointer to update with serialized value
+ * @param caller	calling routine, for error logging
+ *
+ * @return TRUE if OK and ``dptr'' was properly updated.
+ */
+static bool
+dbmw_serialize(const dbmw_t *dw, pmsg_t *mb, const struct cached *entry,
+	dbmap_datum_t *dptr, const char *caller)
+{
+	dbmw_check(dw);
+	assert_dbmw_is_locked(dw);
+	g_assert(entry != NULL);
+	g_assert(dptr != NULL);
+
+	/*
+	 * Serialize value into our reused message block if a
+	 * serialization routine was provided.
+	 */
+
+	if (dw->pack != NULL) {
+		pmsg_reset(mb);
+		(*dw->pack)(mb, entry->data);
+
+		dptr->data = deconstify_pointer(pmsg_start(mb));
+		dptr->len  = pmsg_size(mb);
+
+		/*
+		 * We allocated the message block one byte larger than the
+		 * maximum size, in order to detect unexpected serialization
+		 * overflows.
+		 */
+
+		if G_UNLIKELY(dptr->len > dw->value_data_size) {
+			/* Don't s_carp() as this is asynchronous wrt data change */
+			s_critical("%s(): DBMW \"%s\" serialization overflow in %s()",
+					caller, dw->name, stacktrace_function_name(dw->pack));
+			return FALSE;
+		}
+	} else {
+		dptr->data = entry->data;
+		dptr->len = entry->len;
+	}
+
+	return TRUE;
+}
+
+/**
+ * Write back cached value to disk.
+ *
+ * @return 0 on success, an error code otherwise: EIO on I/O error, EBUSY if
+ * the entry is locked and cannot be flushed, ERANGE on serialization error,
+ * EFAULT on other errors from the DBMAP layer, ESTALE for corrupted data.
+ */
+static int
+dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value)
 {
 	dbmap_datum_t dval;
+	int status = 0;
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(value);
 	bool ok;
 
-	g_assert(value->dirty);
+	/*
+	 * This routine does not require that the cache be write-locked.
+	 *
+	 * If the DBMW layer runs in multi-threaded mode, the flushed entry will
+	 * be an extended cached_threaded version which will be locked before
+	 * being flushed and having its dirty flag modified.
+	 */
+
+	g_soft_assert(value->dirty);
+
+	/*
+	 * Need to lock the cache entry if it's a thread-protected one since
+	 * we're going to update the CRC32 value and we need exclusive access
+	 * to the data between the time it is serialized up to the time it
+	 * is being verified.
+	 *
+	 * Moreoever, we want to avoid flushing to disk data that would be
+	 * in the process of being modified possibly by another thread, since
+	 * it could result in flushing inconsistent entries.
+	 */
+
+	if (ct != NULL) {
+		if (ct->ulock != NULL && usrlock_is_held(ct->ulock))
+			return EBUSY;		/* Cannot flush, item is being modified */
+		CACHED_LOCK(ct);
+	}
+
+	/*
+	 * Enter critical section to:
+	 * - ensure exclusive access to dw->mb, if needed
+	 * - update the necessary dw fields.
+	 *
+	 * It will last until we are done with writing to the DBMAP.
+	 */
+
+	DBMW_LOCK(dw);
 
 	if (value->absent) {
 		/* Key not present, value is null item */
 		dval.data = NULL;
 		dval.len = 0;
 	} else {
+		if (!dbmw_serialize(dw, dw->mb, value, &dval, G_STRFUNC)) {
+			DBMW_UNLOCK(dw);
+			if (ct != NULL)
+				CACHED_UNLOCK(ct);
+			return ERANGE;			/* Serialization too large */
+		}
+
 		/*
-		 * Serialize value into our reused message block if a
-		 * serialization routine was provided.
+		 * If the cached entry is flagged thread-safe, verify its CRC32
+		 * to make sure it has not been tampered with.
+		 *
+		 * If the data has been tampered with, we do not flush it to
+		 * the disk to avoid corrupting the database.
 		 */
 
-		if (dw->pack) {
-			pmsg_reset(dw->mb);
-			(*dw->pack)(dw->mb, value->data);
+		if (ct != NULL) {
+			uint32 crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
 
-			dval.data = deconstify_pointer(pmsg_start(dw->mb));
-			dval.len = pmsg_size(dw->mb);
-
-			/*
-			 * We allocated the message block one byte larger than the
-			 * maximum size, in order to detect unexpected serialization
-			 * overflows.
-			 */
-
-			if (dval.len > dw->value_data_size) {
-				/* Don't s_carp() as this is asynchronous wrt data change */
-				s_critical("DBMW \"%s\" serialization overflow in %s() "
-					"whilst flushing dirty entry",
-					dw->name, stacktrace_function_name(dw->pack));
-				return FALSE;
+			if G_UNLIKELY(crc32 != ct->crc32) {
+				DBMW_UNLOCK(dw);
+				dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
+				CACHED_UNLOCK(ct);
+				return ESTALE;		/* Don't flush corrupted data */
 			}
-		} else {
-			dval.data = value->data;
-			dval.len = value->len;
 		}
 	}
 
@@ -352,7 +1054,7 @@ write_back(dbmw_t *dw, const void *key, struct cached *value)
 	) {
 		dbg_ds_log(dw->dbg, dw, "%s: %s dirty value (%zu byte%s) key=%s",
 			G_STRFUNC, value->absent ? "deleting" : "flushing",
-			PLURAL(dval.len),
+			dval.len, plural(dval.len),
 			dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 	}
 
@@ -361,6 +1063,7 @@ write_back(dbmw_t *dw, const void *key, struct cached *value)
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
 
 	if (ok) {
+		/* Note: record is still locked, if multi-treaded */
 		value->dirty = FALSE;
 	} else if (dbmap_has_ioerr(dw->dm)) {
 		dw->ioerr = TRUE;
@@ -368,13 +1071,20 @@ write_back(dbmw_t *dw, const void *key, struct cached *value)
 		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
 			dbmap_strerror(dw->dm));
+		status = EIO;
 	} else {
 		s_warning("DBMW \"%s\" error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
 			dbmap_strerror(dw->dm));
+		status = EFAULT;
 	}
 
-	return ok;
+	DBMW_UNLOCK(dw);
+
+	if (ct != NULL)
+		CACHED_UNLOCK(ct);
+
+	return status;
 }
 
 /**
@@ -389,16 +1099,77 @@ write_back(dbmw_t *dw, const void *key, struct cached *value)
  * is not freed and can be reused.
  */
 static void
-free_value(const dbmw_t *dw, struct cached *cv, bool reclaim)
+dbmw_free_value(const dbmw_t *dw, struct cached *cv, bool reclaim)
 {
+	dbmw_assert_is_locked(dw);
+
 	if (cv->len) {
-		if (dw->valfree)
+		if (dw->valfree != NULL)
 			(*dw->valfree)(cv->data, cv->len);
 		if (reclaim) {
 			wfree(cv->data, cv->len);
 			cv->len = 0;
 			cv->data = NULL;
 		}
+	}
+}
+
+/**
+ * Allocate a polymorphic "struct cached" entry.
+ */
+static struct cached *
+dbmw_alloc_cached(bool threaded)
+{
+	struct cached *c;
+
+	if (threaded) {
+		struct cached_threaded *ct;
+
+		WALLOC0(ct);
+		c = &ct->cached;
+		c->mt = TRUE;
+	} else {
+		WALLOC0(c);
+	}
+
+	return c;
+}
+
+/**
+ * Free the polymorphic "struct cached" entry.
+ */
+static void
+dbmw_free_cached(struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	if (NULL == ct) {
+		WFREE(c);
+	} else {
+		WFREE(ct);
+	}
+}
+
+/**
+ * Invoked when we detect a flush error for a dirty value.
+ *
+ * @param dw		the DBMW object
+ * @param error		the error code reported by dbmw_write_back()
+ * @param is_lost	whether a data loss will occur
+ * @param caller	name of the routine calling us
+ */
+static void
+dbmw_flush_error(dbmw_t *dw, int error, bool is_lost, const char *caller)
+{
+	if (is_lost)
+		AU64_INC(&dw->lost_flush);
+
+	if (is_lost) {
+		s_critical("%s(): DBMW \"%s\" lost dirty value on bad flush: %s (%s)",
+			caller, dw->name, symbolic_errno(error), g_strerror(error));
+	} else {
+		s_warning("%s(): DBMW \"%s\" unable to flush value: %s (%s)",
+			caller, dw->name, symbolic_errno(error), g_strerror(error));
 	}
 }
 
@@ -410,18 +1181,32 @@ free_value(const dbmw_t *dw, struct cached *cv, bool reclaim)
  * indeed cached, NULL otherwise.
  */
 static struct cached *
-remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
+dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 {
 	struct cached *old;
 	void *old_key;
 	bool found;
+
+	dbmw_assert_is_locked(dw);
 
 	found = map_lookup_extended(dw->values, key, &old_key, (void *) &old);
 
 	if (!found)
 		return NULL;
 
+	/*
+	 * We cannot remove a user-locked entry: the thread that got the lock
+	 * expects full exclusive access to the value referenced by that entry
+	 * and we cannot flush it (it's in the process of being modified, possibly)
+	 * nor dispose of it (that would create memory corruption as the locking
+	 * thread updates the memory).
+	 *
+	 * Because we own the write-lock on the cache, no user can come in and lock
+	 * the entry, until we release the write-lock, hence we are protected.
+	 */
+
 	g_assert(old != NULL);
+	g_assert(!dbmw_entry_is_user_locked(old));
 
 	if (dbg_ds_debugging(dw->dbg, 3, DBG_DSF_CACHING)) {
 		dbg_ds_log(dw->dbg, dw, "%s: %s key=%s (%s)",
@@ -430,8 +1215,12 @@ remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 			flush ? "flushing" : " discarding");
 	}
 
-	if (old->dirty && flush)
-		write_back(dw, key, old);
+	if (old->dirty && flush) {
+		int error = dbmw_write_back(dw, key, old);
+
+		if G_UNLIKELY(error != 0)
+			dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
+	}
 
 	hash_list_remove(dw->keys, key);
 	map_remove(dw->values, key);
@@ -444,10 +1233,103 @@ remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 	 * Dispose of the cache structure.
 	 */
 
-	free_value(dw, old, TRUE);
-	WFREE(old);
+	dbmw_free_value(dw, old, TRUE);
+	dbmw_free_cached(old);
 
 	return NULL;
+}
+
+/**
+ * Compute the CRC32 of the data held in the cached entry (which is locked).
+ */
+static uint32
+dbmw_cached_crc32(const dbmw_t *dw, const struct cached *entry)
+{
+	dbmap_datum_t dval;
+	uint32 crc32;
+
+	dbmw_threaded_check(dw->mt);
+	g_assert(entry->mt);
+
+	DBMW_LOCK(dw);		/* Get exclusive access on the message block */
+
+	if (!dbmw_serialize(dw, dw->mt->mb, entry, &dval, G_STRFUNC)) {
+		/* Will compute CRC32 of the expanded data only */
+		dval.data = entry->data;
+		dval.len = entry->len;
+	}
+
+	crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
+
+	DBMW_UNLOCK(dw);
+
+	return crc32;
+}
+
+/**
+ * Compute the CRC32 of the cached entry when running multi-threaded.
+ */
+static void
+dbmw_update_crc32_entry(const dbmw_t *dw, const struct cached *entry)
+{
+	if (dw->mt != NULL) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+		g_assert(ct != NULL);		/* Entry is really a cached_threaded */
+
+		CACHED_LOCK(ct);
+
+		ct->crc32 = ct->last_bad_crc32 = dbmw_cached_crc32(dw, entry);
+		ct->ctime = tm_time();
+
+#ifdef DBMW_CRC32_FRAMES
+		{
+			struct stacktrace t;
+
+			stacktrace_get_offset(&t, 1);	/* Remove ourselves from trace */
+			ct->cf = stacktrace_get_atom(&t);
+		}
+#endif	/* DBMW_CRC32_FRAMES */
+
+		CACHED_UNLOCK(ct);
+	}
+}
+
+/**
+ * Verify the CRC32 of the cached entry when running multi-threaded.
+ *
+ * @param dw		the DBMW object
+ * @param key		the key for which we're checking the value (logging purpose)
+ * @param entry		the cached entry we wish to check
+ * @param locked	whether cached entry is already locked
+ */
+static void
+dbmw_verify_crc32_entry(const dbmw_t *dw,
+	const void *key, const struct cached *entry, bool locked)
+{
+	if (dw->mt != NULL) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+		uint32 crc32;
+
+		g_assert(ct != NULL);
+
+		if (!locked)
+			CACHED_LOCK(ct);
+
+		if G_UNLIKELY(entry->absent) {
+			if (!locked)
+				CACHED_UNLOCK(ct);
+			return;
+		}
+
+		crc32 = dbmw_cached_crc32(dw, entry);
+
+		if G_UNLIKELY(ct->crc32 != crc32 && crc32 != ct->last_bad_crc32)
+			dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
+
+		if (!locked)
+			CACHED_UNLOCK(ct);
+	}
 }
 
 /**
@@ -459,17 +1341,19 @@ remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
  *
  * @attention
  * An older cache entry structure can be returned, and it will still
- * point to the previous data.  Caller should normally invoke fill_entry()
+ * point to the previous data.  Caller should normally invoke dbmw_fill_entry()
  * immediately to make sure these stale data are not associated wrongly
  * with the new key, or supply his own filled structure directly.
  *
  * @return a cache entry object that can be filled with the value.
  */
 static struct cached *
-allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
+dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 {
-	struct cached *entry;
+	struct cached *entry = NULL;
 	void *saved_key;
+
+	dbmw_assert_is_locked(dw);
 
 	g_assert(!hash_list_contains(dw->keys, key));
 	g_assert(!map_contains(dw->values, key));
@@ -483,29 +1367,124 @@ allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 	 */
 
 	if (hash_list_length(dw->keys) < dw->max_cached) {
-		if (filled)
-			entry = filled;
-		else
-			WALLOC0(entry);
+		if (NULL == filled)
+			entry = dbmw_alloc_cached(dw->mt != NULL);
 	} else {
 		void *head;
 
-		g_assert(hash_list_length(dw->keys) == dw->max_cached);
+		/*
+		 * The amount of cached keys can be greater than the maximum when
+		 * the DBMW layer is configured for thread-safety: see comment below.
+		 */
+
+		g_assert(hash_list_length(dw->keys) >= dw->max_cached);
 
 		head = hash_list_head(dw->keys);
-		entry = remove_entry(dw, head, filled != NULL, TRUE);
 
-		g_assert(filled != NULL || entry != NULL);
+		/*
+		 * Be careful and skip any locked record from the cache: these are
+		 * supposedly being modified by a concurrent thread, having been
+		 * obtained through a dbmw_read_lock().
+		 *
+		 * Since we need to allocate a cached entry here, this means we can
+		 * possibly exceed at some point the dw->max_cached configuration,
+		 * in case all the threads have locked multiple entries in the cache
+		 * and we have a cache size smaller than the amount of threads.
+		 */
 
-		if (filled)
-			entry = filled;
+		if (dw->mt != NULL) {
+			struct cached *c;
+			void *next;
+
+			/*
+			 * Purge entries that exceed the configured max.
+			 */
+
+			while (
+				hash_list_length(dw->keys) > dw->max_cached &&
+				head != NULL
+			) {
+				/*
+				 * Since we iterate on the list and can remove entries below,
+				 * we need to fetch the next entry first.  The cache is locked
+				 * so we have exclusive access to the lists of keys and values.
+				 */
+
+				next = hash_list_next(dw->keys, head);
+
+				c = map_lookup(dw->values, head);
+				g_assert(c != NULL);
+
+				/*
+				 * We can only reclaim a plain cached entry, or one that we
+				 * can successfully lock.  The lock will be reclaimed when
+				 * the entry is disposed of.
+				 */
+
+				if (!dbmw_entry_is_user_locked(c))
+					(void) dbmw_remove_entry(dw, head, TRUE, TRUE);
+
+				head = next;
+			}
+
+			/*
+			 * Now select the entry to replace.
+			 */
+
+			while (head != NULL) {
+				next = hash_list_next(dw->keys, head);
+
+				c = map_lookup(dw->values, head);
+				g_assert(c != NULL);
+
+				if (!dbmw_entry_is_user_locked(c)) {
+					entry = dbmw_remove_entry(dw, head, filled != NULL, TRUE);
+					g_assert(entry == c || filled != NULL);
+					goto allocated;
+				}
+
+				head = next;
+			}
+
+			/*
+			 * If we come here, we could not find any unlocked entry in the
+			 * cache to reuse.  We have to allocate a new entry, regardless
+			 * of the configured maximum for the cache.
+			 */
+
+			if (NULL == filled)
+				entry = dbmw_alloc_cached(TRUE);
+		} else {
+			/*
+			 * The DBMW layer is not configured for thread-safety and is
+			 * therefore guaranteed to always be accessed from the same thread.
+			 */
+
+			entry = dbmw_remove_entry(dw, head, filled != NULL, TRUE);
+		}
 	}
+
+allocated:
+
+	g_assert(filled != NULL || entry != NULL);
+
+	if (filled != NULL)
+		entry = filled;
+
+	/*
+	 * If we are running multi-threaded, the cached entry is flagged as
+	 * being multi-threaded and we need to compute its CRC32 to detect
+	 * unwanted concurrent tampering of the cached data.
+	 */
+
+	if (filled != NULL && !filled->absent && filled->mt)
+		dbmw_update_crc32_entry(dw, entry);
 
 	/*
 	 * Add entry into cache.
 	 */
 
-	g_assert(entry);
+	g_assert(entry != NULL);
 
 	hash_list_append(dw->keys, saved_key);
 	map_insert(dw->values, saved_key, entry);
@@ -517,9 +1496,21 @@ allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
  * Fill cache entry structure with value data, marking it dirty and present.
  */
 static void
-fill_entry(const dbmw_t *dw,
+dbmw_fill_entry(const dbmw_t *dw,
 	struct cached *entry, void *value, size_t length)
 {
+	dbmw_assert_is_locked(dw);
+
+	/*
+	 * For memory compaction reasons, the "len" field of a cached
+	 * entry is an uint32, therefore we assert here that the actual
+	 * data length can fit within an uint32.
+	 */
+
+	STATIC_ASSERT(sizeof(entry->len) == sizeof(uint32));
+
+	g_assert(length <= MAX_INT_VAL(uint32));
+
 	/*
 	 * Try to reuse old entry arena if same size.
 	 *
@@ -534,18 +1525,35 @@ fill_entry(const dbmw_t *dw,
 
 		if (length)
 			arena = wcopy(value, length);
-		free_value(dw, entry, TRUE);
+		dbmw_free_value(dw, entry, TRUE);
 		entry->data = arena;
 		entry->len = length;
 	} else if (value != entry->data && length) {
-		free_value(dw, entry, FALSE);
+		dbmw_free_value(dw, entry, FALSE);
 		memcpy(entry->data, value, length);
 	}
+
+	/*
+	 * No need to take the mutex on the entry to modify these flags: the
+	 * cache is write-locked and we're performing a "write" operation by
+	 * filling the entry with value coming from userland: the write-lock
+	 * ensures only one thread at a time can perform this operation on
+	 * the given entry.
+	 */
 
 	entry->dirty = TRUE;
 	entry->absent = FALSE;
 
 	g_assert(!entry->len == !entry->data);
+
+	/*
+	 * If we are running multi-threaded, the cached entry is flagged as
+	 * being multi-threaded and we need to compute its CRC32 to detect
+	 * unwanted concurrent tampering of the cached data.
+	 */
+
+	if (entry->data != NULL)
+		dbmw_update_crc32_entry(dw, entry);
 }
 
 /**
@@ -560,12 +1568,9 @@ cache_reset_before_traversal(void *u_key, void *value, void *u_data)
 	(void) u_key;
 	(void) u_data;
 
-	/*
-	 * Make sure "absent" entries will not be traversed at all.
-	 */
-
-	entry->traversed = entry->absent;
+	entry->traversed = entry->absent;	/* Do not traverse "absent" entries */
 	entry->removable = FALSE;
+	entry->skipped = FALSE;
 }
 
 /**
@@ -594,6 +1599,7 @@ struct cache_foreach_ctx {
 	unsigned warned_clean_key:1;	/* Did we warn during cache traversal? */
 	size_t removed;			/* Counts cached entries that are removed */
 	size_t cached;			/* Counts cached entries not present in dbmap */
+	size_t locked;			/* Counts skipped cached entries (were locked) */
 };
 
 /**
@@ -621,6 +1627,17 @@ cache_finish_traversal(void *key, void *value, void *data)
 
 	if (entry->absent)
 		return;				/* Entry not there, just caching it is missing */
+
+	/*
+	 * If we skipped an entry which was locked, we account for it but there
+	 * is no way it could have been unlocked already: we have the write-lock
+	 * on the cache!
+	 */
+
+	if (entry->skipped) {
+		fctx->locked++;
+		return;
+	}
 
 	/*
 	 * We should not be traversing a clean entry at this stage: if the entry
@@ -680,10 +1697,10 @@ cache_free_removable(void *key, void *value, void *data)
 	if (!entry->removable)
 		return FALSE;
 
-	free_value(dw, entry, TRUE);
+	dbmw_free_value(dw, entry, TRUE);
 	hash_list_remove(dw->keys, key);
 	wfree(key, dbmw_keylen(dw, key));
-	WFREE(entry);
+	dbmw_free_cached(entry);
 
 	return TRUE;
 }
@@ -702,18 +1719,30 @@ struct flush_context {
  * Map iterator to flush dirty cached entries.
  */
 static void
-flush_dirty(void *key, void *value, void *data)
+dbmw_flush_dirty(void *key, void *value, void *data)
 {
 	struct flush_context *ctx = data;
 	struct cached *entry = value;
 
 	if (entry->dirty) {
+		int error;
+
 		if (!entry->absent && ctx->deleted_only)
 			return;
-		if (write_back(ctx->dw, key, entry))
+
+		/*
+		 * Skip busy entries, since they are in the process of being possibly
+		 * modified by a concurrent thread.
+		 */
+
+		error = dbmw_write_back(ctx->dw, key, entry);
+
+		if G_LIKELY(0 == error) {
 			ctx->amount++;
-		else
+		} else if (error != EBUSY) {
 			ctx->error = TRUE;
+			dbmw_flush_error(ctx->dw, error, FALSE, G_STRFUNC);
+		}
 	}
 }
 
@@ -757,7 +1786,17 @@ dbmw_sync(dbmw_t *dw, int which)
 				G_STRFUNC, ctx.deleted_only ? " (deleted only)" : "");
 		}
 
-		map_foreach(dw->values, flush_dirty, &ctx);
+		/*
+		 * Because dbmw_write_back() does not require the cache write-lock
+		 * and we're only traversing the data structure, the cache read-lock
+		 * is both necessary and sufficient here.
+		 */
+
+		DBMW_READ_LOCK(dw);
+
+		map_foreach(dw->values, dbmw_flush_dirty, &ctx);
+
+		DBMW_LOCK(dw);
 
 		if (!ctx.error && !ctx.deleted_only)
 			dw->count_needs_sync = FALSE;
@@ -770,6 +1809,9 @@ dbmw_sync(dbmw_t *dw, int which)
 		 */
 
 		dw->cached = 0;		/* No more dirty values */
+
+		DBMW_UNLOCK(dw);
+		DBMW_READ_UNLOCK(dw);
 
 		amount += ctx.amount;
 		values = ctx.amount;
@@ -807,6 +1849,8 @@ dbmw_sync(dbmw_t *dw, int which)
 bool
 dbmw_shrink(dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	return dbmap_shrink(dw->dm);
 }
 
@@ -818,6 +1862,12 @@ dbmw_shrink(dbmw_t *dw)
 bool
 dbmw_rebuild(dbmw_t *dw)
 {
+	bool ok;
+
+	dbmw_check(dw);
+
+	DBMW_WRITE_LOCK(dw);
+
 	/*
 	 * We're going to work at the SDBM level, so we need to flush the cache
 	 * to make sure SDBM knows the latest database state: cached data pending
@@ -825,60 +1875,196 @@ dbmw_rebuild(dbmw_t *dw)
 	 */
 
 	dbmw_sync(dw, DBMW_SYNC_CACHE);
+	ok = dbmap_rebuild(dw->dm);
 
-	return dbmap_rebuild(dw->dm);
+	DBMW_WRITE_UNLOCK(dw);
+
+	return ok;
 }
 
 /**
  * Wrapper to the user-supplied deserialization routine for values.
  *
  * @param dw		the DBM wrapper object
- * @param bs		the initialized binary stream from which we're reading
+ * @param src		where data to be serialized starts
+ * @param len		length of ``src'' in bytes
  * @param valptr	where deserialization should be done
- * @param len		length of arena at valptr, for assertions
  *
  * @return TRUE if deserialization was OK.
  */
 static bool
-dbmw_deserialize(const dbmw_t *dw, bstr_t *bs, void *valptr, size_t len)
+dbmw_deserialize(const dbmw_t *dw, const void *src, size_t len, void *valptr)
 {
-	(*dw->unpack)(bs, valptr, len);
+	bool success = TRUE;
 
-	if (bstr_has_error(bs))
-		return FALSE;
-	else if (bstr_unread_size(bs)) {
+	DBMW_LOCK(dw);		/* Get exclusive access to binary stream */
+
+	bstr_reset(dw->bs, src, len, BSTR_F_ERROR);
+	(*dw->unpack)(dw->bs, valptr, dw->value_size);
+
+	if (bstr_has_error(dw->bs))
+		goto error;
+	else if (bstr_unread_size(dw->bs)) {
 		/*
 		 * Something is wrong, we're not deserializing the right data?
 		 * Let bstr_error() report the error (caller to check returned value).
 		 */
-		bstr_trailing_error(bs);
-		return FALSE;
+		bstr_trailing_error(dw->bs);
+		goto error;
 	}
 
-	return TRUE;
+done:
+	DBMW_UNLOCK(dw);
+	return success;
+
+error:
+	s_critical("%s(): DBMW \"%s\" deserialization error in %s(): %s",
+		G_STRFUNC, dw->name, stacktrace_function_name(dw->unpack),
+		bstr_error(dw->bs));
+
+	success = FALSE;
+	goto done;
+}
+
+/**
+ * Compute a thread-private value from the raw DB value.
+ *
+ * The value is stored the DBMW object on a per-thread basis and is reclaimed
+ * each time a new value is requested by the thread (lazy collection), or when
+ * the DBMW object is destroyed.
+ *
+ * @param dw		the DBMW object
+ * @param raw		the raw database bits
+ * @param lenptr	if non-NULL, writes length of (deserialized) value
+ */
+static void *
+dbmw_thread_value(dbmw_t *dw, const dbmap_datum_t *raw, size_t *lenptr)
+{
+	unsigned stid = thread_small_id();
+	struct dbmw_threaded *dmt = dw->mt;
+	struct dbmw_returns *r;
+
+	dbmw_threaded_check(dmt);
+	g_assert(raw != NULL);
+
+	if G_UNLIKELY(NULL == dmt->ret) {
+		DBMW_LOCK(dw);
+		if (NULL == dmt->ret)
+			WALLOC0_ARRAY(dmt->ret, THREAD_MAX);
+		DBMW_UNLOCK(dw);
+	}
+
+	r = &dmt->ret[stid];
+
+	/*
+	 * Deserialize data if needed.
+	 */
+
+	if (dw->unpack != NULL) {
+		if G_LIKELY(r->len != 0) {
+			g_assert(r->len == dw->value_size);
+
+			/*
+			 * Free data allocated during the deserialization of the previous
+			 * value -- we're not freeing the container structure r->data,
+			 * since this is the place we're going to reuse for the main
+			 * value structure.  We only need to dispose of the allocated
+			 * data pointed at by that structure.
+			 */
+
+			if (dw->valfree != NULL)
+				(*dw->valfree)(r->data, r->len);
+		} else {
+			if (dw->value_size != 0) {
+				r->data = walloc(dw->value_size);
+				r->len = dw->value_size;
+			} else {
+				r->data = NULL;
+				r->len = 0;
+			}
+		}
+
+		if (!dbmw_deserialize(dw, raw->data, raw->len, r->data))
+			return NULL;
+
+		if (lenptr != NULL)
+			*lenptr = dw->value_size;
+	} else {
+		g_assert(dw->value_size >= raw->len);
+
+		if (r->len != raw->len) {
+			if (r->len != 0)
+				WFREE_NULL(r->data, r->len);
+			r->len = raw->len;
+			if (raw->len != 0)
+				r->data = walloc(raw->len);
+		}
+
+		g_assert(r->len == raw->len);
+
+		if (r->len != 0)
+			memcpy(r->data, raw->data, r->len);
+
+		if (lenptr != NULL)
+			*lenptr = r->len;
+	}
+
+	return r->data;
+}
+
+/**
+ * Check whether a value address is that of a thread-private one returned for
+ * the current thread.
+ *
+ * @return TRUE if address is the one returned to the current thread.
+ */
+static bool
+dbmw_is_thread_value(const dbmw_t *dw, void *value)
+{
+	struct dbmw_threaded *dmt = dw->mt;
+
+	if (dmt != NULL) {
+		struct dbmw_returns *r;
+		unsigned stid = thread_small_id();
+
+		dbmw_threaded_check(dmt);
+
+		r = &dmt->ret[stid];
+		return NULL == r ? FALSE : value == r->data;
+	}
+
+	return FALSE;
 }
 
 /**
  * Write data to disk immediately.
  */
 static void
-write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
+dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
 {
 	struct cached tmp;
+	int error;
+
+	dbmw_assert_is_locked(dw);
+
+	ZERO(&tmp);
 
 	tmp.data = value;
 	tmp.len = length;
 	tmp.dirty = TRUE;
 	tmp.absent = FALSE;
 
-	write_back(dw, key, &tmp);
+	error = dbmw_write_back(dw, key, &tmp);
+
+	if G_UNLIKELY(error != 0)
+		dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
 
 	/*
 	 * Free any dynamically allocated memory in the value, through
 	 * registered value cleanup callback.
 	 */
 
-	if (length && dw->valfree)
+	if (length && dw->valfree != NULL)
 		(*dw->valfree)(value, length);
 }
 
@@ -895,11 +2081,23 @@ write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
 void
 dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 {
+	struct cached *entry;
+
 	dbmw_check(dw);
 	g_assert(key);
 	g_assert(length <= dw->value_size);
 	g_assert(length || value == NULL);
 	g_assert(length == 0 || value);
+	g_assert_log(!dbmw_is_thread_value(dw, value),
+		"%s(): cannot write a private value", G_STRFUNC);
+
+	DBMW_WRITE_LOCK(dw);
+
+	entry = map_lookup(dw->values, key);
+
+	g_assert_log(NULL == entry || !dbmw_entry_is_user_locked(entry),
+		"%s(): DBMW \"%s\" given a user-locked record",
+		G_STRFUNC, dw->name);
 
 	/*
 	 * The data allocation model of DBMW allows one to issue a dbmw_read(),
@@ -909,8 +2107,143 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 	 * Therefore, we must remove the cached entry only after flushing its value.
 	 */
 
-	write_immediately(dw, key, value, length);
-	(void) remove_entry(dw, key, TRUE, FALSE);	/* Discard any cached data */
+	dbmw_write_immediately(dw, key, value, length);
+
+	/* Discard any cached data */
+	if (entry != NULL)
+		(void) dbmw_remove_entry(dw, key, TRUE, FALSE);
+
+	DBMW_WRITE_UNLOCK(dw);
+}
+
+/**
+ * Flags for dbmw_write_internal().
+ */
+#define DBMW_WRITE_F_UNLOCK	(1U << 0)	/**< Requests a value unlock */
+#define DBMW_WRITE_F_LOCKED	(1U << 1)	/**< Value must be locked */
+
+#define DBMW_WRITE_F_MT		(DBMW_WRITE_F_UNLOCK | DBMW_WRITE_F_LOCKED)
+
+/**
+ * Write value to the database file, possibly caching it and deferring write.
+ *
+ * Any registered value cleanup callback will be invoked right after the value
+ * is written to disk (for immediated writes) or removed from the cache (for
+ * deferred writes).
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param value		the start of the value in memory
+ * @param length	length of the value
+ * @param flags		operating flags
+ */
+static void
+dbmw_write_internal(dbmw_t *dw,
+	const void *key, void *value, size_t length, uint flags)
+{
+	struct cached *entry;
+
+	dbmw_check(dw);
+	g_assert(key);
+	g_assert(length <= dw->value_size);
+	g_assert(length || value == NULL);
+	g_assert(length == 0 || value);
+	g_assert_log(!dbmw_is_thread_value(dw, value),
+		"%s(): cannot write a private value", G_STRFUNC);
+
+	AU64_INC(&dw->w_access);
+	DBMW_WRITE_LOCK(dw);
+
+	entry = map_lookup(dw->values, key);
+
+	/*
+	 * When a thread requests a dbmw_write_unlock(), it must own the
+	 * record's lock. Since user-locked records cannot be removed from
+	 * the cache, it must be there.
+	 */
+
+	g_assert_log(0 == (flags & DBMW_WRITE_F_MT) || entry != NULL,
+		"%s(): value must be cached to call dbmw_write_%s()",
+		G_STRFUNC, (flags & DBMW_WRITE_F_LOCKED) ? "locked" : "unlock");
+
+	if (entry != NULL) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+		/*
+		 * When a thread requests a dbmw_write_unlock(), it must own the
+		 * record's lock.  We have already verified above that the entry
+		 * was locked, now we ensure it belongs to the calling thread..
+		 */
+
+		g_assert_log(0 == (flags & DBMW_WRITE_F_MT) ||
+			(ct != NULL && usrlock_is_owned(ct->ulock)),
+			"%s(): thread must own the lock to call dbmw_write_%s(), "
+			"owner is %s, current thread is %s",
+			G_STRFUNC, (flags & DBMW_WRITE_F_LOCKED) ? "locked" : "unlock",
+			thread_id_name(usrlock_owner(ct->ulock)), thread_name());
+
+		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
+			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
+				G_STRFUNC, entry->dirty ? "dirty" : "clean",
+				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+				entry->absent ? " (was absent)" : "");
+		}
+
+		if (entry->dirty)
+			AU64_INC(&dw->w_hits);
+
+		if (entry->absent) {
+			DBMW_LOCK(dw);
+			dw->cached++;			/* Key exists now, in unflushed status */
+			DBMW_UNLOCK(dw);
+
+			/*
+			 * We need an extended cached entry if we are configured for
+			 * thread-safety.  Up to now, we were caching a missing key, hence
+			 * we did not require an extension since there was no data and
+			 * therefore no CRC32 to cache.
+			 */
+
+			if (dw->mt != NULL && !entry->mt) {
+				struct cached *c = dbmw_alloc_cached(TRUE);
+
+				*c = *entry;		/* Struct copy */
+				c->mt = TRUE;
+				map_replace(dw->values, key, c);
+				dbmw_free_cached(entry);
+				entry = c;
+			}
+		}
+
+		dbmw_fill_entry(dw, entry, value, length);
+		hash_list_moveto_tail(dw->keys, key);
+
+		if (flags & DBMW_WRITE_F_UNLOCK)
+			usrlock_unlock(ct->ulock);
+
+	} else if (dw->max_cached > 1) {
+		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
+			dbg_ds_log(dw->dbg, dw, "%s: deferring key=%s",
+				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		}
+
+		entry = dbmw_allocate_entry(dw, key, NULL);
+		dbmw_fill_entry(dw, entry, value, length);
+
+		DBMW_LOCK(dw);
+		dw->count_needs_sync = TRUE;	/* Does not know whether key exists */
+		DBMW_UNLOCK(dw);
+
+	} else {
+		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
+			dbg_ds_log(dw->dbg, dw, "%s: writing key=%s",
+				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		}
+
+		dbmw_write_immediately(dw, key, value, length);
+	}
+
+	DBMW_WRITE_UNLOCK(dw);
 }
 
 /**
@@ -928,50 +2261,530 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 void
 dbmw_write(dbmw_t *dw, const void *key, void *value, size_t length)
 {
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has been configured for thread-safety, one must not
+	 * call dbmw_write() directly unless the DB is locked (write-locked,
+	 * to guarantee exclusive access).
+	 */
+
+	if G_UNLIKELY(!DBMW_IS_WRITE_LOCKED(dw)) {
+		s_carp_once("%s(): should not be called on thread-safe "
+			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
+	}
+
+	return dbmw_write_internal(dw, key, value, length, 0);
+}
+
+/**
+ * Write value to the database file, possibly caching it and deferring write.
+ *
+ * Any registered value cleanup callback will be invoked right after the value
+ * is written to disk (for immediated writes) or removed from the cache (for
+ * deferred writes).
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param value		the start of the value in memory
+ * @param length	length of the value
+ */
+void
+dbmw_write_unlock(dbmw_t *dw, const void *key, void *value, size_t length)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_write() but warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_write()",
+			G_STRFUNC, dw->name);
+		return dbmw_write(dw, key, value, length);
+	}
+
+	/*
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
+	 */
+
+	return dbmw_write_internal(dw, key, value, length, DBMW_WRITE_F_UNLOCK);
+}
+
+/**
+ * Write value to the database file, possibly caching it and deferring write.
+ *
+ * Any registered value cleanup callback will be invoked right after the value
+ * is written to disk (for immediated writes) or removed from the cache (for
+ * deferred writes).
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param value		the start of the value in memory
+ * @param length	length of the value
+ */
+void
+dbmw_write_locked(dbmw_t *dw, const void *key, void *value, size_t length)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_write() but warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_write()",
+			G_STRFUNC, dw->name);
+		return dbmw_write(dw, key, value, length);
+	}
+
+	/*
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
+	 */
+
+	return dbmw_write_internal(dw, key, value, length, DBMW_WRITE_F_LOCKED);
+}
+
+/**
+ * Unlock key that was locked via a dbmw_read_lock(), even if key was not
+ * present and that call returned NULL.
+ *
+ * To make userland code easier to write, we do not enforce that the key be
+ * locked by the thread: the semantics of the call is such that it will unlock
+ * the key as long as it was locked by the thread, silently doing nothing if
+ * the key was not locked.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ */
+void
+dbmw_key_unlock(dbmw_t *dw, const void *key)
+{
 	struct cached *entry;
 
 	dbmw_check(dw);
-	g_assert(key);
-	g_assert(length <= dw->value_size);
-	g_assert(length || value == NULL);
-	g_assert(length == 0 || value);
+	g_assert(key != NULL);
 
-	dw->w_access++;
+	/*
+	 * If the database has not been configured for thread-safety, warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, ignoring!",
+			G_STRFUNC, dw->name);
+		return;
+	}
+
+	/*
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
+	 */
+
+	DBMW_READ_LOCK(dw);
 
 	entry = map_lookup(dw->values, key);
-	if (entry) {
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
+
+	if (entry != NULL)
+		dbmw_entry_unlock_if_needed(dw, entry);
+
+	DBMW_READ_UNLOCK(dw);
+}
+
+/**
+ * Read value from underlying DBMAP.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the requested key
+ * @param dp		where datum is written back
+ *
+ * @return TRUE if OK, FALSE on I/O error (logged).
+ */
+static bool
+dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+	g_assert(dp != NULL);
+
+	*dp = dbmap_lookup(dw->dm, key);
+
+	if (dbmap_has_ioerr(dw->dm)) {
+		DBMW_LOCK(dw);
+		dw->ioerr = TRUE;
+		dw->error = errno;
+		DBMW_UNLOCK(dw);
+
+		s_warning_once_per(LOG_PERIOD_SECOND,
+			"DBMW \"%s\" I/O error whilst reading entry: %s",
+			dw->name, dbmap_strerror(dw->dm));
+
+		return FALSE;
+	} else {
+		if G_UNLIKELY(dw->ioerr) {
+			DBMW_LOCK(dw);
+			dw->ioerr = FALSE;
+			DBMW_UNLOCK(dw);
+		}
+
+		return TRUE;
+	}
+}
+
+/**
+ * Flags for dbmw_read_internal().
+ */
+#define DBMW_READ_F_PRIVATE	(1U << 0)	/**< Requests a private read */
+#define DBMW_READ_F_LOCK	(1U << 1)	/**< Requests a cache record lock */
+
+/**
+ * Read value from database file, returning a pointer to the allocated
+ * deserialized data.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param lenptr	if non-NULL, writes length of (deserialized) value
+ * @param flags		operating flags
+ *
+ * @return pointer to value, or NULL if it was either not found or the
+ * deserialization failed.
+ */
+static void *
+dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
+{
+	struct cached *entry;
+	dbmap_datum_t dval;
+	struct cached_threaded *ct;
+	bool wlock = FALSE;
+	void *result;
+
+	AU64_INC(&dw->r_access);
+	DBMW_READ_LOCK(dw);
+
+retry:
+	entry = map_lookup(dw->values, key);
+
+	if (entry != NULL) {
+		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
+			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s%s",
 				G_STRFUNC, entry->dirty ? "dirty" : "clean",
 				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (was absent)" : "");
+				entry->absent ? " (absent)" : "",
+				(flags & DBMW_READ_F_LOCK) ? " (will lock)" : "");
 		}
 
-		if (entry->dirty)
-			dw->w_hits++;
-		if (entry->absent)
-			dw->cached++;			/* Key exists now, in unflushed status */
-		fill_entry(dw, entry, value, length);
-		hash_list_moveto_tail(dw->keys, key);
+		/* Note -- it's OK to lock an absent entry */
 
-	} else if (dw->max_cached > 1) {
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: deferring key=%s",
-				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		if (flags & DBMW_READ_F_LOCK)
+			dbmw_entry_lock(dw, entry, wlock);
+
+		ct = dbmw_cast_to_cached_threaded(entry);
+
+		/*
+		 * We only need to lock the cached entry if we do not own the
+		 * write lock on the cache: when the cache is write-locked, we
+		 * have exclusive access to the DBMW cache and locking the
+		 * entry would be redundant.
+		 */
+
+		if (ct != NULL && !wlock)
+			CACHED_LOCK(ct);
+
+		if (0 == (flags & DBMW_READ_F_PRIVATE) || entry->absent) {
+			if (lenptr != NULL)
+				*lenptr = entry->len;
+
+			if (!entry->absent)
+				dbmw_verify_crc32_entry(dw, key, entry, ct != NULL);
+
+			if (ct != NULL) {
+				/*
+				 * If we have a cached threaded entry that is being read via
+				 * a plain dbmw_read() call and ends up being locked by another
+				 * thread, we need to warn them.
+				 *
+				 * Then, to avoid the thread getting inconsistent data, we
+				 * need to act as if it had requested a private read.
+				 */
+
+				if (
+					0 == (flags & DBMW_READ_F_LOCK) &&
+					ct->ulock != NULL && usrlock_is_held(ct->ulock) &&
+					!usrlock_is_owned(ct->ulock)
+				) {
+					flags |= DBMW_READ_F_PRIVATE;
+					s_carp_once("%s(): DBMW \"%s\" (%s) "
+						"getting already locked key by %s",
+						G_STRFUNC, dw->name,
+						DBMW_IS_WRITE_LOCKED(dw) ? "locked" : "unlocked",
+						thread_id_name(usrlock_owner(ct->ulock)));
+					goto read_private;
+				}
+
+				if (!wlock)
+					CACHED_UNLOCK(ct);
+			}
+
+			DBMW_RW_UNLOCK(dw, wlock);
+			AU64_INC(&dw->r_hits);		/* It was a hit! */
+
+			return entry->data;
 		}
 
-		entry = allocate_entry(dw, key, NULL);
-		fill_entry(dw, entry, value, length);
-		dw->count_needs_sync = TRUE;	/* Does not know whether key exists */
+	read_private:
 
-	} else {
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: writing key=%s",
-				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		/*
+		 * Continuing here with a found cached entry means we're doing a
+		 * private read (and therefore we're not attempting to lock the
+		 * cached entry).
+		 */
+
+		g_assert_log(flags & DBMW_READ_F_PRIVATE, "flags=0x%x", flags);
+		g_assert_log(!(flags & DBMW_READ_F_LOCK), "flags=0x%x", flags);
+		g_assert_log(ct != NULL,
+			"%s(): non multi-threaded entry in thread-safe DBMW", G_STRFUNC);
+		g_assert(dw->mt != NULL);
+
+		/*
+		 * Entry is cached and not absent.
+		 *
+		 * We need to user-lock the entry to be able to get an exclusive
+		 * access, then we'll serialize the cached value and deserialize
+		 * a private copy for the requesting thread.
+		 */
+
+		if (!wlock)
+			CACHED_UNLOCK(ct);
+
+		dbmw_entry_lock(dw, entry, wlock);
+
+		DBMW_LOCK(dw);
+
+		{
+			bool ok = dbmw_serialize(dw, dw->mb, entry, &dval, G_STRFUNC);
+			void *value;
+
+			/*
+			 * Whilst the value is user-locked, we have full exclusive
+			 * access to the data hence verify its CRC32 to make sure
+			 * the record has not been accidentally tampered with.
+			 */
+
+			if (ok) {
+				uint32 crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
+
+				if G_UNLIKELY(crc32 != ct->crc32) {
+					dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
+					ok = FALSE;
+				}
+			}
+
+			dbmw_entry_unlock(dw, entry);
+
+			if (!ok) {
+				DBMW_UNLOCK(dw);
+				goto null;
+			}
+
+			value = dbmw_thread_value(dw, &dval, lenptr);
+			DBMW_UNLOCK(dw);
+
+			DBMW_RW_UNLOCK(dw, wlock);
+			AU64_INC(&dw->r_hits);		/* It was a hit (no I/O done) */
+
+			if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING)) {
+				dbg_ds_log(dw->dbg, dw, "%s: reusing cached for %s key=%s",
+					G_STRFUNC, entry->dirty ? "dirty" : "clean",
+					dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+			}
+
+			return value;
 		}
-
-		write_immediately(dw, key, value, length);
 	}
+
+	/*
+	 * Not cached, must read from DB.
+	 *
+	 * We're going to update the cache, hence we need to upgrade our read-lock
+	 * to a write-lock.  If we cannot do that atomically, we'll need to restart
+	 * from the beginning, with the write lock this time: when the upgrade is
+	 * not atomic, we can block on the write request and some other thread could
+	 * have updated the cache in between.
+	 */
+
+	if (!wlock) {
+		wlock = TRUE;
+		if (!DBMW_UPGRADE_LOCK_TRY(dw)) {
+			DBMW_READ_UNLOCK(dw);
+			DBMW_WRITE_LOCK(dw);
+			goto retry;
+		}
+	}
+
+	/*
+	 * From here on, we own the write-lock on the cache.
+	 *
+	 * Reading from the DB must be done with the write-lock to make sure we
+	 * cache the last read data from the DB, in case there are multiple
+	 * accesses on the DBMW object, with writers to the DB mixed with readers.
+	 *
+	 * If the DBMW object is the sole accessor to the underlying DB, this means
+	 * we can prevent marking the underlying DB as thread-safe as long as all
+	 * the DB operations are conducted with the write-lock on the cache.
+	 */
+
+	if (dbg_ds_debugging(dw->dbg, 7, DBG_DSF_CACHING)) {
+		dbg_ds_log(dw->dbg, dw, "%s: reading key=%s",
+			G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+	}
+
+	if (!dbmw_dbm_read(dw, key, &dval))
+		goto null;
+	else if (NULL == dval.data) {
+		/*
+		 * Not found in DB, not an error: we return NULL...
+		 *
+		 * If we need to lock, or the value size is 0, then we allocate a
+		 * cache entry.
+		 */
+
+		if (entry != NULL) {
+			if G_UNLIKELY(!entry->absent) {
+				/*
+				 * We had a cached entry we knew was not for a missing key,
+				 * but we went on and read the database to fetch its raw value
+				 * bits. Since the DB does not have the key, it means the DB
+				 * has been externally modified or we have a cache bug.
+				 */
+
+				g_soft_assert(dw->mt != NULL);	/* Necessarily multithreaded */
+
+				s_critical("%s(): DBMW \"%s\" modified externally?",
+					G_STRFUNC, dw->name);
+
+				if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
+					entry->absent = TRUE;
+					dbmw_free_value(dw, entry, TRUE);
+				} else {
+					(void) dbmw_remove_entry(dw, key, TRUE, FALSE);
+				}
+			}
+		} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
+			entry = dbmw_alloc_cached(dw->mt != NULL);
+			entry->absent = TRUE;
+			(void) dbmw_allocate_entry(dw, key, entry);
+
+			if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
+				dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
+					G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+			}
+
+			/*
+			 * There should be no contention here since we just allocated
+			 * a new cached entry.
+			 */
+
+			if (flags & DBMW_READ_F_LOCK)
+				dbmw_entry_lock(dw, entry, wlock);
+		}
+
+		goto null;	/* Returning NULL does not require a thread-private value */
+	}
+
+	/*
+	 * Value was found, allocate a cache entry object for it.
+	 */
+
+	entry = dbmw_alloc_cached(dw->mt != NULL);
+
+	/*
+	 * Lock the entry immediately if asked to read-lock the value.  Since the
+	 * cached entry was freshly allocated, there will be no contention on
+	 * the user lock!
+	 */
+
+	if (flags & DBMW_READ_F_LOCK)
+		dbmw_entry_lock(dw, entry, TRUE);
+
+	/*
+	 * Deserialize data if needed.
+	 */
+
+	if (dw->unpack != NULL) {
+		/*
+		 * Allocate cache entry arena to hold the deserialized version.
+		 */
+
+		entry->data = walloc(dw->value_size);
+		entry->len = dw->value_size;
+
+		if (!dbmw_deserialize(dw, dval.data, dval.len, entry->data)) {
+			/* Not calling value free routine on deserialization failures */
+			wfree(entry->data, dw->value_size);
+			dbmw_free_cached(entry);
+			goto null;
+		}
+
+		if (lenptr != NULL)
+			*lenptr = dw->value_size;
+	} else {
+		g_assert(dw->value_size >= dval.len);
+
+		if (dval.len) {
+			entry->len = dval.len;
+			entry->data = wcopy(dval.data, dval.len);
+		} else {
+			entry->data = NULL;
+			entry->len = 0;
+		}
+
+		if (lenptr != NULL)
+			*lenptr = dval.len;
+	}
+
+	g_assert((entry->len != 0) == (entry->data != NULL));
+
+	/*
+	 * Insert into cache.
+	 */
+
+	(void) dbmw_allocate_entry(dw, key, entry);
+
+	if (dbg_ds_debugging(dw->dbg, 4, DBG_DSF_CACHING)) {
+		dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s%s",
+			G_STRFUNC, entry->dirty ? "dirty" : "clean",
+			dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+			entry->absent ? " (absent)" : "");
+	}
+
+	/*
+	 * Note that ``dval'' still points to the data returned from the DBMAP
+	 * layer but no other call to that layer can have been made since we still
+	 * own the write-lock on the cache, which ensures only one thread can
+	 * proceed at this time (either the read or write cache lock is required
+	 * to access the DBMAP).
+	 */
+
+	if (flags & DBMW_READ_F_PRIVATE) {
+		result = dbmw_thread_value(dw, &dval, NULL);
+	} else {
+		result = entry->data;
+	}
+
+	DBMW_WRITE_UNLOCK(dw);
+
+	return result;
+
+null:
+	if (lenptr != 0)
+		*lenptr = 0;
+
+	DBMW_RW_UNLOCK(dw, wlock);
+
+	return NULL;
 }
 
 /**
@@ -990,112 +2803,109 @@ dbmw_write(dbmw_t *dw, const void *key, void *value, size_t length)
  * @return pointer to value, or NULL if it was either not found or the
  * deserialization failed.
  */
-void * G_HOT
+void *
 dbmw_read(dbmw_t *dw, const void *key, size_t *lenptr)
 {
-	struct cached *entry;
-	dbmap_datum_t dval;
-
 	dbmw_check(dw);
-	g_assert(key);
+	g_assert(key != NULL);
 
-	dw->r_access++;
+	/*
+	 * If the database has been configured for thread-safety, one must not
+	 * call dbmw_read() directly unless the DB is locked (write-locked,
+	 * to guarantee exclusive access).
+	 */
 
-	entry = map_lookup(dw->values, key);
-	if (entry) {
-		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
-			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s",
-				G_STRFUNC, entry->dirty ? "dirty" : "clean",
-				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (absent)" : "");
-		}
+	if G_UNLIKELY(!DBMW_IS_WRITE_LOCKED(dw)) {
+		s_carp_once("%s(): should not be called on thread-safe "
+			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
+	}
 
-		dw->r_hits++;
-		if (lenptr)
-			*lenptr = entry->len;
-		return entry->data;
+	return dbmw_read_internal(dw, key, lenptr, 0);
+}
+
+/**
+ * Read value from database file, returning a pointer to the allocated
+ * deserialized data.  These data cannot be modified and are thread-private.
+ * Their lifetime will not exceed that of the next call to a dbmw operation
+ * on the same descriptor.
+ *
+ * User code does not need to bother with freeing the allocated data, this
+ * is managed directly by the DBM wrapper.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param lenptr	if non-NULL, writes length of (deserialized) value
+ *
+ * @return pointer to value, or NULL if it was either not found or the
+ * deserialization failed.
+ */
+void *
+dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_read() but warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_read()",
+			G_STRFUNC, dw->name);
+		return dbmw_read(dw, key, lenptr);
 	}
 
 	/*
-	 * Not cached, must read from DB.
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
 	 */
 
-	dw->ioerr = FALSE;
-	dval = dbmap_lookup(dw->dm, key);
+	return dbmw_read_internal(dw, key, lenptr, DBMW_READ_F_PRIVATE);
+}
 
-	if (dbmap_has_ioerr(dw->dm)) {
-		dw->ioerr = TRUE;
-		dw->error = errno;
-		s_warning_once_per(LOG_PERIOD_SECOND,
-			"DBMW \"%s\" I/O error whilst reading entry: %s",
-			dw->name, dbmap_strerror(dw->dm));
-		return NULL;
-	} else if (NULL == dval.data)
-		return NULL;	/* Not found in DB */
+/**
+ * Read value from database file, returning a pointer to the allocated
+ * deserialized data.  The record is locked and no other thread can read
+ * the key until we either write its value back via dbmw_write_unlock() or
+ * explicitly unlock that key with dbmw_key_unlock().
+ *
+ * User code does not need to bother with freeing the allocated data, this
+ * is managed directly by the DBM wrapper.
+ *
+ * @attention
+ * If the returned value is NULL because the key does not exist, it is still
+ * locked to prevent anyone from concurrently creating that key or even reading
+ * it again.  Therefore, callers need to always unlock the key.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param lenptr	if non-NULL, writes length of (deserialized) value
+ *
+ * @return pointer to value, or NULL if it was either not found or the
+ * deserialization failed.
+ */
+void *
+dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
 
 	/*
-	 * Value was found, allocate a cache entry object for it.
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_read() but warn them.
 	 */
 
-	WALLOC0(entry);
-
-	/*
-	 * Deserialize data if needed.
-	 */
-
-	if (dw->unpack) {
-		/*
-		 * Allocate cache entry arena to hold the deserialized version.
-		 */
-
-		entry->data = walloc(dw->value_size);
-		entry->len = dw->value_size;
-
-		bstr_reset(dw->bs, dval.data, dval.len, BSTR_F_ERROR);
-
-		if (!dbmw_deserialize(dw, dw->bs, entry->data, dw->value_size)) {
-			s_critical("DBMW \"%s\" deserialization error in %s(): %s",
-				dw->name, stacktrace_function_name(dw->unpack),
-				bstr_error(dw->bs));
-			/* Not calling value free routine on deserialization failures */
-			wfree(entry->data, dw->value_size);
-			WFREE(entry);
-			return NULL;
-		}
-
-		if (lenptr)
-			*lenptr = dw->value_size;
-	} else {
-		g_assert(dw->value_size >= dval.len);
-
-		if (dval.len) {
-			entry->len = dval.len;
-			entry->data = wcopy(dval.data, dval.len);
-		} else {
-			entry->data = NULL;
-			entry->len = 0;
-		}
-
-		if (lenptr)
-			*lenptr = dval.len;
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_read()",
+			G_STRFUNC, dw->name);
+		return dbmw_read(dw, key, lenptr);
 	}
 
-	g_assert((entry->len != 0) == (entry->data != NULL));
-
 	/*
-	 * Insert into cache.
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
 	 */
 
-	(void) allocate_entry(dw, key, entry);
-
-	if (dbg_ds_debugging(dw->dbg, 4, DBG_DSF_CACHING)) {
-		dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s%s",
-			G_STRFUNC, entry->dirty ? "dirty" : "clean",
-			dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-			entry->absent ? " (absent)" : "");
-	}
-
-	return entry->data;
+	return dbmw_read_internal(dw, key, lenptr, DBMW_READ_F_LOCK);
 }
 
 /**
@@ -1105,15 +2915,19 @@ bool
 dbmw_exists(dbmw_t *dw, const void *key)
 {
 	struct cached *entry;
-	bool ret;
+	bool ret, wlock = FALSE;
 
 	dbmw_check(dw);
 	g_assert(key);
 
-	dw->r_access++;
+	AU64_INC(&dw->r_access);
+	DBMW_READ_LOCK(dw);
 
+retry:
 	entry = map_lookup(dw->values, key);
-	if (entry) {
+	if (entry != NULL) {
+		bool present;
+
 		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
 			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s",
 				G_STRFUNC, entry->dirty ? "dirty" : "clean",
@@ -1121,8 +2935,23 @@ dbmw_exists(dbmw_t *dw, const void *key)
 				entry->absent ? " (absent)" : "");
 		}
 
-		dw->r_hits++;
-		return !entry->absent;
+		AU64_INC(&dw->r_hits);
+		present = !entry->absent;
+
+		dbmw_verify_crc32_entry(dw, key, entry, FALSE);
+
+		DBMW_RW_UNLOCK(dw, wlock);
+
+		return present;
+	}
+
+	if (!wlock) {
+		if (!DBMW_UPGRADE_LOCK_TRY(dw)) {
+			DBMW_READ_UNLOCK(dw);
+			DBMW_WRITE_LOCK(dw);
+			wlock = TRUE;
+			goto retry;
+		}
 	}
 
 	dw->ioerr = FALSE;
@@ -1133,6 +2962,7 @@ dbmw_exists(dbmw_t *dw, const void *key)
 		dw->error = errno;
 		s_warning("DBMW \"%s\" I/O error whilst checking key existence: %s",
 			dw->name, dbmap_strerror(dw->dm));
+		DBMW_WRITE_UNLOCK(dw);
 		return FALSE;
 	}
 
@@ -1150,9 +2980,9 @@ dbmw_exists(dbmw_t *dw, const void *key)
 	 */
 
 	if (0 == dw->value_size || !ret) {
-		WALLOC0(entry);
+		entry = dbmw_alloc_cached(dw->mt != NULL);
 		entry->absent = !ret;
-		(void) allocate_entry(dw, key, entry);
+		(void) dbmw_allocate_entry(dw, key, entry);
 
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
 			dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s",
@@ -1161,24 +2991,60 @@ dbmw_exists(dbmw_t *dw, const void *key)
 		}
 	}
 
+	DBMW_WRITE_UNLOCK(dw);
+
 	return ret;
 }
 
 /**
- * Delete key from database.
+ * Flags for dbmw_delete_internal().
  */
-void
-dbmw_delete(dbmw_t *dw, const void *key)
+#define DBMW_DELETE_F_UNLOCK	(1U << 0)	/**< Requests key unlock */
+
+/**
+ * Delete key from database.
+ *
+ * @param dw		the DBM wrapper
+ * @param key		the key (constant-width, determined at open time)
+ * @param flags		operating flags
+ */
+static void
+dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 {
 	struct cached *entry;
 
 	dbmw_check(dw);
 	g_assert(key);
 
-	dw->w_access++;
+	AU64_INC(&dw->w_access);
+	DBMW_WRITE_LOCK(dw);
 
 	entry = map_lookup(dw->values, key);
-	if (entry) {
+
+	/*
+	 * When a thread requests a dbmw_delete_unlock(), it must own the
+	 * record's lock. Since user-locked records cannot be removed from
+	 * the cache, it must be present.
+	 */
+
+	g_assert_log(0 == (flags & DBMW_DELETE_F_UNLOCK) || entry != NULL,
+		"%s(): value must be cached to call dbmw_delete_unlock()", G_STRFUNC);
+
+	if (entry != NULL) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+		/*
+		 * When a thread requests a dbmw_delete_unlock(), it must own the
+		 * record's lock.  We have already verified above that the entry
+		 * was locked, now we ensure it belongs to the calling thread..
+		 */
+
+		g_assert_log(0 == (flags & DBMW_DELETE_F_UNLOCK) ||
+			(ct != NULL && usrlock_is_owned(ct->ulock)),
+			"%s(): thread must own the lock to call dbmw_delete_unlock(), "
+			"owner is %s, current thread is %s",
+			G_STRFUNC, thread_id_name(usrlock_owner(ct->ulock)), thread_name());
+
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_DELETE)) {
 			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
 				G_STRFUNC, entry->dirty ? "dirty" : "clean",
@@ -1187,7 +3053,8 @@ dbmw_delete(dbmw_t *dw, const void *key)
 		}
 
 		if (entry->dirty)
-			dw->w_hits++;
+			AU64_INC(&dw->w_hits);
+
 		if (!entry->absent) {
 			/*
 			 * Entry was present but is now deleted.
@@ -1201,15 +3068,22 @@ dbmw_delete(dbmw_t *dw, const void *key)
 			 * of cached entries down.
 			 */
 
+			DBMW_LOCK(dw);
+
 			if (entry->dirty)
 				dw->count_needs_sync = TRUE;	/* Deferred delete */
 			else
 				dw->cached--;					/* One less entry in database */
 
-			fill_entry(dw, entry, NULL, 0);
+			DBMW_UNLOCK(dw);
+
+			dbmw_fill_entry(dw, entry, NULL, 0);
 			entry->absent = TRUE;
 		}
 		hash_list_moveto_tail(dw->keys, key);
+
+		if (flags & DBMW_DELETE_F_UNLOCK)
+			usrlock_unlock(ct->ulock);
 
 	} else {
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_DELETE)) {
@@ -1238,9 +3112,9 @@ dbmw_delete(dbmw_t *dw, const void *key)
 		 */
 
 		if (0 == dw->value_size) {
-			WALLOC0(entry);
+			entry = dbmw_alloc_cached(dw->mt != NULL);
 			entry->absent = TRUE;
-			(void) allocate_entry(dw, key, entry);
+			(void) dbmw_allocate_entry(dw, key, entry);
 
 			if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
 				dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
@@ -1248,13 +3122,65 @@ dbmw_delete(dbmw_t *dw, const void *key)
 			}
 		}
 	}
+
+	DBMW_WRITE_UNLOCK(dw);
+}
+
+/**
+ * Delete key from database.
+ */
+void
+dbmw_delete(dbmw_t *dw, const void *key)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has been configured for thread-safety, one must not
+	 * call dbmw_delete() directly unless the DB is locked (write-locked,
+	 * to guarantee exclusive access).
+	 */
+
+	if G_UNLIKELY(!DBMW_IS_WRITE_LOCKED(dw)) {
+		s_carp_once("%s(): should not be called on thread-safe "
+			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
+	}
+
+	return dbmw_delete_internal(dw, key, 0);
+}
+
+/**
+ * Delete (locked) key from database and unlock it.
+ */
+void
+dbmw_delete_unlock(dbmw_t *dw, const void *key)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_delete() but warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_delete()",
+			G_STRFUNC, dw->name);
+		return dbmw_delete(dw, key);
+	}
+
+	/*
+	 * Continuing here means we are dealing with a multi-threaded DBMW.
+	 */
+
+	return dbmw_delete_internal(dw, key, DBMW_DELETE_F_UNLOCK);
 }
 
 /**
  * Map iterator to free cached entries.
  */
 static bool
-free_cached(void *key, void *value, void *data)
+dbmw_free_cached_kv(void *key, void *value, void *data)
 {
 	dbmw_t *dw = data;
 	struct cached *entry = value;
@@ -1262,9 +3188,9 @@ free_cached(void *key, void *value, void *data)
 	dbmw_check(dw);
 	g_assert(!entry->len == !entry->data);
 
-	free_value(dw, entry, TRUE);
+	dbmw_free_value(dw, entry, TRUE);
 	wfree(key, dbmw_keylen(dw, key));
-	WFREE(entry);
+	dbmw_free_cached(entry);
 	return TRUE;
 }
 
@@ -1282,8 +3208,12 @@ dbmw_clear_cache(dbmw_t *dw)
 	 * to free both at the same time.
 	 */
 
+	DBMW_WRITE_LOCK(dw);
+
 	hash_list_clear(dw->keys);
-	map_foreach_remove(dw->values, free_cached, dw);
+	map_foreach_remove(dw->values, dbmw_free_cached_kv, dw);
+
+	DBMW_WRITE_UNLOCK(dw);
 }
 
 /**
@@ -1294,15 +3224,61 @@ dbmw_clear_cache(dbmw_t *dw)
 bool
 dbmw_clear(dbmw_t *dw)
 {
+	dbmw_check(dw);
+
 	if (!dbmap_clear(dw->dm))
 		return FALSE;
 
+	DBMW_WRITE_LOCK(dw);
+
 	dbmw_clear_cache(dw);
+
+	DBMW_LOCK(dw);
 	dw->ioerr = FALSE;
 	dw->count_needs_sync = FALSE;
 	dw->cached = 0;
+	DBMW_UNLOCK(dw);
+
+	DBMW_WRITE_UNLOCK(dw);
 
 	return TRUE;
+}
+
+/**
+ * Discard the multi-threaded extension, if present, nullifying its pointer.
+ */
+static void
+dbmw_threaded_destroy_null(const dbmw_t *dw, struct dbmw_threaded **dmt_ptr)
+{
+	struct dbmw_threaded *dmt = *dmt_ptr;
+
+	if (dmt != NULL) {
+		dbmw_threaded_check(dmt);
+
+		pmsg_free_null(&dmt->mb);
+		rwlock_destroy(&dmt->cache_lock);
+		mutex_destroy(&dmt->lock);
+
+		if (dmt->ret != NULL) {
+			int i;
+
+			for (i = 0; i < THREAD_MAX; i++) {
+				struct dbmw_returns *r = &dmt->ret[i];
+
+				if (r->len != 0) {
+					if (dw->valfree != NULL)
+						(*dw->valfree)(r->data, r->len);
+					WFREE_NULL(r->data, r->len);
+				}
+			}
+
+			WFREE_ARRAY_NULL(dmt->ret, THREAD_MAX);
+		}
+
+		dmt->magic = 0;
+		WFREE(dmt);
+		*dmt_ptr = NULL;
+	}
 }
 
 /**
@@ -1318,10 +3294,12 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 			"(read cache hits = %.2f%% on %s request%s, "
 			"write cache hits = %.2f%% on %s request%s)",
 			dw->name, dbmw_map_type(dw) == DBMAP_SDBM ? "sdbm" : "map",
-			dw->r_hits * 100.0 / MAX(1, dw->r_access),
-			uint64_to_string(dw->r_access), plural(dw->r_access),
-			dw->w_hits * 100.0 / MAX(1, dw->w_access),
-			uint64_to_string2(dw->w_access), plural(dw->w_access));
+			AU64_VALUE(&dw->r_hits) * 100.0 / MAX(1, AU64_VALUE(&dw->r_access)),
+			uint64_to_string(AU64_VALUE(&dw->r_access)),
+			plural(AU64_VALUE(&dw->r_access)),
+			AU64_VALUE(&dw->w_hits) * 100.0 / MAX(1, AU64_VALUE(&dw->w_access)),
+			uint64_to_string2(AU64_VALUE(&dw->w_access)),
+			plural(AU64_VALUE(&dw->w_access)));
 	}
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_DESTROY)) {
@@ -1329,10 +3307,20 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 			"(read cache hits = %.2f%% on %s request%s, "
 			"write cache hits = %.2f%% on %s request%s)",
 			G_STRFUNC, dbmw_map_type(dw) == DBMAP_SDBM ? "sdbm" : "map",
-			dw->r_hits * 100.0 / MAX(1, dw->r_access),
-			uint64_to_string(dw->r_access), plural(dw->r_access),
-			dw->w_hits * 100.0 / MAX(1, dw->w_access),
-			uint64_to_string2(dw->w_access), plural(dw->w_access));
+			AU64_VALUE(&dw->r_hits) * 100.0 / MAX(1, AU64_VALUE(&dw->r_access)),
+			uint64_to_string(AU64_VALUE(&dw->r_access)),
+			plural(AU64_VALUE(&dw->r_access)),
+			AU64_VALUE(&dw->w_hits) * 100.0 / MAX(1, AU64_VALUE(&dw->w_access)),
+			uint64_to_string2(AU64_VALUE(&dw->w_access)),
+			plural(AU64_VALUE(&dw->w_access)));
+	}
+
+	DBMW_WRITE_LOCK(dw);
+
+	if (0 != AU64_VALUE(&dw->lost_flush)) {
+		s_warning("DBMW \"%s\" lost %s value%s during cache flushes",
+			dw->name, uint64_to_string(AU64_VALUE(&dw->lost_flush)),
+			plural(AU64_VALUE(&dw->lost_flush)));
 	}
 
 	/*
@@ -1348,9 +3336,9 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 	hash_list_free(&dw->keys);
 	map_destroy(dw->values);
 
-	if (dw->mb)
-		pmsg_free(dw->mb);
+	pmsg_free_null(&dw->mb);
 	bstr_free(&dw->bs);
+	dbmw_threaded_destroy_null(dw, &dw->mt);	/* Releases the write lock */
 
 	if (close_map)
 		dbmap_destroy(dw->dm);
@@ -1375,6 +3363,28 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 
 	entry = map_lookup(dw->values, key);
 	if (entry != NULL) {
+		/*
+		 * If entry is locked and the lock does not belong to this thread,
+		 * we need to skip the entry for now.  We shall traverse it later
+		 * when we iterate over the cache because we're not setting the
+		 * entry->traversed flag.
+		 *
+		 * We need to mark it as skipped bcause it may be clean and the
+		 * only entries we normally do not traverse in the cache would be
+		 * those which were dirty and not flushed to the database.
+		 */
+
+		if G_UNLIKELY(dw->mt != NULL && dbmw_entry_is_user_locked(entry)) {
+			struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+			if (!usrlock_is_owned(ct->ulock)) {
+				entry->skipped = TRUE;
+				return FALSE;			/* Do not delete, if removing */
+			}
+
+			/* Continue: entry is locked, but we own the lock! */
+		}
+
 		/*
 		 * Key / value pair is present in the cache.
 		 *
@@ -1425,17 +3435,11 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		 * Iterating over the map must not disrupt the cache.
 		 */
 
-		if (dw->unpack) {
+		if (dw->unpack != NULL) {
 			len = dw->value_size;
 			data = walloc(len);
 
-			bstr_reset(dw->bs, d->data, d->len, BSTR_F_ERROR);
-
-			if (!dbmw_deserialize(dw, dw->bs, data, len)) {
-				s_critical("DBMW \"%s\" deserialization error in %s(): %s",
-					dw->name,
-					stacktrace_function_name(dw->unpack),
-					bstr_error(dw->bs));
+			if (!dbmw_deserialize(dw, d->data, d->len, data)) {
 				/* Not calling value free routine on deserialization failures */
 				wfree(data, len);
 				return FALSE;
@@ -1448,8 +3452,8 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 			(*ctx->u.cb)(key, data, len, ctx->arg);
 		}
 
-		if (dw->unpack) {
-			if (dw->valfree)
+		if (dw->unpack != NULL) {
+			if (dw->valfree != NULL)
 				(*dw->valfree)(data, len);
 			wfree(data, len);
 		}
@@ -1477,6 +3481,18 @@ dbmw_foreach_remove_trampoline(void *key, dbmap_datum_t *d, void *arg)
 }
 
 /**
+ * Warn about skipped locked entries during traversal.
+ */
+static void
+dbmw_foreach_warn_skipped(const dbmw_t *dw,
+	func_ptr_t cb, size_t skipped, const char *caller)
+{
+	s_warning("%s(): skipped %zu locked entr%s during %s() over DBMW \"%s\"",
+		caller, skipped, plural_y(skipped), stacktrace_function_name(cb),
+		dw->name);
+}
+
+/**
  * Iterate over the DB, invoking the callback on each item along with the
  * supplied argument.
  */
@@ -1492,6 +3508,8 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", G_STRFUNC,
 			stacktrace_function_name(cb), arg);
 	}
+
+	DBMW_WRITE_LOCK(dw);
 
 	/*
 	 * Before iterating we flush the deleted keys we know about in the cache
@@ -1532,8 +3550,13 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 	fctx.u.cb = dbmw_foreach_trampoline;
 
 	map_foreach(dw->values, cache_finish_traversal, &fctx);
+
+	DBMW_LOCK(dw);
 	dw->cached = fctx.cached;
 	dw->count_needs_sync = FALSE;	/* We just counted items the slow way! */
+	DBMW_UNLOCK(dw);
+
+	DBMW_WRITE_UNLOCK(dw);
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p)"
@@ -1541,6 +3564,9 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 			stacktrace_function_name(cb), arg,
 			PLURAL_Y(dw->cached));
 	}
+
+	if G_UNLIKELY(fctx.locked != 0)
+		dbmw_foreach_warn_skipped(dw, cb, fctx.locked, G_STRFUNC);
 }
 
 /**
@@ -1562,6 +3588,8 @@ dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg)
 		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", G_STRFUNC,
 			stacktrace_function_name(cbr), arg);
 	}
+
+	DBMW_WRITE_LOCK(dw);
 
 	/*
 	 * Before iterating we flush the deleted keys we know about in the cache
@@ -1608,8 +3636,13 @@ dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg)
 
 	map_foreach(dw->values, cache_finish_traversal, &fctx);
 	map_foreach_remove(dw->values, cache_free_removable, dw);
+
+	DBMW_LOCK(dw);
 	dw->cached = fctx.cached;
 	dw->count_needs_sync = FALSE;	/* We just counted items the slow way! */
+	DBMW_UNLOCK(dw);
+
+	DBMW_WRITE_UNLOCK(dw);
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p): "
@@ -1620,6 +3653,9 @@ dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg)
 			pruned, fctx.removed, pruned + fctx.removed,
 			PLURAL_Y(dw->cached));
 	}
+
+	if G_UNLIKELY(fctx.locked != 0)
+		dbmw_foreach_warn_skipped(dw, (func_ptr_t) cbr, fctx.locked, G_STRFUNC);
 
 	return pruned + fctx.removed;
 }
