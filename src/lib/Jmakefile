@@ -264,6 +264,7 @@ LSRC = \
 	tsig.c \
 	url.c \
 	urn.c \
+	usrlock.c \
 	utf8.c \
 	vector.c \
 	vendors.c \

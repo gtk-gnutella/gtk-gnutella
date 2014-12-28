@@ -70,6 +70,7 @@
 #include "tm.h"
 #include "tpool.h"
 #include "tsig.h"
+#include "usrlock.h"
 #include "vmea.h"
 #include "waiter.h"
 #include "walloc.h"
@@ -95,7 +96,7 @@ static void G_NORETURN
 usage(void)
 {
 	fprintf(stderr,
-		"Usage: %s [-hejsvwxABCDEFHIKLMNOPQRSUVWX]\n"
+		"Usage: %s [-hejsvwxABCDEFHIKLMNOPQRSUVWXY]\n"
 		"       [-a type] [-b size] [-c CPU]\n"
 		"       [-f count] [-n count] [-r percent] [-t ms] [-T msecs]\n"
 		"       [-z fn1,fn2...]\n"
@@ -136,6 +137,7 @@ usage(void)
 		"  -V : test thread event queue (TEQ)\n"
 		"  -W : test local event queue (EVQ)\n"
 		"  -X : exercise concurrent memory allocation\n"
+		"  -Y : test the user locks\n"
 		"Values given as decimal, hexadecimal (0x), octal (0) or binary (0b)\n"
 		"Allocators: r=random mix, h=halloc, v=vmm_alloc, w=walloc, x=xmalloc\n"
 		, getprogname());
@@ -1307,6 +1309,272 @@ test_qlock(void)
 			G_STRFUNC, qlock_type(q));
 		fflush(stdout);
 	}
+}
+
+struct test_uthreads_arg {
+	usrlock_t *up[2];
+	usrlock_t *ur[2];
+	barrier_t *b;
+	int n;
+};
+
+static void *
+test_uthreads(void *arg)
+{
+	const char *tname = thread_name();
+	struct test_uthreads_arg *a = arg;
+	usrlock_t *up[2];
+	usrlock_t *ur[2];
+	barrier_t *b = a->b;
+	int n = a->n;
+	int o;
+	bool got = FALSE;
+
+	s_info("%s - starting concurrent usrlock tests (n=%d)", tname, n);
+
+	memcpy(&up[0], &a->up[0], sizeof up);
+	memcpy(&ur[0], &a->ur[0], sizeof ur);
+	WFREE(a);
+
+	barrier_wait(b);
+
+	s_info("grabbing plain lock #%d", n);
+
+	switch (usrlock_lock(up[n])) {
+	case USRLOCK_OK:
+		s_info("OK, got lock #%d directly", n);
+		break;
+	case USRLOCK_WAIT:
+		s_info("have to wait for lock #%d...", n);
+		usrlock_wait();
+		s_info("OK, got lock #%d now", n);
+		break;
+	case USRLOCK_DEADLOCK:
+		s_error("unexpected deadlock");
+	}
+
+	barrier_wait(b);
+
+	s_info("grabbing recursive lock #%d", n);
+
+	switch (usrlock_lock(ur[n])) {
+	case USRLOCK_OK:
+		s_info("OK, got lock #%d directly", n);
+		break;
+	case USRLOCK_WAIT:
+		s_info("have to wait for lock #%d...", n);
+		usrlock_wait();
+		s_info("OK, got lock #%d now", n);
+		break;
+	case USRLOCK_DEADLOCK:
+		s_error("unexpected deadlock");
+	}
+
+	barrier_wait(b);
+
+	o = 1 - n;		/* The other lock */
+
+	switch (usrlock_lock(ur[o])) {
+	case USRLOCK_OK:
+		s_error("weird, got lock #%d directly", o);
+		break;
+	case USRLOCK_WAIT:
+		s_info("have to wait for %p, aka lock #%d...", ur[o], o);
+		usrlock_wait();
+		s_info("OK, got lock #%d now", o);
+		got = TRUE;
+		break;
+	case USRLOCK_DEADLOCK:
+		s_info("good, deadlock detected for %p, aka lock #%d", ur[o], o);
+		s_info("releasing %p, aka lock #%d to clear deadlock", ur[n], n);
+		usrlock_unlock(ur[n]);
+		break;
+	}
+
+	barrier_wait(b);
+	barrier_free_null(&b);
+
+	if (got) {
+		s_info("finally releasing %p, aka lock #%d", ur[o], o);
+		usrlock_unlock(ur[o]);
+		s_info("still holding initial lock %p, aka lock #%d", ur[n], n);
+	}
+
+	s_info("exiting, expect forced release of its lock%s", got ? "s" : "");
+
+	return NULL;
+}
+
+static void
+test_usrlock(void)
+{
+	usrlock_t *up1, *up2, *ur1, *ur2;
+	int t[2];
+	uint i;
+	barrier_t *b;
+	struct test_uthreads_arg args;
+
+	s_info("%s starting, will be launching %s()", thread_name(),
+		stacktrace_function_name(test_uthreads));
+
+	/* The mono-threaded "cannot fail" sequence */
+
+	printf("%s(): mono-threaded tests...\n", G_STRFUNC);
+	fflush(stdout);
+
+	up1 = usrlock_plain_create();
+	ur1 = usrlock_recursive_create();
+
+	if (!usrlock_lock_try(ur1))
+		s_error("cannot lock recursive lock");
+
+	if (!usrlock_lock_try(up1))
+		s_error("cannot lock plain lock");
+
+	if (usrlock_lock_try(up1))
+		s_error("can lock plain lock multiple times");
+
+	if (!usrlock_lock_try(ur1))
+		s_error("cannot lock recursive lock multiple times");
+
+	s_info("expect a deadlock CRITICAL here...");
+
+	if (USRLOCK_DEADLOCK != usrlock_lock(up1))
+		s_error("cannot detect deadlock with plain locks");
+
+	s_info("OK, got it");
+
+	if (USRLOCK_OK != usrlock_lock(ur1))
+		s_error("cannot lock plain lock multiple times");
+
+	/* Note: on purpose out-of-order unlocking, OK with user locks! */
+	usrlock_unlock(ur1);
+	usrlock_unlock(ur1);
+	usrlock_unlock(ur1);
+	usrlock_unlock(up1);
+
+	printf("%s(): mono-threaded tests succeded.\n", G_STRFUNC);
+	fflush(stdout);
+
+	printf("%s(): multi-threaded tests...\n", G_STRFUNC);
+	fflush(stdout);
+
+	b = barrier_new(1 + N_ITEMS(t));
+	up2 = usrlock_plain_create();
+	ur2 = usrlock_recursive_create();
+
+	args.up[0] = up1;
+	args.up[1] = up2;
+	args.ur[0] = ur1;
+	args.ur[1] = ur2;
+
+	for (i = 0; i < N_ITEMS(t); i++) {
+		struct test_uthreads_arg *a = WCOPY(&args);
+
+		a->b = barrier_refcnt_inc(b);
+		a->n = i;
+
+		t[i] = thread_create(test_uthreads, a, 0, 0);
+		if (-1 == t[i])
+			s_error("%s() cannot create thread %u: %m", G_STRFUNC, i);
+	}
+
+	printf("%s(): waiting for threads to start...\n", G_STRFUNC);
+	fflush(stdout);
+	barrier_master_wait(b);
+
+	printf("%s(): done!\n", G_STRFUNC);
+	fflush(stdout);
+
+	printf("%s(): grabbing both plain locks\n", G_STRFUNC);
+	fflush(stdout);
+
+	if (USRLOCK_OK != usrlock_lock(up1))
+		s_error("cannot grab up1");
+
+	if (USRLOCK_OK != usrlock_lock(up2))
+		s_error("cannot grab up2");
+
+	printf("%s(): releasing threads\n", G_STRFUNC);
+	fflush(stdout);
+
+	barrier_release(b);
+
+	printf("%s(): releasing up1\n", G_STRFUNC);
+	fflush(stdout);
+
+	usrlock_unlock(up1);
+	thread_sleep_ms(50);	/* Try to make thread #2 wait for its lock */
+
+	printf("%s(): releasing up2\n", G_STRFUNC);
+	fflush(stdout);
+
+	usrlock_unlock(up2);
+
+	barrier_master_wait(b);
+
+	printf("%s(): OK, both threads got their lock\n", G_STRFUNC);
+	fflush(stdout);
+
+	printf("%s(): grabbing both recursive locks\n", G_STRFUNC);
+	fflush(stdout);
+
+	if (USRLOCK_OK != usrlock_lock(ur1))
+		s_error("cannot grab ur1");
+
+	if (USRLOCK_OK != usrlock_lock(ur2))
+		s_error("cannot grab ur2");
+
+	printf("%s(): releasing threads\n", G_STRFUNC);
+	fflush(stdout);
+
+	barrier_release(b);
+
+	printf("%s(): releasing ur2\n", G_STRFUNC);
+	fflush(stdout);
+
+	usrlock_unlock(ur2);
+	thread_sleep_ms(50);	/* Try to make thread #1 wait for its lock */
+
+	printf("%s(): releasing ur1\n", G_STRFUNC);
+	fflush(stdout);
+
+	usrlock_unlock(ur1);
+
+	barrier_master_wait(b);
+
+	printf("%s(): OK, both threads got their lock\n", G_STRFUNC);
+	fflush(stdout);
+
+	printf("%s(): now expect a CRITICAL deadlock condition\n", G_STRFUNC);
+	fflush(stdout);
+
+	barrier_release(b);
+	barrier_master_wait(b);
+
+	printf("%s(): letting thread release its lock\n", G_STRFUNC);
+	fflush(stdout);
+
+	barrier_release(b);
+	barrier_free_null(&b);
+
+	printf("%s(): waiting for threads to terminate...\n", G_STRFUNC);
+	fflush(stdout);
+
+	for (i = 0; i < N_ITEMS(t); i++) {
+		thread_join(t[i], NULL);
+	}
+
+	printf("%s(): destroying user locks...\n", G_STRFUNC);
+	fflush(stdout);
+
+	for (i = 0; i < 2; i++) {
+		usrlock_destroy_null(&args.up[i]);
+		usrlock_destroy_null(&args.ur[i]);
+	}
+
+	printf("%s(): multi-threaded tests done.\n", G_STRFUNC);
+	fflush(stdout);
 }
 
 static void
@@ -2578,9 +2846,9 @@ main(int argc, char **argv)
 	bool inter = FALSE, forking = FALSE, aqueue = FALSE, rwlock = FALSE;
 	bool signals = FALSE, barrier = FALSE, overflow = FALSE, memory = FALSE;
 	bool stats = FALSE, teq = FALSE, cancel = FALSE, dam = FALSE, evq = FALSE;
-	bool interrupts = FALSE, qlock = FALSE, tpool = FALSE;
+	bool interrupts = FALSE, qlock = FALSE, tpool = FALSE, usrlock = FALSE;
 	unsigned repeat = 1, play_time = 0;
-	const char options[] = "a:b:c:ef:hjn:r:st:vwxz:ABCDEFHIKLMNOPQRST:UVWX";
+	const char options[] = "a:b:c:ef:hjn:r:st:vwxz:ABCDEFHIKLMNOPQRST:UVWXY";
 
 	progstart(argc, argv);
 	thread_set_main(TRUE);		/* We're the main thread, we can block */
@@ -2654,6 +2922,9 @@ main(int argc, char **argv)
 			break;
 		case 'X':			/* exercise memory allocation */
 			memory = TRUE;
+			break;
+		case 'Y':			/* test user locks */
+			usrlock = TRUE;
 			break;
 		case 'a':			/* choose allocator for -X tests */
 			allocator = *optarg;
@@ -2733,6 +3004,9 @@ main(int argc, char **argv)
 
 	if (qlock)
 		test_qlock();
+
+	if (usrlock)
+		test_usrlock();
 
 	if (sem)
 		test_semaphore(emulated);

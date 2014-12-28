@@ -336,6 +336,7 @@ LSRC = \
 	tsig.c \
 	url.c \
 	urn.c \
+	usrlock.c \
 	utf8.c \
 	vector.c \
 	vendors.c \
@@ -561,6 +562,7 @@ LOBJ = \
 	tsig.o \
 	url.o \
 	urn.o \
+	usrlock.o \
 	utf8.o \
 	vector.o \
 	vendors.o \

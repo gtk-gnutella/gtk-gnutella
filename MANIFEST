@@ -1053,6 +1053,8 @@ src/lib/url.c
 src/lib/url.h
 src/lib/urn.c
 src/lib/urn.h
+src/lib/usrlock.c
+src/lib/usrlock.h
 src/lib/utf8.c
 src/lib/utf8.h
 src/lib/utf8_tables.h
