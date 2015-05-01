@@ -112,12 +112,14 @@ typedef struct dbg_config {
 #define DBG_DSF_DEBUGGING	(1U << 7)	/**< Debug plugging */
 #define DBG_DSF_DESTROY		(1U << 8)	/**< Destruction of data structure */
 #define DBG_DSF_ITERATOR	(1U << 9)	/**< Iterators */
-#define DBG_DSF_USR1		(1U << 10)	/**< User-specific flag #1 */
-#define DBG_DSF_USR2		(1U << 11)	/**< User-specific flag #2 */
-#define DBG_DSF_USR3		(1U << 12)	/**< User-specific flag #3 */
-#define DBG_DSF_LOG1		(1U << 13)	/**< Data-structure specific flag #1 */
-#define DBG_DSF_LOG2		(1U << 14)	/**< Data-structure specific flag #2 */
-#define DBG_DSF_LOG3		(1U << 15)	/**< Data-structure specific flag #3 */
+#define DBG_DSF_LOCK		(1U << 10)	/**< Data locking / unlocking */
+
+#define DBG_DSF_USR1		(1U << 25)	/**< User-specific flag #1 */
+#define DBG_DSF_USR2		(1U << 26)	/**< User-specific flag #2 */
+#define DBG_DSF_USR3		(1U << 27)	/**< User-specific flag #3 */
+#define DBG_DSF_LOG1		(1U << 28)	/**< Data-structure specific flag #1 */
+#define DBG_DSF_LOG2		(1U << 29)	/**< Data-structure specific flag #2 */
+#define DBG_DSF_LOG3		(1U << 30)	/**< Data-structure specific flag #3 */
 
 #define DBG_DSF_ALL			0xffffffff	/**< All 32 debugging flags */
 
