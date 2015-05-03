@@ -118,6 +118,7 @@
 #include "lib/crash.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
+#include "lib/debug.h"
 #include "lib/endian.h"
 #include "lib/hashing.h"		/* For pointer_hash() */
 #include "lib/hashlist.h"
@@ -144,6 +145,14 @@
 #include "lib/xmalloc.h"
 
 #include "lib/override.h"		/* Must be the last header included */
+
+/*
+ * If enabled, turns debugging configuration for the DBM wrapper, which will
+ * generate a lot of traces!
+ */
+#if 0
+#define GUESS_DBMW_DEBUG
+#endif
 
 #define GUESS_QK_DB_CACHE_SIZE	1024	/**< Cached amount of query keys */
 #define GUESS_QK_MAP_CACHE_SIZE	64		/**< # of SDBM pages to cache */
@@ -409,6 +418,22 @@ guess_qk_rpc_check(const struct guess_qk_rpc * const ctx)
 	g_assert(GUESS_QK_RPC_MAGIC == ctx->magic);
 }
 
+#ifdef GUESS_DBMW_DEBUG
+/**
+ * Debugging configuration for the DBM wrapper.
+ */
+static dbg_config_t qkdata_dbmw_dbg = {
+	"GUESS QKDATA ",						/* prefix */
+	"DBMW",									/* type */
+	0, 0,									/* level, flags */
+	(stringify_fn_t) dbmw_name,				/* o2str */
+	(stringify_fn_t) gnet_host_to_string,	/* k2str */
+	NULL,									/* klen2str */
+	NULL,									/* v2str */
+	NULL,									/* vlen2str */
+};
+#endif	/* GUESS_DBMW_DEBUG */
+
 static hevset_t *gqueries;				/**< Running GUESS queries */
 static hikset_t *gmuid;					/**< MUIDs of active queries */
 static htable_t *pending;				/**< Pending pong acknowledges */
@@ -653,6 +678,23 @@ guess_id_create(void)
 
 /**
  * Get qkdata from database, returning NULL if not found.
+ *
+ * The returned value is a thread-private copy that must not be modified.
+ */
+static const struct qkdata *
+get_qkdata_readonly(const gnet_host_t *host)
+{
+	if G_UNLIKELY(NULL == db_qkdata)
+		return NULL;
+
+	return dbmw_read_private(db_qkdata, host, NULL);
+}
+
+/**
+ * Get qkdata from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct qkdata *
 get_qkdata(const gnet_host_t *host)
@@ -662,7 +704,7 @@ get_qkdata(const gnet_host_t *host)
 	if G_UNLIKELY(NULL == db_qkdata)
 		return NULL;
 
-	qk = dbmw_read(db_qkdata, host, NULL);
+	qk = dbmw_read_lock(db_qkdata, host, NULL);
 
 	if (NULL == qk) {
 		if (dbmw_has_ioerr(db_qkdata)) {
@@ -683,7 +725,7 @@ delete_qkdata(const gnet_host_t *host)
 {
 	guess_cache_remove(&guess_02_cache, host);		/* In case it is there */
 	guess_cache_remove(&guess_g2_cache, host);		/* In case it is there */
-	dbmw_delete(db_qkdata, host);
+	dbmw_delete_unlock(db_qkdata, host);
 	gnet_stats_dec_general(GNR_GUESS_CACHED_QUERY_KEYS_HELD);
 
 	if (GNET_PROPERTY(guess_client_debug) > 5) {
@@ -1139,9 +1181,12 @@ guess_host_set_flags(const gnet_host_t *h, uint32 flags)
 	if (qk != NULL) {
 		if ((qk->flags & flags) != flags) {
 			qk->flags |= flags;
-			dbmw_write(db_qkdata, h, PTRLEN(qk));
+			dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
+			return;
 		}
 	}
+
+	dbmw_key_unlock(db_qkdata, h);
 }
 
 /**
@@ -1157,9 +1202,12 @@ guess_host_clear_flags(const gnet_host_t *h, uint32 flags)
 	if (qk != NULL) {
 		if (qk->flags & flags) {
 			qk->flags &= ~flags;
-			dbmw_write(db_qkdata, h, PTRLEN(qk));
+			dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
+			return;
 		}
 	}
+
+	dbmw_key_unlock(db_qkdata, h);
 }
 
 /**
@@ -1177,10 +1225,13 @@ guess_host_set_v2(const gnet_host_t *h)
 			qk->flags |= GUESS_F_PONG_IPP;
 			guess_02_hosts++;
 			gnet_stats_inc_general(GNR_GUESS_CACHED_02_HOSTS_HELD);
-			dbmw_write(db_qkdata, h, PTRLEN(qk));
+			dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
 			guess_cache_add(&guess_02_cache, h);
+			return;
 		}
 	}
+
+	dbmw_key_unlock(db_qkdata, h);
 }
 
 /**
@@ -1198,10 +1249,13 @@ guess_host_clear_v2(const gnet_host_t *h)
 			qk->flags &= ~GUESS_F_PONG_IPP;
 			guess_02_hosts--;
 			gnet_stats_dec_general(GNR_GUESS_CACHED_02_HOSTS_HELD);
-			dbmw_write(db_qkdata, h, PTRLEN(qk));
+			dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
 			guess_cache_remove(&guess_02_cache, h);
+			return;
 		}
 	}
+
+	dbmw_key_unlock(db_qkdata, h);
 }
 
 /**
@@ -1265,7 +1319,7 @@ guess_traffic_from(const gnet_host_t *h, uint32 flags)
 
 	qk->last_seen = tm_time();
 	qk->timeouts = 0;
-	dbmw_write(db_qkdata, h, PTRLEN(qk));
+	dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
 }
 
 /**
@@ -1293,7 +1347,9 @@ guess_timeout_from(const gnet_host_t *h)
 	if (qk != NULL) {
 		qk->last_timeout = tm_time();
 		qk->timeouts++;
-		dbmw_write(db_qkdata, h, PTRLEN(qk));
+		dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
+	} else {
+		dbmw_key_unlock(db_qkdata, h);
 	}
 }
 
@@ -1322,7 +1378,7 @@ guess_timeout_reset(const gnet_host_t *h, struct qkdata *qk)
 			g_debug("GUESS resetting timeouts for %s", gnet_host_to_string(h));
 		}
 		qk->timeouts = 0;
-		dbmw_write(db_qkdata, h, PTRLEN(qk));
+		dbmw_write_locked(db_qkdata, h, PTRLEN(qk));
 	}
 }
 
@@ -1350,10 +1406,10 @@ guess_record_g2(const gnet_host_t *h)
 		guess_g2_hosts++;
 		gnet_stats_inc_general(GNR_GUESS_CACHED_G2_HOSTS_HELD);
 
-		dbmw_write(db_qkdata, h, PTRLEN(qk));
+		dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
 	} else if (!(qk->flags & GUESS_F_G2)) {
 		qk->flags |= GUESS_F_G2;
-		dbmw_write(db_qkdata, h, PTRLEN(qk));
+		dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
 	}
 }
 
@@ -1383,15 +1439,17 @@ static bool
 guess_can_recontact(const gnet_host_t *h)
 {
 	struct qkdata *qk;
+	bool result = TRUE;
 
 	qk = get_qkdata(h);
 
 	if (qk != NULL) {
 		guess_timeout_reset(h, qk);
-		return guess_can_recontact_qk(qk);
+		result = guess_can_recontact_qk(qk);
 	}
 
-	return TRUE;
+	dbmw_key_unlock(db_qkdata, h);
+	return result;
 }
 
 /**
@@ -1426,15 +1484,17 @@ static time_t
 guess_earliest_contact_time(const gnet_host_t *h)
 {
 	struct qkdata *qk;
+	time_t result = 0;
 
 	qk = get_qkdata(h);
 
 	if (qk != NULL) {
 		guess_timeout_reset(h, qk);
-		return guess_earliest_contact_time_qk(qk);
+		result = guess_earliest_contact_time_qk(qk);
 	}
 
-	return 0;
+	dbmw_key_unlock(db_qkdata, h);
+	return result;
 }
 
 /**
@@ -1444,15 +1504,17 @@ static bool
 guess_should_skip(const gnet_host_t *h)
 {
 	struct qkdata *qk;
+	bool result = FALSE;
 
 	qk = get_qkdata(h);
 
 	if (qk != NULL) {
 		guess_timeout_reset(h, qk);
-		return qk->timeouts >= GUESS_MAX_TIMEOUTS;
-	} else {
-		return FALSE;
+		result = qk->timeouts >= GUESS_MAX_TIMEOUTS;
 	}
+
+	dbmw_key_unlock(db_qkdata, h);
+	return result;
 }
 
 /**
@@ -1832,6 +1894,7 @@ guess_remove_link_cache(const gnet_host_t *h)
 			delete_qkdata(h);
 		}
 	}
+	dbmw_key_unlock(db_qkdata, h);
 
 	/*
 	 * Next handle removal from the link cache, if present.
@@ -1890,12 +1953,12 @@ guess_record_qk(const gnet_host_t *h, const void *buf, size_t len, bool g2)
 	 * data in the DBMW cache through free_qkdata().
 	 */
 
-	dbmw_write(db_qkdata, h, VARLEN(new_qk));
-
 	if (GNET_PROPERTY(guess_client_debug) > 4) {
 		g_debug("GUESS got %u-byte query key from %s%s",
 			new_qk.length, g2 ? "G2 " : "", gnet_host_to_string(h));
 	}
+
+	dbmw_write_unlock(db_qkdata, h, VARLEN(new_qk));
 
 	/*
 	 * Remove pending "query key" indication for the host: we can now use the
@@ -2161,7 +2224,7 @@ guess_handle_qa(guess_t *gq, const gnet_host_t *host, const g2_tree_t *t)
 
 	/*
 	 * We can get called when we get a /QA long after the GUESS RPC has expired
-	 * to parse the list of hosts and update the retry-after address, if any.
+	 * to parse the list of hosts and update the retry-after time, if any.
 	 * Hence we do not use guess_check() here.
 	 */
 
@@ -2214,6 +2277,7 @@ guess_handle_qa(guess_t *gq, const gnet_host_t *host, const g2_tree_t *t)
 					if (qk != NULL) {
 						time_t now = tm_time();
 						time_t ts = guess_extract_g2_ts(t);
+						time_t retry_after;
 
 						/*
 						 * It is important to use the remote side timestamp,
@@ -2229,7 +2293,12 @@ guess_handle_qa(guess_t *gq, const gnet_host_t *host, const g2_tree_t *t)
 
 						if (0 == ts)
 							ts = now;
-						qk->retry_after = MIN(ts, now) + ra;
+						retry_after = MIN(ts, now) + ra;
+
+						if (retry_after != qk->retry_after) {
+							qk->retry_after = retry_after;
+							dbmw_write_locked(db_qkdata, host, qk, sizeof *qk);
+						}
 					}
 
 					if (GNET_PROPERTY(guess_client_debug)) {
@@ -2387,6 +2456,9 @@ guess_handle_qa(guess_t *gq, const gnet_host_t *host, const g2_tree_t *t)
 			}
 		}
 	}
+
+	if (qk != NULL)
+		dbmw_key_unlock(db_qkdata, host);
 }
 
 /**
@@ -2910,7 +2982,7 @@ guess_key_still_valid(time_t last_update)
 static bool
 guess_has_valid_qk(const gnet_host_t *host)
 {
-	const struct qkdata *qk = get_qkdata(host);
+	const struct qkdata *qk = get_qkdata_readonly(host);
 
 	if (NULL == qk)
 		return FALSE;
@@ -3292,7 +3364,7 @@ guess_ping_host(void *host, void *u_data)
 
 	(void) u_data;
 
-	qk = get_qkdata(h);
+	qk = get_qkdata_readonly(h);
 	if (NULL == qk)
 		return;
 
@@ -3434,7 +3506,7 @@ guess_check_link_cache(void)
 
 		while (hash_list_iter_has_next(iter)) {
 			gnet_host_t *host = hash_list_iter_next(iter);
-			const struct qkdata *qk = get_qkdata(host);
+			const struct qkdata *qk = get_qkdata_readonly(host);
 
 			if (
 				qk != NULL &&
@@ -4400,7 +4472,7 @@ guess_got_query_key(enum udp_ping_ret type,
 		 */
 
 		{
-			const struct qkdata *qk = get_qkdata(host);
+			const struct qkdata *qk = get_qkdata_readonly(host);
 
 			g2 = qk != NULL && (qk->flags & GUESS_F_G2);
 
@@ -4757,7 +4829,7 @@ guess_send(guess_t *gq, const gnet_host_t *host)
 	 * Look for the existence of a query key in the cache.
 	 */
 
-	qk = get_qkdata(host);
+	qk = get_qkdata_readonly(host);
 
 	/*
 	 * Because we use the database to discriminate between Gnutella and G2
@@ -5866,6 +5938,14 @@ guess_init(void)
 		gnet_host_hash, gnet_host_equal, FALSE);
 
 	dbmw_set_map_cache(db_qkdata, GUESS_QK_MAP_CACHE_SIZE);
+	dbmw_thread_safe(db_qkdata);
+
+#ifdef GUESS_DBMW_DEBUG
+	qkdata_dbmw_dbg.flags =
+		DBG_DSF_UPDATE | DBG_DSF_CACHING | DBG_DSF_ACCESS | DBG_DSF_LOCK;
+	qkdata_dbmw_dbg.level = 20;
+	dbmw_set_debugging(db_qkdata, &qkdata_dbmw_dbg);
+#endif	/* GUESS_DBMW_DEBUG */
 
 	guess_cache_init(&guess_02_cache);
 	guess_cache_init(&guess_g2_cache);
