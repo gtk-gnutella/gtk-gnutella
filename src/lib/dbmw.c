@@ -705,6 +705,8 @@ dbmw_thread_safe(dbmw_t *dw)
 		mt->mb = pmsg_new(PMSG_P_DATA, NULL, dw->value_data_size + 1);
 	rwlock_init(&mt->cache_lock);
 	mutex_init(&mt->lock);
+
+	dbmap_thread_safe(dw->dm);
 }
 
 /**

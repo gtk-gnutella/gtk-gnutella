@@ -125,6 +125,7 @@ int dbmap_set_cachesize(dbmap_t *dm, long pages);
 int dbmap_set_deferred_writes(dbmap_t *dm, bool on);
 int dbmap_set_volatile(dbmap_t *dm, bool is_volatile);
 void dbmap_set_debugging(dbmap_t *dm, const struct dbg_config *dbg);
+void dbmap_thread_safe(dbmap_t *dm);
 
 #endif	/* _dbmap_h_ */
 

@@ -88,6 +88,7 @@ struct dbmap {
 	unsigned ioerr:1;		/**< Last operation raised an I/O error */
 	unsigned had_ioerr:1;	/**< Whether we ever had an I/O error */
 	unsigned validated:1;	/**< Whether we initiated an initial keychek */
+	unsigned thread_safe:1;	/**< Whether DBMAP was marked thread-safe */
 };
 
 static inline void
@@ -309,6 +310,14 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 	sdbm = dm->u.s.sdbm;
 
 	/*
+	 * We're about to iterate over the SDBM database, we need to lock it
+	 * if the DBMAP was marked thread-safe.
+	 */
+
+	if (dm->thread_safe)
+		sdbm_lock(sdbm);
+
+	/*
 	 * If there is a superblock, use it to read key count, then strip it.
 	 */
 
@@ -340,7 +349,8 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 				goto check_db;
 			}
 			dm->u.s.last_check = sblock.last_check;
-			return sblock.count;
+			count = sblock.count;
+			goto done;
 		} else {
 			if (common_dbg) {
 				s_debug("SDBM \"%s\": unexpected superblock, checking keys",
@@ -354,6 +364,8 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 		}
 	}
 
+	/* FALL THROUGH */
+
 check_db:
 	for (key = sdbm_firstkey_safe(sdbm); key.dptr; key = sdbm_nextkey(sdbm)) {
 		datum value = sdbm_value(sdbm);
@@ -362,9 +374,6 @@ check_db:
 		count++;
 	}
 
-	dm->validated = TRUE;
-	dm->u.s.last_check = tm_time();
-
 	if (sdbm_error(sdbm)) {
 		s_warning("SDBM \"%s\": I/O error after key counting, clearing",
 			sdbm_name(sdbm));
@@ -372,6 +381,15 @@ check_db:
 	} else if (common_dbg && expect_superblock) {
 		s_debug("SDBM \"%s\": found %zu key%s", sdbm_name(sdbm), PLURAL(count));
 	}
+
+	dm->validated = TRUE;
+	dm->u.s.last_check = tm_time();
+
+	/* FALL THROUGH */
+
+done:
+	if (dm->thread_safe)
+		sdbm_unlock(sdbm);
 
 	return count;
 }
@@ -1418,6 +1436,31 @@ dbmap_clear(dbmap_t *dm)
 	}
 
 	return FALSE;
+}
+
+/**
+ * Request that the DB map be thread-safe.
+ */
+void
+dbmap_thread_safe(dbmap_t *dm)
+{
+	dbmap_check(dm);
+
+	g_assert_log(!dm->thread_safe,
+		"%s(): can only mark DBMAP thread-safe once", G_STRFUNC);
+
+	switch (dm->type) {
+	case DBMAP_MAP:
+		map_thread_safe(dm->u.m.map);
+		break;
+	case DBMAP_SDBM:
+		sdbm_thread_safe(dm->u.s.sdbm);
+		break;
+	case DBMAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+
+	dm->thread_safe = TRUE;
 }
 
 /**
