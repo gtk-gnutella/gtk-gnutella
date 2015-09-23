@@ -61,6 +61,9 @@
 
 #include "override.h"			/* Must be the last header included */
 
+#define DBMAP_F_ITER_LOOSE		(1 << 0)	/* Requesting loose iteration */
+#define DBMAP_F_ITER_ALLKEYS	(1 << 1)	/* Want all keys */
+
 enum dbmap_magic { DBMAP_MAGIC = 0x5890dc4fU };
 
 /**
@@ -169,7 +172,7 @@ dbmap_sdbm_store_superblock(const dbmap_t *dm)
 	mb = pmsg_new(PMSG_P_DATA, NULL, 512);
 	pmsg_write_u8(mb, DBMAP_SUPERKEY_VERSION);
 	pmsg_write_be32(mb, dm->key_size);
-	pmsg_write_be32(mb, dm->count);
+	pmsg_write_be32(mb, dbmap_count(dm));
 	pmsg_write_be32(mb, flags);
 	pmsg_write_time(mb, dm->u.s.last_check);
 
@@ -251,9 +254,11 @@ dbmap_sdbm_strip_superblock(DBM *sdbm)
 
 	key.dptr = deconstify_pointer(dbmap_superkey);
 	key.dsize = CONST_STRLEN(dbmap_superkey);
-
-	if (0 == sdbm_delete(sdbm, key))
+	
+	if (0 == sdbm_delete(sdbm, key)) {
+		sdbm_delta_reset(sdbm);		/* Do not count removal of superblock */
 		return TRUE;
+	}
 
 	s_warning("SDBM \"%s\": cannot strip superblock: %m", sdbm_name(sdbm));
 
@@ -460,12 +465,10 @@ dbmap_count(const dbmap_t *dm)
 {
 	dbmap_check(dm);
 
-	if (DBMAP_MAP == dm->type) {
-		size_t count = map_count(dm->u.m.map);
-		g_assert(dm->count == count);
-	}
+	if (DBMAP_MAP == dm->type)
+		return map_count(dm->u.m.map);
 
-	return dm->count;
+	return dm->count + sdbm_delta(dm->u.s.sdbm);
 }
 
 /**
@@ -576,7 +579,6 @@ dbmap_create_from_map(size_t key_size, dbmap_keylen_t key_len, map_t *map)
 	dm->type = DBMAP_MAP;
 	dm->key_size = key_size;
 	dm->key_len = key_len;
-	dm->count = map_count(map);
 	dm->u.m.map = map;
 
 	return dm;
@@ -664,7 +666,6 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 			if (found) {
 				dbmap_datum_t *od = ovalue;
 
-				g_assert(dm->count);
 				map_replace(dm->u.m.map, okey, d);
 				if (od->data != NULL)
 					wfree(od->data, od->len);
@@ -673,7 +674,6 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 				void *dkey = wcopy(key, dbmap_keylen(dm, key));
 
 				map_insert(dm->u.m.map, dkey, d);
-				dm->count++;
 			}
 		}
 		break;
@@ -681,7 +681,6 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 		{
 			datum dkey;
 			datum dval;
-			bool existed = FALSE;
 			int ret;
 
 			dkey.dptr = deconstify_pointer(key);
@@ -690,13 +689,11 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 			dval.dsize = value.len;
 
 			errno = dm->error = 0;
-			ret = sdbm_replace(dm->u.s.sdbm, dkey, dval, &existed);
+			ret = sdbm_replace(dm->u.s.sdbm, dkey, dval, NULL);
 			if (0 != ret) {
 				dbmap_sdbm_error_check(dm);
 				return FALSE;
 			}
-			if (!existed)
-				dm->count++;
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -734,8 +731,6 @@ dbmap_remove(dbmap_t *dm, const void *key)
 				if (d->data != NULL)
 					wfree(d->data, d->len);
 				WFREE(d);
-				g_assert(dm->count);
-				dm->count--;
 			}
 		}
 		break;
@@ -750,29 +745,11 @@ dbmap_remove(dbmap_t *dm, const void *key)
 			errno = dm->error = 0;
 			ret = sdbm_delete(dm->u.s.sdbm, dkey);
 			dbmap_sdbm_error_check(dm);
-			if (-1 == ret) {
+			if G_UNLIKELY(-1 == ret) {
 				/* Could be that value was not found, errno == 0 then */
 				if (errno != 0) {
 					dm->error = errno;
 					return FALSE;
-				}
-			} else {
-				if G_UNLIKELY(0 == dm->count) {
-					if (dm->validated) {
-						s_critical("DBMAP on sdbm \"%s\": BUG: "
-							"sdbm_delete() worked but we had no key tracked",
-							sdbm_name(dm->u.s.sdbm));
-					} else {
-						s_warning("DBMAP on sdbm \"%s\": "
-							"key count inconsistency, validating database",
-							sdbm_name(dm->u.s.sdbm));
-					}
-					dm->count = dbmap_sdbm_count_keys(dm, FALSE);
-					s_warning("DBMAP on sdbm \"%s\": "
-						"key count reset to %zu after counting",
-						sdbm_name(dm->u.s.sdbm), dm->count);
-				} else {
-					dm->count--;
 				}
 			}
 		}
@@ -1124,33 +1101,16 @@ dbmap_foreach_remove_sdbm(const datum key, const datum value, void *arg)
 }
 
 /**
- * Reset count of items.
- *
- * @attention
- * The argument is "const" but nonetheless the structure is updated.  This is
- * OK because we're only updating a cached attribute, not changing the abstract
- * data type (the underlying map/database).
- *
- * This is a macro to get a proper G_STRFUNC expansion depending on where
- * it is being used.
- */
-#define dbmap_reset_count(d,c)			 						\
-{							 									\
-	dbmap_t *dmw = deconstify_pointer(d);						\
-	dmw->count = (c);											\
-																\
-	if (dbg_ds_debugging(dm->dbg, 1, DBG_DSF_CACHING)) {		\
-		dbg_ds_log((d)->dbg, (d), "%s: setting count to %zu",	\
-			G_STRFUNC, (c));									\
-	}															\
-}
-
-/**
  * Iterate over the map, invoking the callback on each item along with the
  * supplied argument.
+ *
+ * @param dm		the DBMAP object on which we're iterating
+ * @param cb		the callback to invoke for each item
+ * @param arg		additional callback argument
+ * @param flags		flags for SDBM iterator
  */
-void
-dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
+static void
+dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 {
 	struct foreach_ctx ctx;
 
@@ -1166,15 +1126,20 @@ dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
 		break;
 	case DBMAP_SDBM:
 		{
-			size_t count;
-
 			ctx.dm = dm;
 
-			count = sdbm_foreach(
-				dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_sdbm, &ctx);
+			if (flags & DBMAP_F_ITER_LOOSE) {
+				int fl = 0;
 
-			if (!dbmap_sdbm_error_check(dm))
-				dbmap_reset_count(dm, count);
+				if (flags & DBMAP_F_ITER_ALLKEYS)
+					fl = DBM_F_ALLKEYS;
+
+				sdbm_loose_foreach(dm->u.s.sdbm, fl, dbmap_foreach_sdbm, &ctx);
+			} else {
+				sdbm_foreach(
+					dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_sdbm, &ctx);
+			}
+			dbmap_sdbm_error_check(dm);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1184,12 +1149,47 @@ dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
 
 /**
  * Iterate over the map, invoking the callback on each item along with the
+ * supplied argument.
+ */
+void
+dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
+{
+	dbmap_foreach_internal(dm, cb, arg, 0);
+}
+
+/**
+ * Loose iteration over the map, invoking the callback on each item along
+ * with the supplied argument.
+ *
+ * If `all' is TRUE, then we lock the database during the processing of each
+ * page, guaranteeing that all keys on the page will be handled and none
+ * will be skipped.
+ */
+void
+dbmap_loose_foreach(const dbmap_t *dm, bool all, dbmap_cb_t cb, void *arg)
+{
+	int flags = DBMAP_F_ITER_LOOSE;
+
+	if (all)
+		flags |= DBMAP_F_ITER_ALLKEYS;
+
+	dbmap_foreach_internal(dm, cb, arg, flags);
+}
+
+/**
+ * Iterate over the map, invoking the callback on each item along with the
  * supplied argument and removing the item when the callback returns TRUE.
+ *
+ * @param dm		the DBMAP object on which we're iterating
+ * @param cbr		the callback to invoke for each item
+ * @param arg		additional callback argument
+ * @param flags		flags for SDBM iterator
  *
  * @return the amount of items deleted
  */
-size_t
-dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
+static size_t
+dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
+	int flags)
 {
 	size_t deleted = 0;
 	struct foreach_ctx ctx;
@@ -1203,26 +1203,34 @@ dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
 	switch (dm->type) {
 	case DBMAP_MAP:
 		{
-
 			deleted = map_foreach_remove(dm->u.m.map,
 				dbmap_foreach_remove_trampoline, &ctx);
-
-			dbmap_reset_count(dm, map_count(dm->u.m.map));
 		}
 		break;
 	case DBMAP_SDBM:
 		{
-			size_t count;
-
 			ctx.dm = dm;
 			ctx.deleted = 0;
 
-			count = sdbm_foreach_remove(
-				dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_remove_sdbm, &ctx);
+			if (flags & DBMAP_F_ITER_LOOSE) {
+				struct sdbm_loose_stats stats;
+				int fl = 0;
 
+				if (flags & DBMAP_F_ITER_ALLKEYS)
+					fl = DBM_F_ALLKEYS;
+
+				sdbm_loose_foreach_remove_stats(
+					dm->u.s.sdbm, fl, dbmap_foreach_remove_sdbm, &ctx, &stats);
+
+				deleted = stats.deletions
+					- (stats.deletion_refused + stats.deletion_errors);
+			} else {
+				sdbm_foreach_remove(
+					dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_remove_sdbm, &ctx);
+
+				deleted = ctx.deleted;
+			}
 			dbmap_sdbm_error_check(dm);
-			dbmap_reset_count(dm, count);
-			deleted = ctx.deleted;
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1230,6 +1238,41 @@ dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
 	}
 
 	return deleted;
+}
+
+/**
+ * Iterate over the map, invoking the callback on each item along with the
+ * supplied argument and removing the item when the callback returns TRUE.
+ *
+ * @return the amount of items deleted
+ */
+size_t
+dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
+{
+	return dbmap_foreach_remove_internal(dm, cbr, arg, 0);
+}
+
+/**
+ * Iterate loosely over the map, invoking the callback on each item along
+ * with the supplied argument and removing the item when the callback
+ * returns TRUE.
+ *
+ * If `all' is TRUE, then we lock the database during the processing of each
+ * page, guaranteeing that all keys on the page will be handled and none
+ * will be skipped.
+ *
+ * @return the amount of items deleted
+ */
+size_t
+dbmap_loose_foreach_remove(const dbmap_t *dm,
+	bool all, dbmap_cbr_t cbr, void *arg)
+{
+	int flags = DBMAP_F_ITER_LOOSE;
+
+	if (all)
+		flags |= DBMAP_F_ITER_ALLKEYS;
+
+	return dbmap_foreach_remove_internal(dm, cbr, arg, flags);
 }
 
 static void
@@ -1422,12 +1465,11 @@ dbmap_clear(dbmap_t *dm)
 	switch (dm->type) {
 	case DBMAP_MAP:
 		map_foreach(dm->u.m.map, free_kv, dm);
-		dm->count = 0;
 		return TRUE;
 	case DBMAP_SDBM:
+		dm->count = 0;
 		if (0 == sdbm_clear(dm->u.s.sdbm)) {
 			dm->ioerr = FALSE;
-			dm->count = 0;
 			return TRUE;
 		}
 		return FALSE;
@@ -1539,7 +1581,8 @@ dbmap_set_debugging(dbmap_t *dm, const dbg_config_t *dbg)
 
 	if (dbg_ds_debugging(dm->dbg, 1, DBG_DSF_DEBUGGING)) {
 		dbg_ds_log(dm->dbg, dm, "%s: attached with %s back-end (count=%zu)",
-			G_STRFUNC, DBMAP_SDBM == dm->type ? "sdbm" : "map", dm->count);
+			G_STRFUNC, DBMAP_SDBM == dm->type ? "sdbm" : "map",
+			dbmap_count(dm));
 	}
 }
 
