@@ -134,6 +134,9 @@ void dbmw_free_all_keys(const dbmw_t *dw, struct pslist *keys);
 void dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg);
 size_t dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg);
 
+void dbmw_loose_foreach(dbmw_t *, bool all, dbmw_cb_t cb, void *arg);
+size_t dbmw_loose_foreach_remove(dbmw_t *, bool all, dbmw_cbr_t cbr, void *arg);
+
 bool dbmw_store(dbmw_t *dw, const char *base, bool inplace);
 bool dbmw_copy(dbmw_t *from, dbmw_t *to);
 

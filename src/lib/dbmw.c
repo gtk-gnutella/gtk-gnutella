@@ -50,6 +50,20 @@
  *     dbmw_foreach(cb, arg)
  *     dbmw_foreach_remove(cbr, arg)
  *
+ * Loose iterators are also supported, to be run in parallel threads so that
+ * regular processing is not blocked.  The "all" parameter specifies whether
+ * we want to enforce traversal of all pairs.
+ *
+ *     dbmw_loose_foreach(all, cb, arg)
+ *     dbmw_loose_foreach_remove(all, cbr, arg)
+ *
+ * When yielding a thread-safe DBMW descriptor to another thread, it is
+ * critical to properly account the extra referencing made through the
+ * usual reference counting calls:
+ *
+ *     dbmw_ref()             -- take a new reference to the DBMW object
+ *     dbmw_unref()           -- clear reference to the DBMW object
+ *
  * Because deserialized values returned via dbmw_read() are directly pointing
  * to the cached version, where they can be modified directly in-cache and
  * written back via dbmw_write(), the API needs to be modifed for concurrency.
@@ -215,6 +229,7 @@ struct dbmw {
 	unsigned ioerr:1;			/**< Had I/O error */
 	unsigned count_needs_sync:1;/**< Whether we need to sync to get count */
 	unsigned is_volatile:1;		/**< Whether database dies when map dies */
+	unsigned iterating:1;		/**< Whithin strict iteration */
 };
 
 static inline void
@@ -223,6 +238,15 @@ dbmw_check(const dbmw_t *dw)
 	g_assert(dw != NULL);
 	g_assert(DBMW_MAGIC == dw->magic);
 }
+
+/**
+ * Loose iterating levels.
+ */
+enum dbmw_itertype {
+	DBMW_ITER_STRICT = 0,		/**< Strict iteration */
+	DBMW_ITER_LOOSE_ALL,		/**< Loose iteration, but with all keys */
+	DBMW_ITER_LOOSE_RELAX,		/**< Relaxed loose, may skip entries */
+};
 
 /**
  * Lock the DBMW object, if flagged thread-safe.
@@ -563,6 +587,21 @@ dbmw_count(dbmw_t *dw)
 	DBMW_READ_UNLOCK(dw);
 
 	return count;
+}
+
+/**
+ * @return human-readable name of DBMW iteration type.
+ */
+static const char *
+dbmw_itertype_str(const enum dbmw_itertype type)
+{
+	switch (type) {
+	case DBMW_ITER_STRICT:		return "strict";
+	case DBMW_ITER_LOOSE_ALL:	return "loose";
+	case DBMW_ITER_LOOSE_RELAX:	return "relaxed";
+	}
+
+	return "UNKNOWN";
 }
 
 /**
@@ -1229,6 +1268,9 @@ dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 	hash_list_remove(dw->keys, key);
 	map_remove(dw->values, key);
 	wfree(old_key, dbmw_keylen(dw, old_key));
+
+	old->removable = FALSE;
+	old->skipped = FALSE;
 
 	if (!dispose)
 		return old;
@@ -3482,8 +3524,17 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 	struct foreach_ctx *ctx = arg;
 	dbmw_t *dw = ctx->dw;
 	struct cached *entry;
+	bool status;
 
 	dbmw_check(dw);
+
+	/*
+	 * We cannot keep the DBMW lock whilst iterating, or we would deadlock
+	 * when loose iterations happen concurrently.  Indeed, the lock order
+	 * when iterating loosely is SDBM, then DBMW.
+	 */
+
+	DBMW_READ_LOCK(dw);
 
 	entry = map_lookup(dw->values, key);
 	if (entry != NULL) {
@@ -3503,7 +3554,8 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 
 			if (!usrlock_is_owned(ct->ulock)) {
 				entry->skipped = TRUE;
-				return FALSE;			/* Do not delete, if removing */
+				status = FALSE;			/* Do not delete, if removing */
+				goto unlock;
 			}
 
 			/* Continue: entry is locked, but we own the lock! */
@@ -3535,23 +3587,153 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		if (entry->absent) {
 			s_carp("%s(): DBMW \"%s\" iterating over a %s absent key in cache!",
 				G_STRFUNC, dw->name, entry->dirty ? "dirty" : "clean");
-			return TRUE;		/* Key was already deleted, info cached */
+			status = TRUE;		/* Key was already deleted, info cached */
+			goto unlock;
 		}
 
 		if (removing) {
-			bool status;
 			status = (*ctx->u.cbr)(key, entry->data, entry->len, ctx->arg);
-			if (status) {
+			if (status)
 				entry->removable = TRUE;	/* Discard it after traversal */
-			}
-			return status;
 		} else {
 			(*ctx->u.cb)(key, entry->data, entry->len, ctx->arg);
-			return FALSE;
+			status = FALSE;
 		}
 	} else {
+		DBMW_READ_UNLOCK(dw);
 		return dbmw_foreach_uncached(removing, key, d, arg);
 	}
+
+	/* FALL THROUGH */
+
+unlock:
+	DBMW_READ_UNLOCK(dw);
+	return status;
+}
+
+/**
+ * Common code for dbmw_loose_foreach_trampoline() and
+ * dbmw_loose_foreach_remove_trampoline().
+ *
+ * Logic in this routine is roughly similar to the one used in
+ * dbmw_foreach_common() excepted for locking concerns: we enter
+ * here without the lock on the DBMW object.
+ */
+static bool
+dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
+{
+	struct foreach_ctx *ctx = arg;
+	dbmw_t *dw = ctx->dw;
+	struct cached *entry;
+	bool status;
+
+	dbmw_check(dw);
+
+	/*
+	 * We're coming from a loose iterator, and we do not hold the lock on
+	 * the DBMW object.  Taking the read lock will prevent any update to
+	 * the cache whilst we read from it.
+	 */
+
+	DBMW_READ_LOCK(dw);
+
+	entry = map_lookup(dw->values, key);
+	if (entry != NULL) {
+		bool locked;
+
+		/*
+		 * If entry is locked and the lock does not belong to this thread,
+		 * we need to skip the entry.
+		 */
+
+		if G_UNLIKELY(dw->mt != NULL && dbmw_entry_is_user_locked(entry)) {
+			struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+			if (!usrlock_is_owned(ct->ulock)) {
+				status = FALSE;			/* Do not delete, if removing */
+				goto unlock;
+			}
+
+			/*
+			 * Continue: entry is locked, but we own the lock!
+			 *
+			 * We won't be able to remove the entry though if we are told to
+			 * because we cannot unlock the entry from here.
+			 */
+
+			locked = TRUE;
+		} else {
+			locked = FALSE;
+		}
+
+		/*
+		 * If entry was already marked as deleted in the cache, do nothing.
+		 * Contrary to dbmw_foreach_common(), it is not a problem since we
+		 * are iterating without the DBMW object being locked, so anything
+		 * can have happened since we started.
+		 */
+
+		if (entry->absent) {
+			status = !locked;	/* Key was already deleted, info is cached */
+			goto unlock;
+		}
+
+		if (removing) {
+			status = (*ctx->u.cbr)(key, entry->data, entry->len, ctx->arg);
+			if G_UNLIKELY(locked)
+				status = FALSE;		/* Cannot remove locked entry */
+		} else {
+			(*ctx->u.cb)(key, entry->data, entry->len, ctx->arg);
+			status = FALSE;
+		}
+
+		/*
+		 * If we have to remove the entry (necessarily not user-locked),
+		 * we need to upgrade the read-lock atomically to a write lock.
+		 * If we can't upgrade atomically, it means another thread could
+		 * get in and modify the cached entry, or even user-lock it.
+		 */
+
+		if G_UNLIKELY(status) {
+			if (!DBMW_UPGRADE_LOCK_TRY(dw)) {
+				status = FALSE;		/* Cannot remove the entry */
+				goto unlock;
+			}
+
+			/*
+			 * We have the write-lock on the cache, we can mark the
+			 * entry absent in the cache.  We'll also return TRUE
+			 * from this routine to let the underlying DBMAP remove
+			 * the entry physically.
+			 */
+
+			g_assert(!entry->absent);	/* As determined above */
+
+			DBMW_LOCK(dw);
+
+			if (entry->dirty)
+				dw->count_needs_sync = TRUE;	/* Deferred delete */
+			else
+				dw->cached--;					/* One less entry in DB */
+
+			DBMW_UNLOCK(dw);
+
+			dbmw_fill_entry(dw, entry, NULL, 0);
+			entry->absent = TRUE;
+
+			DBMW_WRITE_UNLOCK(dw);
+			return TRUE;				/* Physically remove entry */
+		}
+	} else {
+		DBMW_READ_UNLOCK(dw);
+		return dbmw_foreach_uncached(removing, key, d, arg);
+	}
+
+	/* FALL THROUGH */
+
+unlock:
+	DBMW_READ_UNLOCK(dw);
+	return status;
 }
 
 /**
@@ -3570,6 +3752,24 @@ static bool
 dbmw_foreach_remove_trampoline(void *key, dbmap_datum_t *d, void *arg)
 {
 	return dbmw_foreach_common(TRUE, key, d, arg);
+}
+
+/**
+ * Trampoline to invoke the DB map iterator and do the proper casts.
+ */
+static void
+dbmw_loose_foreach_trampoline(void *key, dbmap_datum_t *d, void *arg)
+{
+	dbmw_loose_foreach_common(FALSE, key, d, arg);
+}
+
+/**
+ * Trampoline to invoke the map iterator and do the proper casts.
+ */
+static bool
+dbmw_loose_foreach_remove_trampoline(void *key, dbmap_datum_t *d, void *arg)
+{
+	return dbmw_loose_foreach_common(TRUE, key, d, arg);
 }
 
 /**
@@ -3593,54 +3793,132 @@ dbmw_foreach_warn_skipped(const dbmw_t *dw,
  * @return the amount of pruned items, 0 if simply traversing.
  */
 static size_t
-dbmw_iterate(struct foreach_ctx *ctx, bool removing, const char *caller)
+dbmw_iterate(struct foreach_ctx *ctx,
+	bool removing, enum dbmw_itertype type, const char *caller)
 {
 	dbmw_t *dw = ctx->dw;
 	struct cache_foreach_ctx fctx;
 	size_t pruned;
+	int sync_flags = DBMW_SYNC_CACHE;
 	func_ptr_t cb = removing ?
 		(func_ptr_t) ctx->u.cbr : (func_ptr_t) ctx->u.cb;
 
 	dbmw_check(dw);
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", caller,
+		dbg_ds_log(dw->dbg, dw, "%s: starting %s iteration with %s(%p)",
+			caller, dbmw_itertype_str(type),
 			stacktrace_function_name(cb), ctx->arg);
 	}
-
-	DBMW_WRITE_LOCK(dw);
 
 	/*
 	 * Before iterating we flush the deleted keys we know about in the cache
 	 * and whose deletion was deferred, so that the underlying map will
 	 * not have to iterate on them.
-	 */
-
-	dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_DELETED_ONLY);
-
-	/*
-	 * Some values may be present only in the cache.  Hence we clear all
-	 * marks in the cache and each traversed value that happens to be
-	 * present in the cache will be marked as "traversed".
 	 *
-	 * We flushed deleted keys above, but that does not remove them from
-	 * the cache structure.  We don't need to traverse these after iterating
-	 * on the map, so we make sure they are artifically set to "traversed".
+	 * If we are loosely iterating, we flush everything because there will
+	 * not be a second pass on the cache afterwards.
+	 *
+	 * Note that the DBMW object is write-locked only when strictly iterating.
+	 * This means concurrency is maximised when loosely iterating.
 	 */
 
-	map_foreach(dw->values, cache_reset_before_traversal, NULL);
+	if (DBMW_ITER_STRICT == type) {
+		/*
+		 * Even though we are strictly iterating, we're going to release the
+		 * write lock afterwards: we cannot keep it in case they want to
+		 * concurrently (loosely) iterate.  However, we cannot allow two
+		 * strict concurrent iterations to happen, hence we need to flag
+		 * the concurrency and, for now, prohibit it.  If there is a need
+		 * we can always install waiting via a condition variable later.
+		 */
+
+		DBMW_LOCK(dw);
+		g_assert_log(!dw->iterating,
+			"%s(): concurrent strict iterations not supported yet", caller);
+		dw->iterating = TRUE;
+		DBMW_UNLOCK(dw);
+
+		sync_flags |= DBMW_DELETED_ONLY;
+	} else {
+		/*
+		 * Loosely iterating over a DBMW object that would only have a
+		 * single reference or which was not marked thread-safe is most
+		 * probably an application mistake.
+		 *
+		 * However it does not prevent us from doing the iteration, so we
+		 * loudly warn but do not cause a crash.
+		 */
+
+		if (NULL == dw->mt) {
+			s_carp("%s(): loosely iterating over thread-unsafe DBMW \"%s\"",
+				caller, dbmw_name(dw));
+		} else if (1 == atomic_int_get(&dw->mt->refcnt)) {
+			s_carp("%s(): loosely iterating over single-referenced DBMW \"%s\"",
+				caller, dbmw_name(dw));
+		}
+	}
+
+	dbmw_sync(dw, sync_flags);
 
 	/*
 	 * The DB traversal.
 	 */
 
-	if (removing) {
-		pruned =
-			dbmap_foreach_remove(dw->dm, dbmw_foreach_remove_trampoline, ctx);
+	if (DBMW_ITER_STRICT != type) {
+		bool all = DBMW_ITER_LOOSE_ALL == type;
+		if (removing) {
+			pruned = dbmap_loose_foreach_remove(dw->dm, all,
+				dbmw_loose_foreach_remove_trampoline, ctx);
+		} else {
+			dbmap_loose_foreach(dw->dm, all,
+				dbmw_loose_foreach_trampoline, ctx);
+			pruned = 0;
+		}
 	} else {
-		dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
-		pruned = 0;
+		/*
+		 * Some values may be present only in the cache.  Hence we clear all
+		 * marks in the cache and each traversed value that happens to be
+		 * present in the cache will be marked as "traversed".
+		 *
+		 * We flushed deleted keys above, but that does not remove them from
+		 * the cache structure.  We don't need to traverse these after
+		 * iterating on the map, so we make sure they are artifically set to
+		 * "traversed".
+		 */
+
+		DBMW_WRITE_LOCK(dw);
+		map_foreach(dw->values, cache_reset_before_traversal, NULL);
+		DBMW_WRITE_UNLOCK(dw);
+
+		/*
+		 * The following is done without holding the cache lock.  We know no
+		 * concurrent strict iteration can happen.  If a modification to the
+		 * database takes place, they will not be able to modify the data
+		 * because these calls will lock the DBMAP.  Hence only the cache could
+		 * be modified.  Will it be a problem?	--RAM, 2016-06-20
+		 */
+
+		if (removing) {
+			pruned = dbmap_foreach_remove(dw->dm,
+				dbmw_foreach_remove_trampoline, ctx);
+		} else {
+			dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
+			pruned = 0;
+		}
+
+		DBMW_WRITE_LOCK(dw);
 	}
+
+	/*
+	 * When loosely iterating, we do not care about possibly skipped
+	 * entries that would lie only in the cache currently.
+	 */
+
+	ZERO(&fctx);
+
+	if (DBMW_ITER_STRICT != type)
+		goto finished;
 
 	/*
 	 * Continue traversal with all the cached entries that were not traversed
@@ -3651,7 +3929,6 @@ dbmw_iterate(struct foreach_ctx *ctx, bool removing, const char *caller)
 	 * flush all the dirty values!
 	 */
 
-	ZERO(&fctx);
 	fctx.removing = removing;
 	fctx.foreach = ctx;
 	if (removing)
@@ -3673,22 +3950,28 @@ dbmw_iterate(struct foreach_ctx *ctx, bool removing, const char *caller)
 	DBMW_LOCK(dw);
 	dw->cached = fctx.cached;
 	dw->count_needs_sync = FALSE;	/* We just counted items the slow way! */
+	dw->iterating = FALSE;			/* We're done iterating strictly */
 	DBMW_UNLOCK(dw);
 
 	DBMW_WRITE_UNLOCK(dw);
 
+	/* FALL THROUGH */
+
+finished:
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		if (removing) {
-			dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p): "
+			dbg_ds_log(dw->dbg, dw, "%s: done %s iteration with %s(%p): "
 				"pruned %zu from dbmap, %zu from cache (%zu total), "
 				"has %zu unflushed entr%s in cache",
-				caller, stacktrace_function_name(ctx->u.cbr), ctx->arg,
+				caller, dbmw_itertype_str(type),
+				stacktrace_function_name(ctx->u.cbr), ctx->arg,
 				pruned, fctx.removed, pruned + fctx.removed,
 				PLURAL_Y(fctx.cached));
 		} else {
-			dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p)"
+			dbg_ds_log(dw->dbg, dw, "%s: done %s iteration with %s(%p)"
 				"has %zu unflushed entr%s in cache",
-				caller, stacktrace_function_name(ctx->u.cb), ctx->arg,
+				caller, dbmw_itertype_str(type),
+				stacktrace_function_name(ctx->u.cb), ctx->arg,
 				PLURAL_Y(fctx.cached));
 		}
 	}
@@ -3712,7 +3995,7 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 	ctx.arg = arg;
 	ctx.dw = dw;
 
-	dbmw_iterate(&ctx, FALSE, G_STRFUNC);
+	dbmw_iterate(&ctx, FALSE, DBMW_ITER_STRICT, G_STRFUNC);
 }
 
 /**
@@ -3730,7 +4013,56 @@ dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg)
 	ctx.arg = arg;
 	ctx.dw = dw;
 
-	return dbmw_iterate(&ctx, TRUE, G_STRFUNC);
+	return dbmw_iterate(&ctx, TRUE, DBMW_ITER_STRICT, G_STRFUNC);
+}
+
+/**
+ * Loosely iterate over the DB, invoking the callback on each item along
+ * with the supplied argument.
+ *
+ * When `all' is TRUE, we are guaranteeing that no keys will be skipped if
+ * present on a page, at the cost of grabbing the database lock for the
+ * whole duration of the page processing.
+ */
+void
+dbmw_loose_foreach(dbmw_t *dw, bool all, dbmw_cb_t cb, void *arg)
+{
+	struct foreach_ctx ctx;
+	enum dbmw_itertype type;
+
+	ctx.u.cb = cb;
+	ctx.arg = arg;
+	ctx.dw = dw;
+
+	type = all ? DBMW_ITER_LOOSE_ALL : DBMW_ITER_LOOSE_RELAX;
+
+	dbmw_iterate(&ctx, FALSE, type, G_STRFUNC);
+}
+
+/**
+ * Loosely iterate over the DB, invoking the callback on each item along
+ * with the supplied argument and removing the item when the callback
+ * returns TRUE.
+ *
+ * When `all' is TRUE, we are guaranteeing that no keys will be skipped if
+ * present on a page, at the cost of grabbing the database lock for the
+ * whole duration of the page processing.
+ *
+ * @return the amount of removed entries.
+ */
+size_t
+dbmw_loose_foreach_remove(dbmw_t *dw, bool all, dbmw_cbr_t cbr, void *arg)
+{
+	struct foreach_ctx ctx;
+	enum dbmw_itertype type;
+
+	ctx.u.cbr = cbr;
+	ctx.arg = arg;
+	ctx.dw = dw;
+
+	type = all ? DBMW_ITER_LOOSE_ALL : DBMW_ITER_LOOSE_RELAX;
+
+	return dbmw_iterate(&ctx, TRUE, type, G_STRFUNC);
 }
 
 /**
