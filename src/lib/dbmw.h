@@ -98,6 +98,8 @@ dbmw_t *dbmw_create(dbmap_t *dm, const char *name,
 	dbmw_serialize_t pack, dbmw_deserialize_t unpack, dbmw_free_t valfree,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func);
 void dbmw_thread_safe(dbmw_t *dw);
+dbmw_t *dbmw_ref(const dbmw_t *dw);
+void dbmw_unref(dbmw_t **dw_ptr);
 void dbmw_lock(dbmw_t *dw);
 void dbmw_unlock(dbmw_t *dw);
 void dbmw_destroy(dbmw_t *dw, bool close_sdbm);

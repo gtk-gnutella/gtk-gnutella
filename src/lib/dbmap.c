@@ -1506,6 +1506,35 @@ dbmap_thread_safe(dbmap_t *dm)
 }
 
 /**
+ * Signal that there is now an extra reference to the underlying SDBM.
+ */
+void
+dbmap_ref(const dbmap_t *dm)
+{
+	dbmap_check(dm);
+
+	if (DBMAP_SDBM == dm->type)
+		sdbm_ref(dm->u.s.sdbm);
+}
+
+/**
+ * Remove one reference to the underlying SDBM.
+ */
+void
+dbmap_unref(dbmap_t *dm)
+{
+	dbmap_check(dm);
+
+	if (DBMAP_SDBM == dm->type) {
+		DBM *sdbm = dm->u.s.sdbm;
+
+		g_assert(sdbm_refcnt(sdbm) > 1);	/* Cannot remove last reference */
+
+		sdbm_unref(&sdbm);
+	}
+}
+
+/**
  * Set SDBM cache size, in amount of pages (must be >= 1).
  * @return 0 if OK, -1 on errors with errno set.
  */

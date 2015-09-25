@@ -331,8 +331,7 @@ dbstore_close(dbmw_t *dw, const char *dir, const char *base)
 void
 dbstore_delete(dbmw_t *dw)
 {
-	if (dw)
-		dbmw_destroy(dw, TRUE);
+	dbmw_unref(&dw);
 }
 
 /**

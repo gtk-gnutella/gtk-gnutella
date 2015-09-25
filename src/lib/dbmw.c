@@ -169,6 +169,7 @@ struct dbmw_returns {
  */
 struct dbmw_threaded {
 	enum dbmw_threaded_magic magic;
+	int refcnt;					/**< Reference count */
 	pmsg_t *mb;					/**< Message block used for CRC32 computation */
 	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
 	mutex_t lock;				/**< DBMW object lock */
@@ -701,6 +702,7 @@ dbmw_thread_safe(dbmw_t *dw)
 	WALLOC0(dw->mt);
 	mt = dw->mt;
 	mt->magic = DBMW_THREADED_MAGIC;
+	mt->refcnt = 1;
 	if (dw->pack != NULL)
 		mt->mb = pmsg_new(PMSG_P_DATA, NULL, dw->value_data_size + 1);
 	rwlock_init(&mt->cache_lock);
@@ -3291,6 +3293,15 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 {
 	dbmw_check(dw);
 
+	if (dw->mt != NULL) {
+		struct dbmw_threaded *dmt = dw->mt;
+		dbmw_threaded_check(dmt);
+		/* When coming via dbmw_unref(), refcnt will be 0 due to decrementing */
+		g_assert_log(0 == dmt->refcnt || 1 == dmt->refcnt,
+			"%s(): DBMW \"%s\" still has %d reference%s",
+			G_STRFUNC, dbmw_name(dw), dmt->refcnt, plural(dmt->refcnt));
+	}
+
 	if (common_stats) {
 		s_debug("DBMW destroying \"%s\" with %s back-end "
 			"(read cache hits = %.2f%% on %s request%s, "
@@ -3348,6 +3359,73 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 	WFREE_TYPE_NULL(dw->dbmap_dbg);
 	dw->magic = 0;
 	WFREE(dw);
+}
+
+/**
+ * Add one more reference to the DBMW object.
+ *
+ * When the DBMW descriptor is shared among various threads, each referencing
+ * thread must call this routine to increase the reference count, preventing
+ * disappearing of the descriptor until the last reference is gone.
+ *
+ * @return its argument, for convenience.
+ */
+dbmw_t *
+dbmw_ref(const dbmw_t *dw)
+{
+	dbmw_check(dw);
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_error("%s(): DBMW \"%s\" is not thread-safe yet!",
+			G_STRFUNC, dbmw_name(dw));
+	} else {
+		const struct dbmw_threaded *dmt = dw->mt;
+		struct dbmw_threaded *wdmt = deconstify_pointer(dmt);
+
+		dbmw_threaded_check(dmt);
+		atomic_int_inc(&wdmt->refcnt);
+		dbmap_ref(dw->dm);
+	}
+
+	return deconstify_pointer(dw);
+}
+
+/**
+ * Remove one reference to the DBMW object, destroying it when there are no
+ * more references left.  The pointer itself is nullified, regardless.
+ *
+ * Contrary to dbmw_ref(), this can be called on a non thread-safe DBMW
+ * object, the effect being that dbmw_destroy(TRUE) will be called.  This
+ * allows cleanup code to blindly use dbmw_unref() to destroy an object,
+ * without bothering whether it is a thread-safe one or not.
+ */
+void
+dbmw_unref(dbmw_t **dw_ptr)
+{
+	dbmw_t *dw;
+
+	g_assert(dw_ptr != NULL);
+
+	if (NULL != (dw = *dw_ptr)) {
+		struct dbmw_threaded *dmt;
+
+		dbmw_check(dw);
+		dmt = dw->mt;
+
+		if (dmt != NULL) {
+			dbmw_threaded_check(dmt);
+			g_assert(dmt->refcnt > 0);
+
+			if (atomic_int_dec_is_zero(&dmt->refcnt))
+				dbmw_destroy(dw, TRUE);
+			else
+				dbmap_unref(dw->dm);
+		} else {
+			dbmw_destroy(dw, TRUE);
+		}
+
+		*dw_ptr = NULL;
+	}
 }
 
 /**
