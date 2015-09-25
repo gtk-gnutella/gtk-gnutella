@@ -3429,6 +3429,50 @@ dbmw_unref(dbmw_t **dw_ptr)
 }
 
 /**
+ * Common processing code for iterators encountering an uncached value.
+ */
+static bool
+dbmw_foreach_uncached(bool removing, void *key, dbmap_datum_t *d, void *arg)
+{
+	struct foreach_ctx *ctx = arg;
+	dbmw_t *dw = ctx->dw;
+	void *data = d->data;
+	size_t len = d->len;
+	bool status;
+
+	/*
+	 * Deserialize data if needed, but do not cache this value.
+	 * Iterating over the map must not disrupt the cache.
+	 */
+
+	if (dw->unpack != NULL) {
+		len = dw->value_size;
+		data = walloc(len);
+
+		if (!dbmw_deserialize(dw, d->data, d->len, data)) {
+			/* Not calling value free routine on deserialization failures */
+			wfree(data, len);
+			return FALSE;
+		}
+	}
+
+	if (removing) {
+		status = (*ctx->u.cbr)(key, data, len, ctx->arg);
+	} else {
+		(*ctx->u.cb)(key, data, len, ctx->arg);
+		status = FALSE;
+	}
+
+	if (dw->unpack != NULL) {
+		if (dw->valfree != NULL)
+			(*dw->valfree)(data, len);
+		wfree(data, len);
+	}
+
+	return status;
+}
+
+/**
  * Common code for dbmw_foreach_trampoline() and
  * dbmw_foreach_remove_trampoline().
  */
@@ -3506,39 +3550,7 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 			return FALSE;
 		}
 	} else {
-		bool status = FALSE;
-		void *data = d->data;
-		size_t len = d->len;
-
-		/*
-		 * Deserialize data if needed, but do not cache this value.
-		 * Iterating over the map must not disrupt the cache.
-		 */
-
-		if (dw->unpack != NULL) {
-			len = dw->value_size;
-			data = walloc(len);
-
-			if (!dbmw_deserialize(dw, d->data, d->len, data)) {
-				/* Not calling value free routine on deserialization failures */
-				wfree(data, len);
-				return FALSE;
-			}
-		}
-
-		if (removing) {
-			status = (*ctx->u.cbr)(key, data, len, ctx->arg);
-		} else {
-			(*ctx->u.cb)(key, data, len, ctx->arg);
-		}
-
-		if (dw->unpack != NULL) {
-			if (dw->valfree != NULL)
-				(*dw->valfree)(data, len);
-			wfree(data, len);
-		}
-
-		return status;
+		return dbmw_foreach_uncached(removing, key, d, arg);
 	}
 }
 
