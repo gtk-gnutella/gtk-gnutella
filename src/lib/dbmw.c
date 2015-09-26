@@ -3585,20 +3585,27 @@ dbmw_foreach_warn_skipped(const dbmw_t *dw,
 }
 
 /**
- * Iterate over the DB, invoking the callback on each item along with the
- * supplied argument.
+ * Iterate over the DB.
+ *
+ * This is the common part for a foreach or a foreach_remove operation
+ * where we iterate the DB first, then perform a cache traversal.
+ *
+ * @return the amount of pruned items, 0 if simply traversing.
  */
-void
-dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
+static size_t
+dbmw_iterate(struct foreach_ctx *ctx, bool removing, const char *caller)
 {
-	struct foreach_ctx ctx;
+	dbmw_t *dw = ctx->dw;
 	struct cache_foreach_ctx fctx;
+	size_t pruned;
+	func_ptr_t cb = removing ?
+		(func_ptr_t) ctx->u.cbr : (func_ptr_t) ctx->u.cb;
 
 	dbmw_check(dw);
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", G_STRFUNC,
-			stacktrace_function_name(cb), arg);
+		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", caller,
+			stacktrace_function_name(cb), ctx->arg);
 	}
 
 	DBMW_WRITE_LOCK(dw);
@@ -3621,12 +3628,19 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 	 * on the map, so we make sure they are artifically set to "traversed".
 	 */
 
-	ctx.u.cb = cb;
-	ctx.arg = arg;
-	ctx.dw = dw;
-
 	map_foreach(dw->values, cache_reset_before_traversal, NULL);
-	dbmap_foreach(dw->dm, dbmw_foreach_trampoline, &ctx);
+
+	/*
+	 * The DB traversal.
+	 */
+
+	if (removing) {
+		pruned =
+			dbmap_foreach_remove(dw->dm, dbmw_foreach_remove_trampoline, ctx);
+	} else {
+		dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
+		pruned = 0;
+	}
 
 	/*
 	 * Continue traversal with all the cached entries that were not traversed
@@ -3638,10 +3652,23 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 	 */
 
 	ZERO(&fctx);
-	fctx.foreach = &ctx;
-	fctx.u.cb = dbmw_foreach_trampoline;
+	fctx.removing = removing;
+	fctx.foreach = ctx;
+	if (removing)
+		fctx.u.cbr = dbmw_foreach_remove_trampoline;
+	else
+		fctx.u.cb = dbmw_foreach_trampoline;
 
 	map_foreach(dw->values, cache_finish_traversal, &fctx);
+
+	/*
+	 * Any cached entry that needs to be removed will be marked as such
+	 * and we'll complete processing by discarding from the cache all
+	 * the entries that have been marked as "removable" during the traversal.
+	 */
+
+	if (removing)
+		map_foreach_remove(dw->values, cache_free_removable, dw);
 
 	DBMW_LOCK(dw);
 	dw->cached = fctx.cached;
@@ -3651,14 +3678,41 @@ dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
 	DBMW_WRITE_UNLOCK(dw);
 
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p)"
-			"has %zu unflushed entr%s in cache", G_STRFUNC,
-			stacktrace_function_name(cb), arg,
-			PLURAL_Y(dw->cached));
+		if (removing) {
+			dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p): "
+				"pruned %zu from dbmap, %zu from cache (%zu total), "
+				"has %zu unflushed entr%s in cache",
+				caller, stacktrace_function_name(ctx->u.cbr), ctx->arg,
+				pruned, fctx.removed, pruned + fctx.removed,
+				PLURAL_Y(fctx.cached));
+		} else {
+			dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p)"
+				"has %zu unflushed entr%s in cache",
+				caller, stacktrace_function_name(ctx->u.cb), ctx->arg,
+				PLURAL_Y(fctx.cached));
+		}
 	}
 
 	if G_UNLIKELY(fctx.locked != 0)
-		dbmw_foreach_warn_skipped(dw, cb, fctx.locked, G_STRFUNC);
+		dbmw_foreach_warn_skipped(dw, cb, fctx.locked, caller);
+
+	return pruned + fctx.removed;
+}
+
+/**
+ * Iterate over the DB, invoking the callback on each item along with the
+ * supplied argument.
+ */
+void
+dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg)
+{
+	struct foreach_ctx ctx;
+
+	ctx.u.cb = cb;
+	ctx.arg = arg;
+	ctx.dw = dw;
+
+	dbmw_iterate(&ctx, FALSE, G_STRFUNC);
 }
 
 /**
@@ -3671,85 +3725,12 @@ size_t
 dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg)
 {
 	struct foreach_ctx ctx;
-	struct cache_foreach_ctx fctx;
-	size_t pruned;
-
-	dbmw_check(dw);
-
-	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: starting with %s(%p)", G_STRFUNC,
-			stacktrace_function_name(cbr), arg);
-	}
-
-	DBMW_WRITE_LOCK(dw);
-
-	/*
-	 * Before iterating we flush the deleted keys we know about in the cache
-	 * and whose deletion was deferred, so that the underlying map will
-	 * not have to iterate on them.
-	 */
-
-	dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_DELETED_ONLY);
-
-	/*
-	 * Some values may be present only in the cache.  Hence we clear all
-	 * marks in the cache and each traversed value that happens to be
-	 * present in the cache will be marked as "traversed".
-	 *
-	 * We flushed deleted keys above, but that does not remove them from
-	 * the cache structure.  We don't need to traverse these after iterating
-	 * on the map, so we make sure they are artifically set to "traversed".
-	 */
 
 	ctx.u.cbr = cbr;
 	ctx.arg = arg;
 	ctx.dw = dw;
 
-	map_foreach(dw->values, cache_reset_before_traversal, NULL);
-	pruned = dbmap_foreach_remove(dw->dm, dbmw_foreach_remove_trampoline, &ctx);
-
-	ZERO(&fctx);
-	fctx.removing = TRUE;
-	fctx.foreach = &ctx;
-	fctx.u.cbr = dbmw_foreach_remove_trampoline;
-
-	/*
-	 * Continue traversal with all the cached entries that were not traversed
-	 * already because they do not exist in the underlying map.
-	 *
-	 * We count these and remember how many there are so that we can determine
-	 * the correct overall item count after an iteration without having to
-	 * flush all the dirty values!
-	 *
-	 * Any cached entry that needs to be removed will be marked as such
-	 * and we'll complete processing by discarding from the cache all
-	 * the entries that have been marked as "removable" during the traversal.
-	 */
-
-	map_foreach(dw->values, cache_finish_traversal, &fctx);
-	map_foreach_remove(dw->values, cache_free_removable, dw);
-
-	DBMW_LOCK(dw);
-	dw->cached = fctx.cached;
-	dw->count_needs_sync = FALSE;	/* We just counted items the slow way! */
-	DBMW_UNLOCK(dw);
-
-	DBMW_WRITE_UNLOCK(dw);
-
-	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: done with %s(%p): "
-			"pruned %zu from dbmap, %zu from cache (%zu total), "
-			"has %zu unflushed entr%s in cache",
-			G_STRFUNC,
-			stacktrace_function_name(cbr), arg,
-			pruned, fctx.removed, pruned + fctx.removed,
-			PLURAL_Y(dw->cached));
-	}
-
-	if G_UNLIKELY(fctx.locked != 0)
-		dbmw_foreach_warn_skipped(dw, (func_ptr_t) cbr, fctx.locked, G_STRFUNC);
-
-	return pruned + fctx.removed;
+	return dbmw_iterate(&ctx, TRUE, G_STRFUNC);
 }
 
 /**
