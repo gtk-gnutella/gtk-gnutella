@@ -1258,6 +1258,8 @@ test_qlock(void)
 	qlock_t qr = QLOCK_RECURSIVE_INIT, qp = QLOCK_PLAIN_INIT;
 	unsigned i, j;
 
+	TESTING(G_STRFUNC);
+
 	s_info("%s starting, will be launching %s()", thread_name(),
 		stacktrace_function_name(test_qthreads));
 
@@ -1413,6 +1415,8 @@ test_usrlock(void)
 	uint i;
 	barrier_t *b;
 	struct test_uthreads_arg args;
+
+	TESTING(G_STRFUNC);
 
 	s_info("%s starting, will be launching %s()", thread_name(),
 		stacktrace_function_name(test_uthreads));
@@ -2786,6 +2790,8 @@ test_thread_pools(void)
 {
 	tpool_t *tp, *xtp, *dtp;
 	int i;
+
+	TESTING(G_STRFUNC);
 
 	tp = tpool_create("test", 2, 4, 2);
 
