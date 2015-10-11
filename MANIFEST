@@ -855,6 +855,9 @@ src/lib/iso3166.h
 src/lib/istream.c
 src/lib/istream.h
 src/lib/Jmakefile
+src/lib/jq.c
+src/lib/jq.h
+src/lib/launch-test.c
 src/lib/launch.c
 src/lib/launch.h
 src/lib/launch-test.c

@@ -175,6 +175,7 @@ LSRC = \
 	ipset.c \
 	iso3166.c \
 	istream.c \
+	jq.c \
 	launch.c \
 	leak.c \
 	list.c \
