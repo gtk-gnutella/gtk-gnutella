@@ -970,6 +970,20 @@ dbmw_entry_is_user_locked(const struct cached *c)
 }
 
 /**
+ * Check whether cached entry is free (unlocked) or owned (locked) by thread.
+ */
+static bool
+dbmw_entry_is_free_or_owned(const struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	if (NULL == ct || NULL == ct->ulock)
+		return TRUE;		/* Not locked */
+
+	return !usrlock_is_held(ct->ulock) || usrlock_is_owned(ct->ulock);
+}
+
+/**
  * Serialize value if necessary.
  *
  * On entry, the DBMW object must be locked to guarantee exclusive access
@@ -1169,6 +1183,7 @@ static void
 dbmw_free_value(const dbmw_t *dw, struct cached *cv, bool reclaim)
 {
 	dbmw_assert_is_locked(dw);
+	g_assert(dbmw_entry_is_free_or_owned(cv));
 
 	if (cv->len) {
 		if (dw->valfree != NULL)
