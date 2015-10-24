@@ -160,6 +160,7 @@
 
 #include "atomic.h"
 #include "bstr.h"
+#include "buf.h"
 #include "crc.h"
 #include "dbmap.h"
 #include "debug.h"
@@ -984,6 +985,34 @@ dbmw_entry_is_free_or_owned(const struct cached *c)
 }
 
 /**
+ * @return "unlockable", "free", "owned" or "locked by ..." depending on
+ * cached entry.
+ */
+static const char *
+dbmw_entry_state(const struct cached *c)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+	if (NULL == ct || NULL == ct->ulock)
+		return "unlockable";
+
+	if (usrlock_is_held(ct->ulock)) {
+		if (usrlock_is_owned(ct->ulock)) {
+			return "owned";
+		} else {
+			buf_t *b = buf_private(G_STRFUNC, 80);
+
+			buf_printf(b, "locked by %s",
+				thread_id_name(usrlock_owner(ct->ulock)));
+
+			return buf_data(b);
+		}
+	}
+
+	return "free";
+}
+
+/**
  * Serialize value if necessary.
  *
  * On entry, the DBMW object must be locked to guarantee exclusive access
@@ -1183,7 +1212,8 @@ static void
 dbmw_free_value(const dbmw_t *dw, struct cached *cv, bool reclaim)
 {
 	dbmw_assert_is_locked(dw);
-	g_assert(dbmw_entry_is_free_or_owned(cv));
+	g_assert_log(dbmw_entry_is_free_or_owned(cv),
+		"%s(): cached entry %p is %s", G_STRFUNC, cv, dbmw_entry_state(cv));
 
 	if (cv->len) {
 		if (dw->valfree != NULL)
