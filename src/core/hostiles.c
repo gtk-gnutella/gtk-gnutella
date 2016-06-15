@@ -522,6 +522,8 @@ hostiles_dynamic_expire4(bool forced)
 {
 	uint32 now = tm_relative_time();
 
+	hash_list_lock(hl_dynamic_ipv4);
+
 	for (;;) {
 		struct hostiles_dynamic_entry4 *entry;
 
@@ -546,12 +548,16 @@ hostiles_dynamic_expire4(bool forced)
 		hostiles_dynamic_free4(&entry);
 		gnet_stats_dec_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
 	}
+
+	hash_list_unlock(hl_dynamic_ipv4);
 }
 
 static void
 hostiles_dynamic_expire6(bool forced)
 {
 	unsigned long now = tm_relative_time();
+
+	hash_list_lock(hl_dynamic_ipv6);
 
 	for (;;) {
 		struct hostiles_dynamic_entry6 *entry;
@@ -575,6 +581,8 @@ hostiles_dynamic_expire6(bool forced)
 		hostiles_dynamic_free6(&entry);
 		gnet_stats_dec_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
 	}
+
+	hash_list_unlock(hl_dynamic_ipv6);
 }
 
 /**
@@ -596,25 +604,34 @@ static hostiles_flags_t
 hostiles_dynamic_add_ipv4(uint32 ipv4, hostiles_flags_t flags)
 {
 	struct hostiles_dynamic_entry4 *entry;
+	hostiles_flags_t nflags;
+
+	hash_list_lock(hl_dynamic_ipv4);
 
 	if (hash_list_find(hl_dynamic_ipv4, &ipv4, cast_to_void_ptr(&entry))) {
-		if (GNET_PROPERTY(ban_debug)) {
-			hostiles_flags_t added = flags & ~entry->he4_flags;
+		hostiles_flags_t added = flags & ~entry->he4_flags;
 
-			if (added != 0) {
-				char buf[HOST_ADDR_BUFLEN];
-				host_addr_to_string_buf(host_addr_get_ipv4(ipv4), ARYLEN(buf));
-				g_info("dynamically added hostile flags: %s (%s)", buf,
-					hostiles_flags_to_string(added));
-			}
-		}
+		nflags = entry->he4_flags | flags;
+
 		entry->relative_time = tm_relative_time();
-		entry->he4_flags |= flags;
+		entry->he4_flags = nflags;
 		hash_list_moveto_tail(hl_dynamic_ipv4, entry);
-		entropy_harvest_single(VARLEN(entry->he4_flags));
+		hash_list_unlock(hl_dynamic_ipv4);
+
+		if (GNET_PROPERTY(ban_debug) && added != 0) {
+			char buf[HOST_ADDR_BUFLEN];
+			host_addr_to_string_buf(host_addr_get_ipv4(ipv4), ARYLEN(buf));
+			g_info("dynamically added hostile flags: %s (%s)", buf,
+				hostiles_flags_to_string(added));
+		}
+
+		entropy_harvest_single(VARLEN(nflags));
 	} else {
 		entry = hostiles_dynamic_new4(ipv4, flags);
 		hash_list_append(hl_dynamic_ipv4, entry);
+		hash_list_unlock(hl_dynamic_ipv4);
+
+		nflags = flags;
 
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_IP);
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
@@ -630,30 +647,39 @@ hostiles_dynamic_add_ipv4(uint32 ipv4, hostiles_flags_t flags)
 		}
 	}
 
-	return entry->he4_flags;
+	return nflags;
 }
 
 static hostiles_flags_t
 hostiles_dynamic_add_ipv6(const uint8 *ipv6, hostiles_flags_t flags)
 {
 	struct hostiles_dynamic_entry6 *entry;
+	hostiles_flags_t nflags;
+
+	hash_list_lock(hl_dynamic_ipv6);
 
 	if (hash_list_find(hl_dynamic_ipv6, ipv6, cast_to_void_ptr(&entry))) {
-		if (GNET_PROPERTY(ban_debug)) {
-			hostiles_flags_t added = flags & ~entry->he6_flags;
+		hostiles_flags_t added = flags & ~entry->he6_flags;
 
-			if (added != 0) {
-				g_info("dynamically added hostile flags: %s (%s)",
-					ipv6_to_string(ipv6), hostiles_flags_to_string(added));
-			}
-		}
+		nflags = entry->he6_flags | flags;
+
 		entry->relative_time = tm_relative_time();
-		entry->he6_flags |= flags;
+		entry->he6_flags = nflags;
 		hash_list_moveto_tail(hl_dynamic_ipv6, entry);
-		entropy_harvest_single(VARLEN(entry->he6_flags));
+		hash_list_unlock(hl_dynamic_ipv6);
+
+		if (GNET_PROPERTY(ban_debug) && added != 0) {
+			g_info("dynamically added hostile flags: %s (%s)",
+				ipv6_to_string(ipv6), hostiles_flags_to_string(added));
+		}
+
+		entropy_harvest_single(VARLEN(nflags));
 	} else {
 		entry = hostiles_dynamic_new6(ipv6, flags);
 		hash_list_append(hl_dynamic_ipv6, entry);
+		hash_list_unlock(hl_dynamic_ipv6);
+
+		nflags = flags;
 
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_IP);
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
@@ -666,7 +692,7 @@ hostiles_dynamic_add_ipv6(const uint8 *ipv6, hostiles_flags_t flags)
 		}
 	}
 
-	return entry->he6_flags;
+	return nflags;
 }
 
 static hostiles_flags_t
@@ -754,34 +780,48 @@ static inline hostiles_flags_t
 hostiles_dynamic_check_ipv4(uint32 ipv4)
 {
 	const struct hostiles_dynamic_entry4 *entry;
+	hostiles_flags_t v;
 
 	/**
 	 * We could check relative_time here but entries are sufficiently
 	 * frequently expired and the timeout is arbitrary anyway.
 	 */
 
+	hash_list_lock(hl_dynamic_ipv4);
+
 	entry = hash_list_lookup(hl_dynamic_ipv4, &ipv4);
 	if G_LIKELY(NULL == entry)
-		return HSTL_CLEAN;
+		v = HSTL_CLEAN;
+	else
+		v = entry->he4_flags;
 
-	return entry->he4_flags;
+	hash_list_unlock(hl_dynamic_ipv4);
+
+	return v;
 }
 
 static inline hostiles_flags_t
 hostiles_dynamic_check_ipv6(const uint8 *ipv6)
 {
 	const struct hostiles_dynamic_entry6 *entry;
+	hostiles_flags_t v;
 
 	/**
 	 * We could check relative_time here but entries are sufficiently
 	 * frequently expired and the timeout is arbitrary anyway.
 	 */
 
+	hash_list_lock(hl_dynamic_ipv6);
+
 	entry = hash_list_lookup(hl_dynamic_ipv6, ipv6);
 	if G_LIKELY(NULL == entry)
-		return HSTL_CLEAN;
+		v = HSTL_CLEAN;
+	else
+		v = entry->he6_flags;
 
-	return entry->he6_flags;
+	hash_list_unlock(hl_dynamic_ipv6);
+
+	return v;
 }
 
 /**
@@ -1168,6 +1208,9 @@ hostiles_init(void)
 
 	hl_dynamic_ipv4 = hash_list_new(uint32_hash, uint32_eq);
 	hl_dynamic_ipv6 = hash_list_new(hostiles_ipv6_hash, hostiles_ipv6_eq);
+
+	hash_list_thread_safe(hl_dynamic_ipv4);
+	hash_list_thread_safe(hl_dynamic_ipv6);
 
 	cq_periodic_main_add(
 		HOSTILES_DYNAMIC_PERIOD_MS, hostiles_dynamic_timer, NULL);
