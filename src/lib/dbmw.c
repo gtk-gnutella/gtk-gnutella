@@ -1981,13 +1981,13 @@ dbmw_rebuild(dbmw_t *dw)
 
 	dbmw_check(dw);
 
-	DBMW_WRITE_LOCK(dw);
-
 	/*
 	 * We're going to work at the SDBM level, so we need to flush the cache
 	 * to make sure SDBM knows the latest database state: cached data pending
 	 * writing need to be flushed, including deleted data.
 	 */
+
+	DBMW_WRITE_LOCK(dw);
 
 	dbmw_sync(dw, DBMW_SYNC_CACHE);
 	ok = dbmap_rebuild(dw->dm);
@@ -1995,6 +1995,57 @@ dbmw_rebuild(dbmw_t *dw)
 	DBMW_WRITE_UNLOCK(dw);
 
 	return ok;
+}
+
+/**
+ * Warn if the caller is not performing some processing in a separate thread.
+ *
+ * @param dw		the DBMW object on which async operation is attempted
+ * @param caller	calling routine, for logging
+ * @param what		operation being attempted
+ */
+static void
+dbmw_warn_if_not_separate(
+	const dbmw_t *dw, const char *caller, const char *what)
+{
+	dbmw_check(dw);
+
+	if (NULL == dw->mt) {
+		s_carp("%s(): %s thread-unsafe DBMW \"%s\"",
+			caller, what, dbmw_name(dw));
+	} else if (1 == atomic_int_get(&dw->mt->refcnt)) {
+		s_carp("%s(): %s single-referenced DBMW \"%s\"",
+			caller, what, dbmw_name(dw));
+	}
+}
+
+/**
+ * Attempt to rebuild the DB on disk, asynchronously.
+ *
+ * This call is made in a thread and other threads will be able to access
+ * and modify the DB concurrently, thereby avoiding application freeze whilst
+ * a large DB is being rebuilt.
+ *
+ * Only one asynchronous rebuild can happen at a given time, other attempts
+ * will report an error.
+ *
+ * @return TRUE if successful.
+ */
+bool
+dbmw_rebuild_async(dbmw_t *dw)
+{
+	dbmw_check(dw);
+	dbmw_warn_if_not_separate(dw, G_STRFUNC, "asynchronously rebuilding");
+
+	/*
+	 * There is no need to flush the cache: dirty entries that are only held
+	 * in memory will be flushed when needed, concurrently to the rebuild
+	 * operation.  But there is a chance these could be deleted before being
+	 * flushed.  So we avoid doing useless work, knowing that flushing will
+	 * only be done if required for an entry.
+	 */
+
+	return dbmap_rebuild_async(dw->dm);
 }
 
 /**
@@ -3919,13 +3970,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 		 * loudly warn but do not cause a crash.
 		 */
 
-		if (NULL == dw->mt) {
-			s_carp("%s(): loosely iterating over thread-unsafe DBMW \"%s\"",
-				caller, dbmw_name(dw));
-		} else if (1 == atomic_int_get(&dw->mt->refcnt)) {
-			s_carp("%s(): loosely iterating over single-referenced DBMW \"%s\"",
-				caller, dbmw_name(dw));
-		}
+		dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
 	}
 
 	dbmw_sync(dw, sync_flags);
