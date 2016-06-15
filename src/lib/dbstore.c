@@ -337,12 +337,16 @@ dbstore_delete(dbmw_t *dw)
 /**
  * Attempt to clear / rebuild the DBMW database.
  *
- * The aim is to reduce the disk size of the database since it can grow very
- * large after many insertions and deletions, with most pages being empty or
- * holding only a few keys.
+ * Optionally the rebuild can happen asynchronously, from a separate thread
+ * (i.e. distinct from the application), allowing concurrent operations on
+ * the database to occur, therefore preventing normal processing from stalling
+ * whilst a large database is being compacted.
+ *
+ * @param dw	the DBMW object to rebuild
+ * @param async	whether to use asynchronous operations
  */
-void
-dbstore_compact(dbmw_t *dw)
+static void
+dbstore_compact_internal(dbmw_t *dw, bool async)
 {
 	/*
 	 * If we retained no entries, issue a dbmw_clear() to restore underlying
@@ -364,18 +368,48 @@ dbstore_compact(dbmw_t *dw)
 			g_debug("DBSTORE database DBMW \"%s\" cleared", dbmw_name(dw));
 		}
 	} else {
+		bool ok;
+
 		if (dbstore_debug > 1) {
-			g_debug("DBSTORE rebuilding database DBMW \"%s\"", dbmw_name(dw));
+			g_debug("DBSTORE %srebuilding database DBMW \"%s\"",
+				async ? "concurrently " : "", dbmw_name(dw));
 		}
-		if (!dbmw_rebuild(dw)) {
+		ok = async ? dbmw_rebuild_async(dw) : dbmw_rebuild(dw);
+		if (!ok) {
 			if (dbstore_debug) {
-				g_warning("DBSTORE unable to rebuild DBMW \"%s\"",
-					dbmw_name(dw));
+				g_carp("DBSTORE unable to rebuild DBMW \"%s\"", dbmw_name(dw));
 			}
 		} else if (dbstore_debug) {
-			g_debug("DBSTORE database DBMW \"%s\" rebuilt", dbmw_name(dw));
+			g_debug("DBSTORE database DBMW \"%s\" rebuilt%s",
+				dbmw_name(dw), async ? " concurrently" : "");
 		}
 	}
+}
+
+/**
+ * Attempt to clear / rebuild the DBMW database.
+ *
+ * The aim is to reduce the disk size of the database since it can grow very
+ * large after many insertions and deletions, with most pages being empty or
+ * holding only a few keys.
+ */
+void
+dbstore_compact(dbmw_t *dw)
+{
+	dbstore_compact_internal(dw, FALSE);	/* Synchronous operation */
+}
+
+/**
+ * Attempt to clear / rebuild the DBMW database asynchronously.
+ *
+ * The aim is to reduce the disk size of the database since it can grow very
+ * large after many insertions and deletions, with most pages being empty or
+ * holding only a few keys.
+ */
+void
+dbstore_compact_async(dbmw_t *dw)
+{
+	dbstore_compact_internal(dw, TRUE);		/* Asynchronous operation */
 }
 
 static void
