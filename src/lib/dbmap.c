@@ -1454,6 +1454,34 @@ dbmap_rebuild(dbmap_t *dm)
 }
 
 /**
+ * Attempt to rebuild the database (to compact it on disk) asynchronously.
+ *
+ * This typically happens in a dedicated thread and the DB can still be
+ * concurrently accessed by the application whilst the rebuild happens.
+ *
+ * Only one concurrent rebuild is allowed on a given database, further attempts
+ * simply return an error.
+ *
+ * @return TRUE if no error occurred.
+ */
+bool
+dbmap_rebuild_async(dbmap_t *dm)
+{
+	dbmap_check(dm);
+
+	switch (dm->type) {
+	case DBMAP_MAP:
+		return TRUE;
+	case DBMAP_SDBM:
+		return 0 == sdbm_rebuild_async(dm->u.s.sdbm);
+	case DBMAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+
+	return FALSE;
+}
+
+/**
  * Discard all data from the database.
  * @return TRUE if no error occurred.
  */
