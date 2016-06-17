@@ -60,6 +60,7 @@
 #include "htable.h"
 #include "log.h"
 #include "plist.h"
+#include "pslist.h"
 #include "spinlock.h"
 #include "stacktrace.h"
 #include "str.h"
@@ -1187,5 +1188,90 @@ tpool_close(void)
 	hikset_free_null(&tpool_by_name);
 	htable_free_null(&tpool_by_id);
 }
+
+/**
+ * Sorting function for tpool info list, by name.
+ */
+static int
+tpool_info_namecmp(const void *a, const void *b)
+{
+	const tpool_info_t *ta = a, *tb = b;
+
+	tpool_info_check(ta);
+	tpool_info_check(tb);
+
+	return strcmp(ta->name, tb->name);
+}
+
+/**
+ * Retrieve thread pool information.
+ *
+ * @return list of tpool_info_t that must be freed by calling the
+ * tpool_info_list_free_null() routine.
+ */
+pslist_t *
+tpool_info_list(void)
+{
+	pslist_t *sl = NULL;
+	hikset_iter_t *iter;
+	void *obj;
+
+	hikset_lock(tpool_by_name);
+	iter = hikset_iter_new(tpool_by_name);
+
+	while (hikset_iter_next(iter, &obj)) {
+		tpool_t *tp = obj;
+		tpool_info_t *tpi;
+
+		tpool_check(tp);
+
+		WALLOC0(tpi);
+		tpi->magic = TPOOL_INFO_MAGIC;
+
+		TPOOL_LOCK(tp);
+		tpi->name       = atom_str_get(tpool_name(tp));
+		tpi->min        = tp->min;
+		tpi->max        = tp->max;
+		tpi->count      = tp->count;
+		tpi->busy       = tp->busy;
+		tpi->pending    = eslist_count(&tp->pending);
+		tpi->watch      = wd_period(tp->wd);
+		tpi->next_check = wd_remaining(tp->wd);
+		TPOOL_UNLOCK(tp);
+
+		sl = pslist_prepend(sl, tpi);
+	}
+
+	hikset_iter_release(&iter);
+	hikset_unlock(tpool_by_name);
+
+	return pslist_sort(sl, tpool_info_namecmp);
+}
+
+static void
+tpool_info_free(void *data, void *udata)
+{
+	tpool_info_t *tpi = data;
+
+	tpool_info_check(tpi);
+	(void) udata;
+
+	atom_str_free_null(&tpi->name);
+	tpi->magic = 0;
+	WFREE(tpi);
+}
+
+/**
+ * Free list created by tpool_info_list() and nullify pointer.
+ */
+void
+tpool_info_list_free_null(pslist_t **sl_ptr)
+{
+	pslist_t *sl = *sl_ptr;
+
+	pslist_foreach(sl, tpool_info_free, NULL);
+	pslist_free_null(sl_ptr);
+}
+
 
 /* vi: set ts=4 sw=4 cindent: */

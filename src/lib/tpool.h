@@ -34,8 +34,34 @@
 #ifndef _tpool_h_
 #define _tpool_h_
 
+#include "timestamp.h"		/* For time_delta_t */
+
 struct tpool;
 typedef struct tpool tpool_t;
+
+enum tpool_info_magic { TPOOL_INFO_MAGIC = 0x085c9533 };
+
+/**
+ * Thread pool information that can be retrieved.
+ */
+typedef struct {
+	enum tpool_info_magic magic;
+	const char *name;			/**< Pool name (atom) */
+	uint min;					/**< Min amount of threads */
+	uint max;					/**< Max amount of threads */
+	uint count;					/**< Current amount of threads */
+	uint busy;					/**< Amount of busy threads */
+	uint watch;					/**< Watch period, in seconds */
+	time_delta_t next_check;	/**< Next check, in seconds */
+	size_t pending;				/**< Amount of pending tasks to run */
+} tpool_info_t;
+
+static inline void
+tpool_info_check(const tpool_info_t * const tpi)
+{
+	g_assert(tpi != NULL);
+	g_assert(TPOOL_INFO_MAGIC == tpi->magic);
+}
 
 /*
  * Public interface.
@@ -53,6 +79,9 @@ void tpool_run_full(tpool_t *tp,
 
 void tpool_init(void);
 void tpool_close(void);
+
+struct pslist *tpool_info_list(void);
+void tpool_info_list_free_null(struct pslist **sl_ptr);
 
 #endif /* _tpool_h_ */
 
