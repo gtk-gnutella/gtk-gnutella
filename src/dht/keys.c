@@ -1618,7 +1618,7 @@ keys_init_keyinfo(void)
 	dbmw_foreach_remove(db_keydata, keys_delete_if_empty, NULL);
 
 	if (!crash_was_restarted())
-		dbstore_compact(db_keydata);
+		dbstore_compact_background(db_keydata);
 
 	g_soft_assert_log(hikset_count(keys) == dbmw_count(db_keydata),
 		"keys reloaded: %zu, key data persisted: %zu",

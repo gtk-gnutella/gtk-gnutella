@@ -134,6 +134,7 @@ void dbmap_set_debugging(dbmap_t *dm, const struct dbg_config *dbg);
 void dbmap_thread_safe(dbmap_t *dm);
 void dbmap_ref(const dbmap_t *dm);
 void dbmap_unref(dbmap_t *dm);
+DBM *dbmap_sdbm_ref(const dbmap_t *dm);
 
 #endif	/* _dbmap_h_ */
 

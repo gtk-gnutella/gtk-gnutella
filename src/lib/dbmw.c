@@ -577,6 +577,17 @@ dbmw_map_type(const dbmw_t *dw)
 }
 
 /**
+ * @return the underlying DBMAP layer.
+ */
+const dbmap_t *
+dbmw_map(const dbmw_t *dw)
+{
+	dbmw_check(dw);
+
+	return dw->dm;
+}
+
+/**
  * @return name of DBMW.
  */
 const char *

@@ -2238,8 +2238,8 @@ values_init_data(const hset_t *dbkeys)
 		valueid = 1;
 
 	if (!crash_was_restarted()) {
-		dbstore_compact(db_rawdata);
-		dbstore_compact(db_valuedata);
+		dbstore_compact_background(db_rawdata);
+		dbstore_compact_background(db_valuedata);
 	}
 
 	if (GNET_PROPERTY(dht_values_debug)) {

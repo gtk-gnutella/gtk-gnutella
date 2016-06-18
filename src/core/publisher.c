@@ -938,7 +938,7 @@ publisher_trim_pubdata(void)
 	}
 
 	if (!crash_was_restarted())
-		dbstore_compact(db_pubdata);
+		dbstore_compact_background(db_pubdata);
 }
 
 /**

@@ -117,6 +117,7 @@ bool dbmw_exists(dbmw_t *dw, const void *key);
 void dbmw_delete(dbmw_t *dw, const void *key);
 void dbmw_delete_unlock(dbmw_t *dw, const void *key);
 enum dbmap_type dbmw_map_type(const dbmw_t *dw);
+const dbmap_t *dbmw_map(const dbmw_t *dw);
 size_t dbmw_count(dbmw_t *dw);
 bool dbmw_has_ioerr(const dbmw_t *dw);
 const char *dbmw_name(const dbmw_t *dw);

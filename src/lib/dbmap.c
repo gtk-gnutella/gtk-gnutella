@@ -1534,6 +1534,38 @@ dbmap_thread_safe(dbmap_t *dm)
 }
 
 /**
+ * Get an extra reference on the underlying SDBM database.
+ *
+ * The intent is to allow asynchronous rebuild on a DBMAP when the DBMW
+ * object using it is not thread-safe and the code using the DBMW interface
+ * is mono-threaded.  This is OK since asynchronous rebuild is transparent
+ * to the regular SDBM access methods.
+ *
+ * This marks the SDBM object as thread-safe if it was not already, given
+ * that asynchronous rebuilds require locking at the SDBM level.
+ *
+ * @return NULL if the DBMAP is not backed by SDBM, a reference to that
+ * SDBM object otherwise.  To release the object, call sdbm_unref().
+ */
+DBM *
+dbmap_sdbm_ref(const dbmap_t *dm)
+{
+	DBM *db;
+
+	dbmap_check(dm);
+
+	if (DBMAP_SDBM != dm->type)
+		return NULL;
+
+	db = dm->u.s.sdbm;
+
+	if (!sdbm_is_thread_safe(db))
+		sdbm_thread_safe(db);
+
+	return sdbm_ref(db);
+}
+
+/**
  * Signal that there is now an extra reference to the underlying SDBM.
  */
 void

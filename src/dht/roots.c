@@ -1098,8 +1098,8 @@ roots_init_rootinfo(void)
 				g_debug("DHT ROOTS shrinking database files");
 		}
 
-		dbstore_compact(db_rootdata);
-		dbstore_compact(db_contact);
+		dbstore_compact_background(db_rootdata);
+		dbstore_compact_background(db_contact);
 	}
 
 	if (GNET_PROPERTY(dht_roots_debug)) {

@@ -452,6 +452,56 @@ dbstore_compact_async(dbmw_t *dw)
 	dbstore_compact_internal(dw, TRUE);		/* Asynchronous operation */
 }
 
+/**
+ * Launch wrapper for dbstore_compact_background().
+ */
+static void *
+dbstore_compact_async_launch(void *arg)
+{
+	DBM *db = arg;
+	bool ok;
+
+	if (dbstore_debug > 1) {
+		g_debug("DBSTORE concurrently rebuilding SDBM under DBMW \"%s\"",
+			sdbm_name(db));
+	}
+	ok = 0 == sdbm_rebuild_async(db);
+	if (!ok) {
+		g_carp("DBSTORE cannot concurrently rebuild SDBM \"%s\": %m",
+				sdbm_name(db));
+	} else if (dbstore_debug) {
+		g_debug("DBSTORE SDBM database under DBMW \"%s\" rebuilt concurrently",
+			sdbm_name(db));
+	}
+
+	sdbm_unref(&db);
+	return NULL;
+}
+
+/**
+ * Launch a background DBMW database rebuild.
+ *
+ * A job is enqueued in the job queue to request the asynchronous rebuild.
+ * This will ensure that we only have one pending rebuild request per DBMW
+ * database going on at the same time when this API is used.
+ *
+ * This can be used on a non thread-safe DBMW object, but it will make the
+ * underlying SDBM database thread-safe automatically, since there will be
+ * some amount of concurrency at that level due to the asynchronous rebuild.
+ */
+void
+dbstore_compact_background(const dbmw_t *dw)
+{
+	const dbmap_t *dm = dbmw_map(dw);
+	DBM *db = dbmap_sdbm_ref(dm);
+
+	if (NULL == db)
+		return;			/* Not a DBMW backed by an SDBM database */
+
+	if (!jq_insert(dbstore_job_queue(), dbstore_compact_async_launch, db))
+		sdbm_unref(&db);	/* Not given to any thread finally */
+}
+
 static void
 dbstore_move_file(const char *old_path, const char *new_path, const char *ext)
 {
