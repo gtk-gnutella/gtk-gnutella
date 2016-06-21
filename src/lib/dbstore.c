@@ -45,16 +45,25 @@
 #include "dbmap.h"
 #include "dbmw.h"
 #include "file.h"
+#include "getcpucount.h"
 #include "halloc.h"
 #include "hstrfn.h"
+#include "jq.h"
 #include "log.h"
+#include "once.h"
 #include "path.h"
 #include "stringify.h"
+#include "tpool.h"
 
 #include "override.h"		/* Must be the last header included */
 
+#define DBSTORE_POOL_WATCH	60		/* Dispose of inactive threads after 60 s */
+
 static const mode_t STORAGE_FILE_MODE = S_IRUSR | S_IWUSR; /* 0600 */
 static unsigned dbstore_debug;
+
+static once_flag_t dbstore_jq_inited;
+static jqueue_t *dbstore_jq;
 
 /**
  * Set debugging level.
@@ -63,6 +72,37 @@ void
 dbstore_set_debug(unsigned level)
 {
 	dbstore_debug = level;
+}
+
+/**
+ * Initialize a job queue used to run background DB compaction and other
+ * possibly long loose DB iterations on our DBMW objects created here.
+ */
+static void
+dbstore_jq_init(void)
+{
+	tpool_t *tp;
+
+	/*
+	 * We limit this pool to just one single thread to make sure background
+	 * DB compaction is smooth and stays almost invisible.  Having concurrent
+	 * operations can slow down the machine due to the multiple I/Os and also
+	 * increases opportunities for lock contention.
+	 */
+
+	tp = tpool_create("dbstore", 0, 1, DBSTORE_POOL_WATCH);
+	dbstore_jq = jq_make("dbstore", tp);
+}
+
+/**
+ * @return the job queue to be used for asynchronous DB operations.
+ */
+jqueue_t *
+dbstore_job_queue(void)
+{
+	once_flag_run(&dbstore_jq_inited, dbstore_jq_init);
+
+	return dbstore_jq;
 }
 
 /**
