@@ -94,6 +94,8 @@
 #define CONTACT_DB_CACHE_SIZE	4096	/**< Cached amount of contacts */
 #define CONTACT_MAP_CACHE_SIZE	128		/**< Amount of SDBM pages to cache */
 
+#define ROOTS_COMPACT_PERIOD	(2 * 3600 * 1000)	/**< 2 hours */
+
 /**
  * Private callout queue used to expire entries in the database that have
  * not been updated recently.
@@ -1043,6 +1045,20 @@ roots_sync(void *unused_obj)
 }
 
 /**
+ * Periodic DB compaction.
+ */
+static bool
+roots_compact(void *unused_obj)
+{
+	(void) unused_obj;
+
+	dbstore_compact_background(db_rootdata);
+	dbstore_compact_background(db_contact);
+
+	return TRUE;
+}
+
+/**
  * Recreate rootinfo data from persisted information.
  */
 static void
@@ -1098,8 +1114,7 @@ roots_init_rootinfo(void)
 				g_debug("DHT ROOTS shrinking database files");
 		}
 
-		dbstore_compact_background(db_rootdata);
-		dbstore_compact_background(db_contact);
+		roots_compact(NULL);
 	}
 
 	if (GNET_PROPERTY(dht_roots_debug)) {
@@ -1144,6 +1159,7 @@ roots_init(void)
 
 	roots_init_rootinfo();
 	cq_periodic_add(roots_cq, ROOTS_SYNC_PERIOD, roots_sync, NULL);
+	cq_periodic_add(roots_cq, ROOTS_COMPACT_PERIOD, roots_compact, NULL);
 }
 
 /**

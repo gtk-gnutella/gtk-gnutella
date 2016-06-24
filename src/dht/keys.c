@@ -117,6 +117,8 @@
 #define KEYS_DB_CACHE_SIZE	512	/**< Amount of keys to keep cached in RAM */
 #define KEYS_SYNC_PERIOD	(60*1000)	/**< Sync DB every minute */
 
+#define KEYS_COMPACT_PERIOD	(2 * 3600)	/**< 2 hours */
+
 /**
  * Information about our neighbourhood (k-ball), updated periodically.
  */
@@ -198,6 +200,7 @@ static char db_keywhat[] = "DHT key data";
 static cevent_t *kball_ev;		/**< Event for periodic k-ball update */
 static cperiodic_t *keys_periodic_ev;
 static cperiodic_t *keys_sync_ev;
+static cperiodic_t *keys_compact_ev;
 
 /**
  * Decimation factor to adjust expiration time depending on the distance
@@ -1562,6 +1565,33 @@ keys_reset_keydata(void *key, void *u_data)
 }
 
 /**
+ * Periodic DB synchronization.
+ */
+static bool
+keys_sync(void *unused_obj)
+{
+	(void) unused_obj;
+
+	dbstore_sync_flush(db_keydata);
+	values_sync();
+
+	return TRUE;		/* Keep calling */
+}
+
+/**
+ * Periodic DB compaction.
+ */
+static bool
+keys_compact(void *unused_obj)
+{
+	(void) unused_obj;
+
+	dbstore_compact_background(db_keydata);
+
+	return TRUE;		/* Keep calling */
+}
+
+/**
  * Recreate keyinfo data from persisted information.
  */
 static void G_COLD
@@ -1618,7 +1648,7 @@ keys_init_keyinfo(void)
 	dbmw_foreach_remove(db_keydata, keys_delete_if_empty, NULL);
 
 	if (!crash_was_restarted())
-		dbstore_compact_background(db_keydata);
+		keys_compact(NULL);
 
 	g_soft_assert_log(hikset_count(keys) == dbmw_count(db_keydata),
 		"keys reloaded: %zu, key data persisted: %zu",
@@ -1628,20 +1658,6 @@ keys_init_keyinfo(void)
 		g_debug("DHT KEYS reloaded %zu key%s", PLURAL(hikset_count(keys)));
 
 	gnet_stats_set_general(GNR_DHT_KEYS_HELD, hikset_count(keys));
-}
-
-/**
- * Periodic DB synchronization.
- */
-static bool
-keys_sync(void *unused_obj)
-{
-	(void) unused_obj;
-
-	dbstore_sync_flush(db_keydata);
-	values_sync();
-
-	return TRUE;		/* Keep calling */
 }
 
 /**
@@ -1676,6 +1692,9 @@ keys_init(void)
 	values_init();
 	keys_init_keyinfo();
 	keys_sync_ev = cq_periodic_main_add(KEYS_SYNC_PERIOD, keys_sync, NULL);
+
+	keys_compact_ev = cq_periodic_main_add(KEYS_COMPACT_PERIOD * 1000,
+		keys_compact, NULL);
 }
 
 /**
@@ -1857,6 +1876,7 @@ keys_close(void)
 	cq_cancel(&kball_ev);
 	cq_periodic_remove(&keys_periodic_ev);
 	cq_periodic_remove(&keys_sync_ev);
+	cq_periodic_remove(&keys_compact_ev);
 }
 
 /* vi: set ts=4 sw=4 cindent: */

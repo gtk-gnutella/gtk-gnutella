@@ -129,6 +129,8 @@
 #define VALUES_DB_CACHE_SIZE 1024	/**< Amount of values to keep cached */
 #define RAW_DB_CACHE_SIZE	 512	/**< Amount of raw data to keep cached */
 
+#define VALUES_COMPACT_PERIOD	(2 * 3600)	/**< 2 hours */
+
 /**
  * Information about a value that is stored to disk and not kept in memory.
  * The structure is serialized first, not written as-is.
@@ -219,6 +221,7 @@ static char db_expbase[] = "dht_expired";
 static char db_expwhat[] = "DHT expired values";
 
 static cperiodic_t *values_expire_ev;	/**< Value expire periodic event */
+static cperiodic_t *values_compact_ev;	/**< Periodic DB compaction event */
 
 /**
  * @return amount of values managed.
@@ -1040,6 +1043,20 @@ values_periodic_expire(void *unused_obj)
 	(void) unused_obj;
 
 	values_reclaim_expired();
+	return TRUE;		/* Keep calling */
+}
+
+/**
+ *  Callout queue periodic event for database compaction.
+ */
+static bool
+values_periodic_compact(void *unused_obj)
+{
+	(void) unused_obj;
+
+	dbstore_compact_background(db_rawdata);
+	dbstore_compact_background(db_valuedata);
+
 	return TRUE;		/* Keep calling */
 }
 
@@ -2160,6 +2177,7 @@ values_init(void)
 	g_assert(NULL == values_per_class_c);
 	g_assert(NULL == expired);
 	g_assert(NULL == values_expire_ev);
+	g_assert(NULL == values_compact_ev);
 
 	db_valuedata = dbstore_open(db_valwhat, settings_dht_db_dir(),
 		db_valbase, value_kv, value_packing, VALUES_DB_CACHE_SIZE,
@@ -2180,6 +2198,9 @@ values_init(void)
 
 	values_expire_ev = cq_periodic_main_add(EXPIRE_PERIOD * 1000,
 		values_periodic_expire, NULL);
+
+	values_compact_ev = cq_periodic_main_add(VALUES_COMPACT_PERIOD * 1000,
+		values_periodic_compact, NULL);
 }
 
 /**
@@ -2237,10 +2258,8 @@ values_init_data(const hset_t *dbkeys)
 	if (0 == values_managed)
 		valueid = 1;
 
-	if (!crash_was_restarted()) {
-		dbstore_compact_background(db_rawdata);
-		dbstore_compact_background(db_valuedata);
-	}
+	if (!crash_was_restarted())
+		values_periodic_compact(NULL);
 
 	if (GNET_PROPERTY(dht_values_debug)) {
 		g_debug("DHT VALUES first allocated value DB-key will be %s",
@@ -2271,6 +2290,7 @@ values_close(void)
 	acct_net_free_null(&values_per_ip);
 	acct_net_free_null(&values_per_class_c);
 	cq_periodic_remove(&values_expire_ev);
+	cq_periodic_remove(&values_compact_ev);
 	values_managed = 0;
 
 	gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
