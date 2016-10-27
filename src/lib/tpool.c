@@ -51,6 +51,7 @@
 
 #include "tpool.h"
 
+#include "atomic.h"
 #include "atoms.h"
 #include "barrier.h"
 #include "dam.h"
@@ -92,6 +93,8 @@ struct tpool {
 	uint busy;					/* Amount of busy threads */
 	uint damkey;				/* Release key for the dam */
 	uint deleted:1;				/* Whether pool was deleted */
+	AU64(tp_run);				/* Amount of jobs run */
+	AU64(tp_spawn);				/* Amount of threads spawned */
 };
 
 static inline void
@@ -117,6 +120,7 @@ struct tpool_task {
 	void *arg;						/* Job argument for the thread */
 	notify_data_fn_t done_cb;		/* Optional completion callback */
 	void *done_arg;					/* Optional completion callback argument */
+	tpool_t *pool;					/* Pool where task is enqueued, for stats */
 	slink_t lnk;					/* Embedded list link */
 };
 
@@ -229,6 +233,9 @@ tpool_thread_run(void *arg)
 
 restart:
 	tpool_task_check(tt);
+	tpool_check(tt->pool);
+
+	AU64_INC(&tt->pool->tp_run);
 
 	/*
 	 * Install a cleanup handler so that we can detect when the code
@@ -322,11 +329,12 @@ static void
 tpool_free_warn(void *data, void *udata)
 {
 	struct tpool_task *tt = data;
-	tpool_t *tp = udata;
+	const tpool_t *tp = udata;
 	str_t *s = str_new(0);
 
 	tpool_check(tp);
 	tpool_task_check(tt);
+	g_assert(tp == tt->pool);
 
 	str_printf(s, "discarding %s(%p) from %s",
 		stacktrace_function_name(tt->job), tt->arg,
@@ -621,6 +629,7 @@ tpool_thread_create(tpool_t *tp, bool insert)
 		if (THREAD_INVALID_ID != id) {
 			tp->refcnt++;			/* Pool now referenced by the thread */
 			tp->count++;			/* New pool thread created */
+			AU64_INC(&tp->tp_spawn);
 
 			/*
 			 * The thread whose ID is 0 is the main thread, and since we're
@@ -1099,6 +1108,7 @@ tpool_run_full(tpool_t *tp,
 	tt->caller_id = thread_small_id();
 	tt->job = job;
 	tt->arg = arg;
+	tt->pool = tp;
 
 	/*
 	 * If there is a notification callback, we need to create a TEQ queue to
@@ -1237,6 +1247,8 @@ tpool_info_list(void)
 		tpi->pending    = eslist_count(&tp->pending);
 		tpi->watch      = wd_period(tp->wd);
 		tpi->next_check = wd_remaining(tp->wd);
+		tpi->run        = AU64_VALUE(&tp->tp_run);
+		tpi->spawn      = AU64_VALUE(&tp->tp_spawn);
 		TPOOL_UNLOCK(tp);
 
 		sl = pslist_prepend(sl, tpi);

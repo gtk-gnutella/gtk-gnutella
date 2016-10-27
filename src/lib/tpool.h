@@ -54,6 +54,8 @@ typedef struct {
 	uint watch;					/**< Watch period, in seconds */
 	time_delta_t next_check;	/**< Next check, in seconds */
 	size_t pending;				/**< Amount of pending tasks to run */
+	size_t run;					/**< Amount of jobs run */
+	size_t spawn;				/**< Amount of threads created */
 } tpool_info_t;
 
 static inline void

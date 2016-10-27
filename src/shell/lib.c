@@ -292,7 +292,7 @@ shell_exec_lib_show_tpool(struct gnutella_shell *sh,
 
 	shell_write(sh, "100~\n");
 	shell_write(sh,
-		"Count Watch Check Min Max Busy Pending Name"
+		"Count Watch Check Min Max Busy Pending Spawned Jobs_run Name"
 		"\n");
 
 	info = tpool_info_list();
@@ -312,6 +312,8 @@ shell_exec_lib_show_tpool(struct gnutella_shell *sh,
 		str_catf(s, "%3u ", tpi->max);
 		str_catf(s, "%4u ", tpi->busy);
 		str_catf(s, "%7zu ", tpi->pending);
+		str_catf(s, "%7zu ", tpi->spawn);
+		str_catf(s, "%8zu ", tpi->run);
 		str_catf(s, "\"%s\"", tpi->name);
 		str_putc(s, '\n');
 		shell_write(sh, str_2c(s));
