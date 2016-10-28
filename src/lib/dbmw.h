@@ -114,6 +114,7 @@ void *dbmw_read(dbmw_t *dw, const void *key, size_t *lenptr);
 void *dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr);
 void *dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr);
 bool dbmw_exists(dbmw_t *dw, const void *key);
+bool dbmw_exists_lock(dbmw_t *dw, const void *key);
 void dbmw_delete(dbmw_t *dw, const void *key);
 void dbmw_delete_unlock(dbmw_t *dw, const void *key);
 enum dbmap_type dbmw_map_type(const dbmw_t *dw);

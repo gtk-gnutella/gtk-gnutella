@@ -91,6 +91,9 @@
  *     <read, DO NOT modify value>
  *     dbmw_key_unlock(key)           -- unlock the key, no write
  *
+ *     dbmw_exists_lock(key)          -- check whether key is present
+ *     dbmw_write_unlock(key, val)    -- create key/value, unlock
+ *
  * To simplify code that knows it will read the value and never write it back,
  * one can use:
  *
@@ -3069,11 +3072,17 @@ dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr)
 	return dbmw_read_internal(dw, key, lenptr, DBMW_READ_F_LOCK);
 }
 
+#define DBMW_EXISTS_F_LOCK	(1U << 0)	/**< Requests key lock */
+
 /**
  * Is key present in the database?
+ *
+ * @param dw	the DBM wrapper
+ * @param key	the key (constant-width, determined at open time)
+ * @param flags	operating flags
  */
-bool
-dbmw_exists(dbmw_t *dw, const void *key)
+static bool
+dbmw_exists_internal(dbmw_t *dw, const void *key, uint flags)
 {
 	struct cached *entry;
 	bool ret, wlock = FALSE;
@@ -3096,6 +3105,9 @@ found:
 				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
 				entry->absent ? " (absent)" : "");
 		}
+
+		if (flags & DBMW_EXISTS_F_LOCK)
+			dbmw_entry_lock(dw, entry, wlock);
 
 		AU64_INC(&dw->r_hits);
 		present = !entry->absent;
@@ -3148,11 +3160,18 @@ found:
 	 * If the value length is not 0, we only cache negative lookups (i.e.
 	 * the value was not found) because we did not get any value so it is
 	 * possible to record an absent cache entry.
+	 *
+	 * Finally, if the entry must be locked, we need to create the cached
+	 * entry regardless of the value length.
 	 */
 
-	if (0 == dw->value_size || !ret) {
+	if (0 == dw->value_size || !ret || (flags & DBMW_EXISTS_F_LOCK)) {
 		entry = dbmw_alloc_cached(dw->mt != NULL);
 		entry->absent = !ret;
+
+		if (flags & DBMW_EXISTS_F_LOCK)
+			dbmw_entry_lock(dw, entry, TRUE);
+
 		(void) dbmw_allocate_entry(dw, key, entry);
 
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
@@ -3165,6 +3184,48 @@ found:
 	DBMW_WRITE_UNLOCK(dw);
 
 	return ret;
+}
+
+/**
+ * Does key exist in the database?
+ *
+ * @attention
+ * If the database is thread-safe and one needs to atomically determine
+ * whether a key exists before creating it, use dbmw_exists_lock() instead.
+ */
+bool
+dbmw_exists(dbmw_t *dw, const void *key)
+{
+	return dbmw_exists_internal(dw, key, 0);
+}
+
+/*
+ * Does key exist in the database?
+ *
+ * Regardless whether the key exists of not, the corresponding cached entry
+ * is locked, to allow atomic creation of the key if needed.
+ *
+ * Creation will need a dbmw_write_unlock() and it will be required
+ * to dbmw_key_unlock() if we decide to not create the value.
+ */
+bool
+dbmw_exists_lock(dbmw_t *dw, const void *key)
+{
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	/*
+	 * If the database has not been configured for thread-safety, remap
+	 * the call to dbmw_read() but warn them.
+	 */
+
+	if G_UNLIKELY(NULL == dw->mt) {
+		s_carp_once("%s(): DBMW \"%s\" not thread-safe, calling dbmw_exists()",
+			G_STRFUNC, dw->name);
+		return dbmw_exists_internal(dw, key, 0);
+	}
+
+	return dbmw_exists_internal(dw, key, DBMW_EXISTS_F_LOCK);
 }
 
 /**
