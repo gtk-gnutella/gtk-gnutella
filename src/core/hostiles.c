@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2011, 2013 Raphael Manfredi
+ * Copyright (c) 2004-2011, 2013, 2016 Raphael Manfredi
  * Copyright (c) 2003 Markus Goetz
  *
  *----------------------------------------------------------------------
@@ -33,7 +33,7 @@
  * @author Markus Goetz
  * @date 2003
  * @author Raphael Manfredi
- * @date 2004-2011, 2013
+ * @date 2004-2011, 2013, 2016
  */
 
 #include "common.h"
@@ -56,6 +56,7 @@
 #include "lib/halloc.h"
 #include "lib/hashing.h"
 #include "lib/iprange.h"
+#include "lib/jq.h"
 #include "lib/parse.h"
 #include "lib/path.h"
 #include "lib/random.h"
@@ -861,13 +862,16 @@ hostiles_check(const host_addr_t ha)
 
 /**
  * Get spamdata from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct spamdata *
 get_spamdata(const gnet_host_t *host)
 {
 	struct spamdata *sd;
 
-	sd = dbmw_read(db_spam, host, NULL);
+	sd = dbmw_read_lock(db_spam, host, NULL);
 
 	if (NULL == sd) {
 		if (dbmw_has_ioerr(db_spam)) {
@@ -962,14 +966,16 @@ hostiles_spam_add(const host_addr_t addr, uint16 port)
 		sd->last_time = tm_time();
 	}
 
-	dbmw_write(db_spam, &host, PTRLEN(sd));
+	dbmw_write_unlock(db_spam, &host, PTRLEN(sd));
 }
 
 /**
  * Remove the given port entry from the spamdata structure and commit
  * change to database.
+ *
+ * @return TRUE if we found the port.
  */
-static void
+static bool
 spam_remove_port(struct spamdata *sd, const host_addr_t addr, uint16 port)
 {
 	int i;
@@ -990,10 +996,12 @@ spam_remove_port(struct spamdata *sd, const host_addr_t addr, uint16 port)
 			}
 
 			gnet_host_set(&host, addr, 0);
-			dbmw_write(db_spam, &host, PTRLEN(sd));
-			break;
+			dbmw_write_unlock(db_spam, &host, PTRLEN(sd));
+			return TRUE;
 		}
 	}
+
+	return FALSE;
 }
 
 /**
@@ -1006,6 +1014,7 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 	gnet_host_t host;
 	int i;
 	unsigned c;
+	bool unlocked = FALSE;
 
 	/*
 	 * For convenience reasons, our keys are gnet_host_t objects but we
@@ -1015,8 +1024,10 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 	gnet_host_set(&host, addr, 0);
 	sd = get_spamdata(&host);
 
-	if (NULL == sd)
+	if (NULL == sd) {
+		dbmw_key_unlock(db_spam, &host);
 		return FALSE;
+	}
 
 	/*
 	 * Look whether we get an exact match for the port.
@@ -1056,12 +1067,20 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 		}
 
 		if (expired) {
-			spam_remove_port(sd, addr, port);
+			if (!spam_remove_port(sd, addr, port)) {
+				dbmw_key_unlock(db_spam, &host);	/* Should not happen */
+				g_soft_assert(FALSE);				/* So warn if it does */
+			}
+			unlocked = TRUE;
 			break;
 		} else {
+			dbmw_key_unlock(db_spam, &host);
 			return TRUE;		/* We have a match on IP and port */
 		}
 	}
+
+	if (!unlocked)
+		dbmw_key_unlock(db_spam, &host);
 
 	/*
 	 * If we can contact the host, then it's not a spamming host.
@@ -1130,19 +1149,54 @@ spam_prune_old(void *key, void *value, size_t u_len, void *u_data)
 /**
  * Prune the database, removing expired hosts.
  */
+static void *
+hostiles_spam_prune_old_thread(void *arg)
+{
+	dbmw_t *dw = arg;		/* This is db_spam */
+
+	if (GNET_PROPERTY(spam_debug))
+		g_debug("SPAM pruning expired hosts (%zu)", dbmw_count(dw));
+
+	dbmw_loose_foreach_remove(dw, FALSE, spam_prune_old, NULL);
+	gnet_stats_set_general(GNR_SPAM_IP_HELD, dbmw_count(dw));
+
+	if (GNET_PROPERTY(spam_debug))
+		g_debug("SPAM pruned expired hosts (%zu remaining)", dbmw_count(dw));
+
+	dbstore_compact_background(dw);
+	dbmw_unref(&dw);
+
+	return NULL;
+}
+
+/**
+ * Prune the database, removing expired hosts.
+ */
 static void
 hostiles_spam_prune_old(void)
 {
-	if (GNET_PROPERTY(spam_debug)) {
-		g_debug("SPAM pruning expired hosts (%zu)", dbmw_count(db_spam));
-	}
+	dbmw_t *dw = dbmw_ref(db_spam);		/* About to pass it to other thread */
 
-	dbmw_foreach_remove(db_spam, spam_prune_old, NULL);
-	gnet_stats_set_general(GNR_SPAM_IP_HELD, dbmw_count(db_spam));
+	/*
+	 * Pruning is time consuming because we have to loop over the whole
+	 * database and then we also need to iterate again to compact the
+	 * file on disk.
+	 *
+	 * To avoid main processing from stalling, we run these operations in
+	 * a separate thread, using the new loose iteration support and
+	 * asynchronous database reconstruction features.
+	 *
+	 * The job queue will ensure that we do not enqueue a processing if
+	 * an identical one is still present, waiting to be run.
+	 *
+	 *		--RAM, 2016-10-28
+	 */
 
-	if (GNET_PROPERTY(spam_debug)) {
-		g_debug("SPAM pruned expired hosts (%zu remaining)",
-			dbmw_count(db_spam));
+	if (!jq_insert(dbstore_job_queue(), hostiles_spam_prune_old_thread, dw)) {
+		if (GNET_PROPERTY(spam_debug)) {
+			g_warning("SPAM %s(): cannot insert job", G_STRFUNC);
+		}
+		dbmw_unref(&dw);	/* Not given to new thread finally */
 	}
 }
 
@@ -1198,6 +1252,8 @@ hostiles_init(void)
 	db_spam = dbstore_open(db_spam_what, settings_gnet_db_dir(),
 		db_spam_base, kv, packing, SPAM_DB_CACHE_SIZE,
 		gnet_host_hash, gnet_host_equal, FALSE);
+
+	dbmw_thread_safe(db_spam);
 
 	hostiles_spam_prune_old();
 

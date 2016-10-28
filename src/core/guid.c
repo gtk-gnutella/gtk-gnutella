@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2002-2003, 2011, Raphael Manfredi
+ * Copyright (c) 2002-2003, 2011, 2016 Raphael Manfredi
  *
  *----------------------------------------------------------------------
  * This file is part of gtk-gnutella.
@@ -32,7 +32,7 @@
  * changed).
  *
  * @author Raphael Manfredi
- * @date 2002-2003, 2011
+ * @date 2002-2003, 2011, 2016
  */
 
 #include "common.h"
@@ -51,6 +51,7 @@
 #include "lib/endian.h"
 #include "lib/entropy.h"
 #include "lib/hikset.h"
+#include "lib/jq.h"
 #include "lib/misc.h"
 #include "lib/pmsg.h"
 #include "lib/product.h"
@@ -684,13 +685,16 @@ guid_free_atom2(void *guid, void *unused)
 
 /**
  * Get banned GUID data from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct guiddata *
 get_guiddata(const guid_t *guid)
 {
 	struct guiddata *gd;
 
-	gd = dbmw_read(db_guid, guid, NULL);
+	gd = dbmw_read_lock(db_guid, guid, NULL);
 
 	if (NULL == gd) {
 		if (dbmw_has_ioerr(db_guid)) {
@@ -726,7 +730,7 @@ guid_add_banned(const guid_t *guid)
 		gd->last_time = tm_time();
 	}
 
-	dbmw_write(db_guid, guid, PTRLEN(gd));
+	dbmw_write_unlock(db_guid, guid, PTRLEN(gd));
 }
 
 /**
@@ -771,19 +775,63 @@ guid_prune_old_entries(void *key, void *value, size_t u_len, void *u_data)
 
 /**
  * Prune the database of banned GUIDs, removing expired entries.
+ *
+ * This runs in a separate thread and is using loose iterative methods
+ * and asynchronous thread rebuilding so that we do not have to halt
+ * the main processing whilst this potentially time-consuming operation
+ * is performed.
+ *
+ * We rely on the job queue layer to avoid launching this processing multiple
+ * times concurrently to itself.
+ */
+static void *
+guid_prune_old_thread(void *arg)
+{
+	dbmw_t *dw = arg;		/* This is db_guid */
+
+	if (GNET_PROPERTY(guid_debug))
+		g_debug("GUID pruning expired entries (%zu)", dbmw_count(dw));
+
+	dbmw_loose_foreach_remove(dw, FALSE, guid_prune_old_entries, NULL);
+	gnet_stats_set_general(GNR_BANNED_GUID_HELD, dbmw_count(dw));
+
+	if (GNET_PROPERTY(guid_debug))
+		g_debug("GUID pruned expired entries (%zu remaining)", dbmw_count(dw));
+
+	dbstore_compact_background(dw);
+	dbmw_unref(&dw);
+
+	return NULL;
+}
+
+/**
+ * Prune the database of banned GUIDs, removing expired entries.
  */
 static void
 guid_prune_old(void)
 {
-	if (GNET_PROPERTY(guid_debug))
-		g_debug("GUID pruning expired entries (%zu)", dbmw_count(db_guid));
+	dbmw_t *dw = dbmw_ref(db_guid);		/* About to pass it to other thread */
 
-	dbmw_foreach_remove(db_guid, guid_prune_old_entries, NULL);
-	gnet_stats_set_general(GNR_BANNED_GUID_HELD, dbmw_count(db_guid));
+	/*
+	 * Pruning is time consuming because we have to loop over the whole
+	 * database and then we also need to iterate again to compact the
+	 * file on disk.
+	 *
+	 * To avoid main processing from stalling, we run these operations in
+	 * a separate thread, using the new loose iteration support and
+	 * asynchronous database reconstruction features.
+	 *
+	 * The job queue will ensure that we do not enqueue a processing if
+	 * an identical one is still present, waiting to be run.
+	 *
+	 *		--RAM, 2016-10-28
+	 */
 
-	if (GNET_PROPERTY(guid_debug)) {
-		g_debug("GUID pruned expired entries (%zu remaining)",
-			dbmw_count(db_guid));
+	if (!jq_insert(dbstore_job_queue(), guid_prune_old_thread, dw)) {
+		if (GNET_PROPERTY(guid_debug)) {
+			g_warning("GUID %s(): cannot insert job", G_STRFUNC);
+		}
+		dbmw_unref(&dw);	/* Not given to new thread finally */
 	}
 }
 
@@ -851,6 +899,8 @@ guid_init(void)
 	db_guid = dbstore_open(db_guid_what, settings_gnet_db_dir(),
 		db_guid_base, kv, packing, 1,
 		guid_hash, guid_eq, FALSE);
+
+	dbmw_thread_safe(db_guid);
 
 	guid_prune_old();
 

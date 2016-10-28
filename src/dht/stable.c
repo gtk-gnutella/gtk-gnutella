@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009, Raphael Manfredi
+ * Copyright (c) 2009, 2016 Raphael Manfredi
  *
  *----------------------------------------------------------------------
  * This file is part of gtk-gnutella.
@@ -125,7 +125,7 @@
  * we consider the node dead and reclaim its entry.
  *
  * @author Raphael Manfredi
- * @date 2009
+ * @date 2009, 2016
  */
 
 #include "common.h"
@@ -146,8 +146,10 @@
 #include "lib/crash.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
+#include "lib/jq.h"
 #include "lib/stringify.h"
 #include "lib/tm.h"
+
 #include "lib/override.h"		/* Must be the last header included */
 
 #define	STABLE_DB_CACHE_SIZE	4096	/**< Cached amount of stable nodes */
@@ -184,13 +186,27 @@ struct lifedata {
 
 /**
  * Get lifedata from database, returning NULL if not found.
+ *
+ * The returned value is a thread-private copy that must not be modified.
+ */
+static const struct lifedata *
+get_lifedata_readonly(const kuid_t *id)
+{
+	return dbmw_read_private(db_lifedata, id, NULL);
+}
+
+/**
+ * Get lifedata from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct lifedata *
 get_lifedata(const kuid_t *id)
 {
 	struct lifedata *ld;
 
-	ld = dbmw_read(db_lifedata, id, NULL);
+	ld = dbmw_read_lock(db_lifedata, id, NULL);
 
 	if (NULL == ld && dbmw_has_ioerr(db_lifedata)) {
 		s_warning_once_per(LOG_PERIOD_MINUTE,
@@ -303,12 +319,14 @@ stable_record_activity(const knode_t *kn)
 
 		gnet_stats_inc_general(GNR_DHT_STABLE_NODES_HELD);
 	} else {
-		if (kn->last_seen <= ld->last_seen)
+		if (kn->last_seen <= ld->last_seen) {
+			dbmw_key_unlock(db_lifedata, kn->id);
 			return;
+		}
 		ld->last_seen = kn->last_seen;
 	}
 
-	dbmw_write(db_lifedata, kn->id->v, PTRLEN(ld));
+	dbmw_write_unlock(db_lifedata, kn->id->v, PTRLEN(ld));
 }
 
 /**
@@ -328,8 +346,10 @@ stable_replace(const knode_t *kn, const knode_t *rn)
 	g_assert(rn->flags & KNODE_F_ALIVE);
 
 	ld = get_lifedata(kn->id);
-	if (NULL == ld)
+	if (NULL == ld) {
+		dbmw_key_unlock(db_lifedata, kn->id);
 		return;				/* Node was not recorded in the "stable" set */
+	}
 
 	if (GNET_PROPERTY(dht_stable_debug)) {
 		g_debug("DHT STABLE removing obsolete %s, now at %s",
@@ -340,7 +360,7 @@ stable_replace(const knode_t *kn, const knode_t *rn)
 	 * Remove the old node and create an entry for the new one.
 	 */
 
-	dbmw_delete(db_lifedata, kn->id->v);
+	dbmw_delete_unlock(db_lifedata, kn->id);
 	gnet_stats_dec_general(GNR_DHT_STABLE_NODES_HELD);
 	stable_record_activity(rn);
 }
@@ -385,7 +405,7 @@ stable_store_presence(time_delta_t d,
 	for (i = 0; i < count; i++) {
 		if (status[i] == STORE_SC_OK) {
 			const knode_t *kn = lookup_result_nth_node(rs, i);
-			struct lifedata *ld = get_lifedata(kn->id);
+			const struct lifedata *ld = get_lifedata_readonly(kn->id);
 
 			if (NULL == ld) {
 				return 0.0;		/* Cannot compute a suitable probability */
@@ -406,7 +426,7 @@ stable_store_presence(time_delta_t d,
  * @return  TRUE if entry must be deleted.
  */
 static bool
-prune_old(void *key, void *value, size_t u_len, void *u_data)
+ld_prune_old(void *key, void *value, size_t u_len, void *u_data)
 {
 	const kuid_t *id = key;
 	const struct lifedata *ld = value;
@@ -439,6 +459,41 @@ prune_old(void *key, void *value, size_t u_len, void *u_data)
 }
 
 /**
+ * Prune the database, removing old entries.
+ *
+ * This runs in a separate thread and is using loose iterative methods
+ * and asynchronous thread rebuilding so that we do not have to halt
+ * the main processing whilst this potentially time-consuming operation
+ * is performed.
+ *
+ * We rely on the job queue layer to avoid launching this processing multiple
+ * times concurrently to itself.
+ */
+static void *
+stable_prune_old_thread(void *arg)
+{
+	dbmw_t *dw = arg;		/* This is db_lifedata */
+
+	if (GNET_PROPERTY(dht_stable_debug)) {
+		g_debug("DHT STABLE pruning old stable node records (%zu)",
+			dbmw_count(dw));
+	}
+
+	dbmw_loose_foreach_remove(dw, FALSE, ld_prune_old, NULL);
+	gnet_stats_set_general(GNR_DHT_STABLE_NODES_HELD, dbmw_count(dw));
+
+	if (GNET_PROPERTY(dht_stable_debug)) {
+		g_debug("DHT STABLE pruned old stable node records (%zu remaining)",
+			dbmw_count(dw));
+	}
+
+	dbstore_compact_background(dw);
+	dbmw_unref(&dw);
+
+	return NULL;
+}
+
+/**
  * Prune the database, removing old entries not updated since at least
  * STABLE_EXPIRE seconds and which have less than STABLE_PROBA chance of
  * still being alive, given our probability density function.
@@ -446,20 +501,29 @@ prune_old(void *key, void *value, size_t u_len, void *u_data)
 static void
 stable_prune_old(void)
 {
-	if (GNET_PROPERTY(dht_stable_debug)) {
-		g_debug("DHT STABLE pruning old stable node records (%zu)",
-			dbmw_count(db_lifedata));
+	dbmw_t *dw = dbmw_ref(db_lifedata);	/* About to pass it to other thread */
+
+	/*
+	 * Pruning is time consuming because we have to loop over the whole
+	 * database and then we also need to iterate again to compact the
+	 * file on disk.
+	 *
+	 * To avoid main processing from stalling, we run these operations in
+	 * a separate thread, using the new loose iteration support and
+	 * asynchronous database reconstruction features.
+	 *
+	 * The job queue will ensure that we do not enqueue a processing if
+	 * an identical one is still present, waiting to be run.
+	 *
+	 *		--RAM, 2016-10-28
+	 */
+
+	if (!jq_insert(dbstore_job_queue(), stable_prune_old_thread, dw)) {
+		if (GNET_PROPERTY(dht_stable_debug)) {
+			g_warning("DHT STABLE %s(): cannot insert job", G_STRFUNC);
+		}
+		dbmw_unref(&dw);	/* Not given to new thread finally */
 	}
-
-	dbmw_foreach_remove(db_lifedata, prune_old, NULL);
-	gnet_stats_set_general(GNR_DHT_STABLE_NODES_HELD, dbmw_count(db_lifedata));
-
-	if (GNET_PROPERTY(dht_stable_debug)) {
-		g_debug("DHT STABLE pruned old stable node records (%zu remaining)",
-			dbmw_count(db_lifedata));
-	}
-
-	dbstore_compact_background(db_lifedata);
 }
 
 /**
@@ -533,6 +597,7 @@ stable_init(void)
 		GNET_PROPERTY(dht_storage_in_memory));
 
 	dbmw_set_map_cache(db_lifedata, STABLE_MAP_CACHE_SIZE);
+	dbmw_thread_safe(db_lifedata);
 
 	if (!crash_was_restarted())
 		stable_prune_old();
