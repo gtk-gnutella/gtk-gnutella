@@ -2063,6 +2063,18 @@ dbmw_rebuild_async(dbmw_t *dw)
 }
 
 /**
+ * Same as dbmw_rebuild_async() but with statistics collection on traversal.
+ */
+bool
+dbmw_rebuild_async_stats(dbmw_t *dw, struct sdbm_loose_stats *stats)
+{
+	dbmw_check(dw);
+	dbmw_warn_if_not_separate(dw, G_STRFUNC, "asynchronously rebuilding");
+
+	return dbmap_rebuild_async_stats(dw->dm, stats);
+}
+
+/**
  * Wrapper to the user-supplied deserialization routine for values.
  *
  * @param dw		the DBM wrapper object

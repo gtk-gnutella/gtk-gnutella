@@ -1482,6 +1482,27 @@ dbmap_rebuild_async(dbmap_t *dm)
 }
 
 /**
+ * Same as dbmap_rebuild_async() with statistics collection on traversal.
+ */
+bool
+dbmap_rebuild_async_stats(dbmap_t *dm, struct sdbm_loose_stats *stats)
+{
+	dbmap_check(dm);
+	g_assert(stats != NULL);
+
+	switch (dm->type) {
+	case DBMAP_MAP:
+		return TRUE;
+	case DBMAP_SDBM:
+		return 0 == sdbm_rebuild_async_stats(dm->u.s.sdbm, stats);
+	case DBMAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+
+	return FALSE;
+}
+
+/**
  * Discard all data from the database.
  * @return TRUE if no error occurred.
  */
@@ -1524,7 +1545,7 @@ dbmap_thread_safe(dbmap_t *dm)
 		map_thread_safe(dm->u.m.map);
 		break;
 	case DBMAP_SDBM:
-		sdbm_thread_safe(dm->u.s.sdbm);
+		sdbm_thread_safe(dm->u.s.sdbm, TRUE);
 		break;
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
@@ -1560,7 +1581,7 @@ dbmap_sdbm_ref(const dbmap_t *dm)
 	db = dm->u.s.sdbm;
 
 	if (!sdbm_is_thread_safe(db))
-		sdbm_thread_safe(db);
+		sdbm_thread_safe(db, TRUE);
 
 	return sdbm_ref(db);
 }

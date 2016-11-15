@@ -128,6 +128,7 @@ void dbmw_set_debugging(dbmw_t *dw, const struct dbg_config *dbg);
 bool dbmw_shrink(dbmw_t *dw);
 bool dbmw_rebuild(dbmw_t *dw);
 bool dbmw_rebuild_async(dbmw_t *dw);
+bool dbmw_rebuild_async_stats(dbmw_t *dw, struct sdbm_loose_stats *stats);
 bool dbmw_clear(dbmw_t *dw);
 const char *dbmw_strerror(const dbmw_t *dw);
 

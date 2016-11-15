@@ -225,6 +225,7 @@ size_t sdbm_loose_foreach_stats(DBM *, int, sdbm_cb_t, void *,
 	struct sdbm_loose_stats *);
 size_t sdbm_loose_foreach_remove_stats(DBM *, int, sdbm_cbr_t, void *,
 	struct sdbm_loose_stats *);
+int sdbm_rebuild_async_stats(DBM *, struct sdbm_loose_stats *);
 
 #endif /* _sdbm_h_ */
 

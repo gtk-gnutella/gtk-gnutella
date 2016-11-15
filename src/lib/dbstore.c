@@ -375,6 +375,41 @@ dbstore_delete(dbmw_t *dw)
 }
 
 /**
+ * Dump sdbm loose traversal statistics.
+ */
+static void
+dbstore_sdbm_show_stats(const struct sdbm_loose_stats *stats)
+{
+#define SHOW(f) if (stats->f != 0) s_debug("\t" #f " = %zu", stats->f)
+
+	SHOW(pages);
+	SHOW(restarted);
+	SHOW(traversals);
+	SHOW(locked);
+	SHOW(avoided);
+	SHOW(empty);
+	SHOW(items);
+	SHOW(big_keys);
+	SHOW(big_values);
+
+	if (
+		stats->deletions != 0 ||
+		stats->deletion_refused != 0 ||
+		stats->deletion_errors != 0
+	) {
+		SHOW(kept);
+		SHOW(deletions);
+		SHOW(deletion_errors);
+		SHOW(deletion_refused);
+	}
+
+	SHOW(thread_yields);
+	SHOW(thread_sleeps);
+
+#undef SHOW
+}
+
+/**
  * Attempt to clear / rebuild the DBMW database.
  *
  * Optionally the rebuild can happen asynchronously, from a separate thread
@@ -409,12 +444,17 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 		}
 	} else {
 		bool ok;
+		struct sdbm_loose_stats stats;
 
 		if (dbstore_debug > 1) {
 			g_debug("DBSTORE %srebuilding database DBMW \"%s\"",
 				async ? "concurrently " : "", dbmw_name(dw));
 		}
-		ok = async ? dbmw_rebuild_async(dw) : dbmw_rebuild(dw);
+		if (async && dbstore_debug > 1) {
+			ok = dbmw_rebuild_async_stats(dw, &stats);
+		} else {
+			ok = async ? dbmw_rebuild_async(dw) : dbmw_rebuild(dw);
+		}
 		if (!ok) {
 			if (dbstore_debug) {
 				g_carp("DBSTORE unable to rebuild DBMW \"%s\"", dbmw_name(dw));
@@ -422,6 +462,8 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 		} else if (dbstore_debug) {
 			g_debug("DBSTORE database DBMW \"%s\" rebuilt%s",
 				dbmw_name(dw), async ? " concurrently" : "");
+			if (async && dbstore_debug > 1)
+				dbstore_sdbm_show_stats(&stats);
 		}
 	}
 }
@@ -460,18 +502,21 @@ dbstore_compact_async_launch(void *arg)
 {
 	DBM *db = arg;
 	bool ok;
+	struct sdbm_loose_stats stats;
 
 	if (dbstore_debug > 1) {
 		g_debug("DBSTORE concurrently rebuilding SDBM under DBMW \"%s\"",
 			sdbm_name(db));
 	}
-	ok = 0 == sdbm_rebuild_async(db);
+	ok = 0 == sdbm_rebuild_async_stats(db, &stats);
 	if (!ok) {
 		g_carp("DBSTORE cannot concurrently rebuild SDBM \"%s\": %m",
 				sdbm_name(db));
 	} else if (dbstore_debug) {
 		g_debug("DBSTORE SDBM database under DBMW \"%s\" rebuilt concurrently",
 			sdbm_name(db));
+		if (dbstore_debug > 1)
+			dbstore_sdbm_show_stats(&stats);
 	}
 
 	sdbm_unref(&db);

@@ -307,11 +307,12 @@ rebuild_copy(const datum key, const datum value, void *arg)
  *
  * @param db		the database to rebuild
  * @param async		TRUE if rebuild happens concurrently
+ * @param stats		concurrent loose traversal statistic
  *
  * @return 0 if OK, -1 on failure.
  */
 static int
-sdbm_rebuild_internal(DBM *db, bool async)
+sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 {
 	DBM *ndb;
 	char ext[INSTALL_EXT_SIZE];
@@ -321,6 +322,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	unsigned items = 0, skipped = 0, duplicate = 0;
 
 	sdbm_check(db);
+	g_assert(stats != NULL);
 
 	sdbm_synchronize(db);
 
@@ -377,7 +379,6 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	 */
 
 	if (async) {
-		struct sdbm_loose_stats stats;
 		ulong reads = db->read_errors, writes = db->write_errors;
 		ulong removed = db->removed_keys, bad = db->bad_pages;
 
@@ -392,7 +393,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		 */
 
 		sdbm_unsynchronize(db);
-		sdbm_loose_foreach_stats(db, DBM_F_ALLKEYS, rebuild_copy, db, &stats);
+		sdbm_loose_foreach_stats(db, DBM_F_ALLKEYS, rebuild_copy, db, stats);
 		sdbm_synchronize(db);
 
 		db->rdb = NULL;		/* We're done copying, database locked again */
@@ -405,11 +406,11 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		error = db->rebuild_error;
 		db->rebuild_error = 0;
 		if (0 == error)
-			error = stats.error;
+			error = stats->error;
 		if (
 			0 == error && (
-				stats.unreadable_pages || stats.malformed_pages ||
-				stats.unreadable_keys || stats.unreadable_values ||
+				stats->unreadable_pages || stats->malformed_pages ||
+				stats->unreadable_keys || stats->unreadable_values ||
 				reads != db->read_errors || writes != db->write_errors ||
 				removed != db->removed_keys || bad != db->bad_pages ||
 				sdbm_error(db) || sdbm_error(ndb) ||
@@ -529,7 +530,9 @@ failed:
 int
 sdbm_rebuild(DBM *db)
 {
-	return sdbm_rebuild_internal(db, FALSE);
+	struct sdbm_loose_stats dummy;
+
+	return sdbm_rebuild_internal(db, FALSE, &dummy);
 }
 
 /**
@@ -541,6 +544,8 @@ sdbm_rebuild(DBM *db)
 int
 sdbm_rebuild_async(DBM *db)
 {
+	struct sdbm_loose_stats dummy;
+
 	/*
 	 * Performing an asynchronous rebuild on a database that is not
 	 * thread-safe is weird, but not fatal.  Loudly warn, as this is
@@ -557,7 +562,27 @@ sdbm_rebuild_async(DBM *db)
 		return -1;
 	}
 
-	return sdbm_rebuild_internal(db, TRUE);
+	return sdbm_rebuild_internal(db, TRUE, &dummy);
+}
+
+/**
+ * Same as sdbm_rebuild_async() with statistics collection on the traversal.
+ *
+ * @param db	the database to rebuild
+ * @param stats collect statistics on the loose traversal
+ *
+ * @return 0 if OK, -1 on failure.
+ */
+int
+sdbm_rebuild_async_stats(DBM *db, struct sdbm_loose_stats *stats)
+{
+	if (!sdbm_warn_if_not_separate(db, G_STRFUNC)) {
+		s_warning("%s(): operation refused on SDBM \"%s\": %m",
+			G_STRFUNC, sdbm_name(db));
+		return -1;
+	}
+
+	return sdbm_rebuild_internal(db, TRUE, stats);
 }
 
 /* vi: set ts=4 sw=4 cindent: */

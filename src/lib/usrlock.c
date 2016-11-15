@@ -628,7 +628,7 @@ usrlock_track_release(struct usrlock_track *ust)
  * Thread exit callback invoked to cleanup the usrlock_track structure.
  */
 static void
-usrlock_track_reclaim(void *value, void *ctx)
+usrlock_track_reclaim(const void *value, void *ctx)
 {
 	struct usrlock_track *ust = ctx;
 	unsigned stid = thread_small_id();
