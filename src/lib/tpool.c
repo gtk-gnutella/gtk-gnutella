@@ -60,6 +60,7 @@
 #include "hikset.h"
 #include "htable.h"
 #include "log.h"
+#include "nolock.h"
 #include "plist.h"
 #include "pslist.h"
 #include "spinlock.h"
@@ -1054,6 +1055,23 @@ selected:
 	teq_post(id, tpool_thread_run, tt);
 }
 
+struct tpool_enqueue_args {
+	tpool_t *tp;
+	struct tpool_task *tt;
+};
+
+/**
+ * nolock_call() callback.
+ */
+static void
+tpool_run_enqueue(void *arg)
+{
+	struct tpool_enqueue_args *a = arg;
+
+	tpool_enqueue(a->tp, a->tt);
+	WFREE(a);
+}
+
 /**
  * Run specified routine from a thread pool.
  *
@@ -1121,7 +1139,27 @@ tpool_run_full(tpool_t *tp,
 		tt->done_arg = done_arg;
 	}
 
-	tpool_enqueue(tp, tt);
+	/*
+	 * We cannot create a new thread if the calling thread holds locks.
+	 * That is because we'll need to issue a barrier during thread creation
+	 * and the semaphore level will refuse to sleep if we hold locks.
+	 *
+	 * To circumvent that, we use the new nolock_call() mechanism to
+	 * register a callback which will only be invoked when the thread
+	 * releases its last lock.
+	 */
+
+	if (0 == thread_lock_count()) {
+		tpool_enqueue(tp, tt);
+	} else {
+		struct tpool_enqueue_args *a;
+
+		WALLOC0(a);
+		a->tp = tp;
+		a->tt = tt;
+
+		nolock_call(tpool_run_enqueue, a);
+	}
 }
 
 /**

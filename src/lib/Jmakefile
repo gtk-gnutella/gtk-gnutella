@@ -196,6 +196,7 @@ LSRC = \
 	mtwist.c \
 	mutex.c \
 	nid.c \
+	nolock.c \
 	nv.c \
 	offtime.c \
 	ohash_table.c \

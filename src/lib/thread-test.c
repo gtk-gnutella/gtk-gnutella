@@ -2790,6 +2790,7 @@ test_thread_pools(void)
 {
 	tpool_t *tp, *xtp, *dtp;
 	int i;
+	static spinlock_t lock = SPINLOCK_INIT;
 
 	TESTING(G_STRFUNC);
 
@@ -2812,13 +2813,19 @@ test_thread_pools(void)
 	xtp = tpool_get("test");
 	g_assert(tp == xtp);
 
+	spinlock(&lock);		/* Test nolock_call() from tpool_run() */
+
 	for (i = 0; i < 2; i++) {
+		/* Will be deferred whilst we hold the lock */
 		tpool_run(tp, pool_job, int_to_pointer(i));
 	}
 
 	for (i = 2; i < 7; i++) {
 		void *arg = int_to_pointer(i);
 		tpool_run_full(tp, pool_job, arg, pool_job_ack, arg);
+
+		if (2 == i)
+			spinunlock(&lock);
 	}
 
 	tpool_delete(tp, TRUE);

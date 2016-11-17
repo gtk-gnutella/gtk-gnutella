@@ -901,6 +901,8 @@ src/lib/mutex.c
 src/lib/mutex.h
 src/lib/nid.c
 src/lib/nid.h
+src/lib/nolock.c
+src/lib/nolock.h
 src/lib/nv.c
 src/lib/nv.h
 src/lib/offtime.c

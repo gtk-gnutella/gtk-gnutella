@@ -268,6 +268,7 @@ LSRC = \
 	mtwist.c \
 	mutex.c \
 	nid.c \
+	nolock.c \
 	nv.c \
 	offtime.c \
 	ohash_table.c \
@@ -495,6 +496,7 @@ LOBJ = \
 	mtwist.o \
 	mutex.o \
 	nid.o \
+	nolock.o \
 	nv.o \
 	offtime.o \
 	ohash_table.o \

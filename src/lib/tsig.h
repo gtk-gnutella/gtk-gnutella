@@ -71,6 +71,11 @@
  * The TSIG_INTACK signal is asynchronously delivered to a thread when an
  * interrupt it sent has been fully processed.  See thread_interrupt().
  *		--RAM, 2016-01-23
+ *
+ * The TSIG_NOLOCK signal is used by nolock_call() to register a set of
+ * callbacks to be launched as soon as the thread releases its last lock,
+ * which will cause the signal to be triggered.
+ *		--RAM, 2016-11-17
  */
 
 #define TSIG_TEQ	10			/**< Something is in the Thread Event Queue */
@@ -79,8 +84,9 @@
 #define TSIG_OVFLOW	13			/**< Thread stack overflow detected */
 #define TSIG_DIVERT	14			/**< Thread diversion requested */
 #define TSIG_INTACK	15			/**< Thread interrupt acknowledgement */
+#define TSIG_NOLOCK	16			/**< Thread released its last lock */
 
-#define TSIG_COUNT	16
+#define TSIG_COUNT	17
 
 #define tsig_mask(sig)	(1U << ((sig) - 1))		/* 0 is not a signal */
 
