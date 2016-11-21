@@ -41,6 +41,7 @@
 #include "pslist.h"
 #include "thread.h"
 #include "tsig.h"
+#include "stacktrace.h"
 #include "walloc.h"
 
 #include "override.h"			/* Must be the last header included */
@@ -83,12 +84,18 @@ nolock_signal_handle(int sig)
 	g_assert(0 == thread_lock_count());
 	g_assert(nolock_list[stid] != NULL);
 
+s_carp("%s(): dispatching pending events...", G_STRFUNC);
+
 	while (NULL != (nc = pslist_shift(&nolock_list[stid]))) {
 		nolock_cb_check(nc);
 		g_assert(stid == nc->stid);
+s_debug("%s(): dispatching %s(%p)",
+	G_STRFUNC, stacktrace_function_name(nc->cb), nc->arg);
 		(*nc->cb)(nc->arg);
 		WFREE(nc);
 	}
+
+s_debug("%s(): dispatching done!", G_STRFUNC);
 }
 
 /**
@@ -138,6 +145,10 @@ nolock_call(notify_fn_t cb, void *arg)
 	}
 
 	nolock_list[stid] = pslist_prepend(nolock_list[stid], nc);
+
+s_carp("%s(): registering %s(%p)",
+	G_STRFUNC, stacktrace_function_name(cb), arg);
+thread_lock_dump_if_any(STDERR_FILENO, stid);
 }
 
 /* vi: set ts=4 sw=4 cindent: */
