@@ -494,4 +494,20 @@ tmp_clean(const DBM *db)
 	tmp_process(db, NULL, TMP_CLEAN, tmp_run_clean);
 }
 
+/**
+ * Remove temporary extension, not attached to a DBM object but listed in the
+ * temporary file derived from the supplied .pag name.
+ */
+void
+tmp_remove_base(const char *pagname, const char *ext)
+{
+	DBM db;
+
+	sdbm_initialize(&db);
+	db.pagname = deconstify_char(pagname);
+	HFREE_NULL(db.name);	/* In case they called sdbm_name() on it */
+
+	tmp_remove(&db, ext);
+}
+
 /* vi: set ts=4 sw=4 cindent: */

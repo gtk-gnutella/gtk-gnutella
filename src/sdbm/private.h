@@ -182,6 +182,7 @@ ioerr(DBM *db, bool on_write)
 void sdbm_rebuild_fail(DBM *db, int error);
 void sdbm_return_free(struct dbm_returns *r);
 datum *sdbm_datum_copy(datum *v, struct dbm_returns *r);
+void sdbm_initialize(DBM *db);
 
 void sdbm_close_internal(DBM *, bool, bool);
 void sdbm_free_null(DBM **);

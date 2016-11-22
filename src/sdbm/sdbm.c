@@ -141,12 +141,17 @@ error:
 	return db;
 }
 
-static inline DBM *
-sdbm_alloc(void)
+/**
+ * Initialize empty DBM descriptor.
+ *
+ * @note
+ * This is a "protected" routine, which is made visible to other files in
+ * this package but which must remain undocumented and invisible to the user.
+ */
+void
+sdbm_initialize(DBM *db)
 {
-	DBM *db;
-
-	WALLOC0(db);
+	ZERO(db);
 	db->magic = SDBM_MAGIC;
 	db->pagf = -1;
 	db->dirf = -1;
@@ -155,6 +160,18 @@ sdbm_alloc(void)
 	db->iterid = THREAD_INVALID_ID;
 	db->refcnt = 1;
 #endif	/* THREADS */
+}
+
+/**
+ * Allocate and initialize empty DBM descriptor.
+ */
+static inline DBM *
+sdbm_alloc(void)
+{
+	DBM *db;
+
+	WALLOC(db);
+	sdbm_initialize(db);
 
 	return db;
 }

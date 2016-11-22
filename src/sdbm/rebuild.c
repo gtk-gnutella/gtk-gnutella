@@ -26,9 +26,12 @@
 #include "lib/halloc.h"
 #include "lib/hstrfn.h"
 #include "lib/log.h"
+#include "lib/misc.h"			/* For is_strsuffix() */
 #include "lib/qlock.h"
 #include "lib/random.h"
 #include "lib/str.h"
+#include "lib/tpool.h"
+#include "lib/walloc.h"
 
 #include "lib/override.h"		/* Must be the last header included */
 
