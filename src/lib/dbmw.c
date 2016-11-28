@@ -3535,11 +3535,32 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 
 	if (dw->mt != NULL) {
 		struct dbmw_threaded *dmt = dw->mt;
-		dbmw_threaded_check(dmt);
+
+		DBMW_LOCK(dw);
+
 		/* When coming via dbmw_unref(), refcnt will be 0 due to decrementing */
-		g_assert_log(0 == dmt->refcnt || 1 == dmt->refcnt,
-			"%s(): DBMW \"%s\" still has %d reference%s",
-			G_STRFUNC, dbmw_name(dw), dmt->refcnt, plural(dmt->refcnt));
+		g_assert(dmt->refcnt >= 0);
+
+		if (dmt->refcnt >= 2) {
+			/*
+			 * We cannot be coming from dbmw_unref() or refcnt would be 0.
+			 * Therefore we were called directly but we cannot destroy the
+			 * object when references are still there, so act as if they had
+			 * called dbmw_unref() and loudly warn.
+			 */
+
+			s_carp("%s(): DBMW \"%s\" still has %d reference%s",
+				G_STRFUNC, dbmw_name(dw), dmt->refcnt, plural(dmt->refcnt));
+
+			/* This is what dbmw_unref() would do */
+
+			atomic_int_dec(&dmt->refcnt);
+			dbmap_unref(dw->dm);
+			DBMW_UNLOCK(dw);
+			return;
+		}
+
+		DBMW_UNLOCK(dw);
 	}
 
 	if (common_stats) {
