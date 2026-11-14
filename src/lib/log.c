@@ -69,6 +69,7 @@
 #include "misc.h"			/* For CONST_STRLEN() and english_strerror() */
 #include "offtime.h"
 #include "once.h"
+#include "pow2.h"			/* For IS_POWER_OF_2() */
 #include "signal.h"
 #include "spinlock.h"
 #include "stacktrace.h"
@@ -2551,9 +2552,66 @@ log_str_logv(struct logstring *s,
 static void
 log_compute_data(const void *pc, GLogLevelFlags level, logfilter_data_t *data)
 {
-	stackinfo_t info;
+	/*
+	 * BFD source-line lookups can be very expensive, especially on Windows.
+	 * A single call site is repeatedly queried when dumping statistics.
+	 * Cache the result without allocating or retaining transient strings.
+	 * Only BFD results with a source line are cached: their strings remain
+	 * owned by the BFD environment, which is kept for the process lifetime.
+	 *
+	 * Direct mapping bounds memory consumption; collisions merely cause
+	 * further symbol lookups.  Do not hold the lock whilst calling BFD:
+	 * symbol resolution can itself cause logging and allocations.
+	 */
 
-	stacktrace_pc_info(pc, &info);
+	static struct {
+		const void *pc;
+		stackinfo_t info;
+	} cache[8192];
+	static spinlock_t cache_slk = SPINLOCK_INIT;
+	stackinfo_t info;
+	unsigned h = pointer_hash_fast(pc);
+	unsigned idx;
+	bool found = FALSE;
+
+	STATIC_ASSERT(IS_POWER_OF_2(N_ITEMS(cache)));
+
+	idx = h & (N_ITEMS(cache) - 1);
+
+	/*
+	 * A non-blocking lookup also works during recursive logging.
+	 *
+	 * We use hidden spinlocks because the critical sections are small,
+	 * are not calling any routine, and the aim is to be as fast as possible
+	 * here.
+	 */
+	if (spinlock_hidden_try(&cache_slk)) {
+		if (pc != NULL && cache[idx].pc == pc) {
+			info = cache[idx].info;
+			found = TRUE;
+		}
+		spinunlock_hidden(&cache_slk);
+	}
+
+	if (!found) {
+		stacktrace_pc_info(pc, &info);
+
+		/*
+		 * Never cache fallback strings with uncertain ownership, but allow
+		 * unknown line numbers in case the symbolic information comes from
+		 * a dynamic library.
+		 */
+
+		if (
+			pc != NULL &&
+			info.file != NULL && info.routine != NULL &&
+			spinlock_hidden_try(&cache_slk)
+		) {
+			cache[idx].info = info;
+			cache[idx].pc = pc;
+			spinunlock_hidden(&cache_slk);
+		}
+	}
 
 	data->routine = info.routine;
 	data->file = NULL == info.file ? _WHERE_ : info.file;
