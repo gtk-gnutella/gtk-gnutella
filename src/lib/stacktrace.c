@@ -206,7 +206,7 @@ stack_is_our_text(const void *pc)
 static NO_INLINE size_t
 stacktrace_gcc_unwind(void *stack[], size_t count, size_t offset)
 {
-    size_t i;
+	size_t i;
 	void *frame;
 
 	/*
@@ -279,7 +279,7 @@ stacktrace_unwind(void *stack[], size_t count, size_t offset)
 	static uint8 in_unwind[THREAD_MAX];
 	void *trace[STACKTRACE_DEPTH_MAX + 5];	/* +5 to leave room for offsets */
 	int depth;
-    size_t amount;		/* Amount of entries we can copy in result */
+	size_t amount;		/* Amount of entries we can copy in result */
 	size_t i;
 	int id = thread_safe_small_id();
 	static bool called;
@@ -1154,7 +1154,7 @@ static void
 stack_print_decorated_to(struct sxfile *xf,
 	void * const *stack, size_t count, int flags)
 {
-	bfd_env_t *be = stacktrace_be;		/* Local shortcut of global variable */
+	bfd_env_t *be = NULL;
 	size_t i;
 	static char buf[512];
 	static char name[256];
@@ -1202,8 +1202,11 @@ stack_print_decorated_to(struct sxfile *xf,
 	 * See rationale at the end of this routine.
 	 */
 
-	if (NULL == be)
-		be = stacktrace_be = bfd_util_init();
+	if (locked) {
+		be = stacktrace_be;
+		if (NULL == be)
+			be = stacktrace_be = bfd_util_init();
+	}
 
 	str_new_buffer(&s, ARYLEN(buf), 0);
 
@@ -1274,8 +1277,10 @@ stack_print_decorated_to(struct sxfile *xf,
 			}
 
 			if (pathname != NULL) {
-				bc = bfd_util_get_context(be, pathname);
-				bfd_util_compute_offset(bc, pointer_to_ulong(base));
+				if (be != NULL) {
+					bc = bfd_util_get_context(be, pathname);
+					bfd_util_compute_offset(bc, pointer_to_ulong(base));
+				}
 				sopath = pathname;
 			}
 		}
@@ -1764,17 +1769,34 @@ stacktrace_routine_name(const void *pc, bool offset)
 void
 stacktrace_pc_info(const void *pc, stackinfo_t *info)
 {
-	bfd_env_t *be = stacktrace_be;
+	bfd_env_t *be = NULL;
 	const void *base;		/* Mapping base for shared object */
 	bfd_ctx_t *bc = NULL;
 	const char *pathname = NULL;
+	bool locked;
 
 	/*
 	 * The logic here mimics that of stack_print_decorated_to().
+	 *
+	 * However, here we are not using stack_sym_trylock() and call
+	 * STACKTRACE_SYM_TRYLOCK directly because this is a lower-lever
+	 * routine, used by the logfilter to gather symbolic information
+	 * for a log. We do not want to further pollute logs with a recursive
+	 * warning, should the caller already hold locks.
+	 *
+	 * Serializing BFD access also ensures that the shared environment is
+	 * initialized only once.  Avoid locking or BFD from signal/crash paths;
+	 * falling back to the regular symbols is sufficient for logging.
 	 */
 
-	if (NULL == be)
-		be = bfd_util_init();
+	locked = !stacktrace_crashing &&
+		!signal_in_unsafe_handler() && STACKTRACE_SYM_TRYLOCK;
+
+	if (locked) {
+		be = stacktrace_be;
+		if (NULL == be)
+			be = stacktrace_be = bfd_util_init();
+	}
 
 	base = dl_util_get_base(pc);
 
@@ -1790,7 +1812,7 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 			}
 		}
 
-		if (pathname != NULL) {
+		if (pathname != NULL && be != NULL) {
 			bc = bfd_util_get_context(be, pathname);
 			bfd_util_compute_offset(bc, pointer_to_ulong(base));
 		}
@@ -1811,7 +1833,7 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 				info->line    = loc.line;
 				info->file    = NULL == loc.file ?
 					NULL : stacktrace_pretty_filepath(loc.file);
-				return;
+				goto done;
 			}
 		}
 	}
@@ -1848,6 +1870,12 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 		info->file = NULL;
 
 	info->line = 0;
+
+	/* FALL THROUGH */
+
+done:
+	if (locked)
+		STACKTRACE_SYM_UNLOCK;
 }
 
 /**
