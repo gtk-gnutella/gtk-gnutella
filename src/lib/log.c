@@ -66,6 +66,7 @@
 #include "halloc.h"
 #include "hashing.h"		/* For string_mix_hash() and string_eq() */
 #include "hashtable.h"
+#include "lru_fixed.h"
 #include "misc.h"			/* For CONST_STRLEN() and english_strerror() */
 #include "offtime.h"
 #include "once.h"
@@ -2542,6 +2543,46 @@ log_str_logv(struct logstring *s,
 	str_putc(s->buffer, '\n');
 }
 
+/*
+ * LRU cache for log_compute_data().
+ */
+
+#define LOG_STACKINFO_ITEMS	256
+
+static lru_fixed_t *log_stackinfo_cache;
+static spinlock_t log_stackinfo_cache_slk = SPINLOCK_INIT;
+
+#define LOG_STACKINFO_TRYLOCK spinlock_try(&log_stackinfo_cache_slk)
+#define LOG_STACKINFO_UNLOCK  spinunlock(&log_stackinfo_cache_slk)
+
+/**
+ * Initialize LRU cache for log_compute_data() if needed.
+ */
+static void
+log_stackinfo_init(void)
+{
+	if (log_stackinfo_cache != NULL)
+		return;
+
+	if (LOG_STACKINFO_TRYLOCK) {
+		bool allocated = FALSE;
+
+		if (NULL == log_stackinfo_cache) {
+			log_stackinfo_cache = lru_fixed_make(
+				LOG_STACKINFO_ITEMS, sizeof(stackinfo_t),
+				NULL, NULL, NULL
+			);
+			allocated = TRUE;
+		}
+		LOG_STACKINFO_UNLOCK;
+		if (allocated) {
+			s_rawinfo("%s(): allocated %zu byte LRU cache with %d entries",
+				G_STRFUNC, lru_fixed_memory(log_stackinfo_cache),
+				LOG_STACKINFO_ITEMS);
+		}
+	}
+}
+
 /**
  * Compute origin of logging message based on the caller's PC.
  *
@@ -2552,31 +2593,11 @@ log_str_logv(struct logstring *s,
 static void
 log_compute_data(const void *pc, GLogLevelFlags level, logfilter_data_t *data)
 {
-	/*
-	 * BFD source-line lookups can be very expensive, especially on Windows.
-	 * A single call site is repeatedly queried when dumping statistics.
-	 * Cache the result without allocating or retaining transient strings.
-	 * Only BFD results with a source line are cached: their strings remain
-	 * owned by the BFD environment, which is kept for the process lifetime.
-	 *
-	 * Direct mapping bounds memory consumption; collisions merely cause
-	 * further symbol lookups.  Do not hold the lock whilst calling BFD:
-	 * symbol resolution can itself cause logging and allocations.
-	 */
-
-	static struct {
-		const void *pc;
-		stackinfo_t info;
-	} cache[8192];
-	static spinlock_t cache_slk = SPINLOCK_INIT;
 	stackinfo_t info;
-	unsigned h = pointer_hash_fast(pc);
-	unsigned idx;
 	bool found = FALSE;
 
-	STATIC_ASSERT(IS_POWER_OF_2(N_ITEMS(cache)));
-
-	idx = h & (N_ITEMS(cache) - 1);
+	if G_UNLIKELY(NULL == log_stackinfo_cache)
+		log_stackinfo_init();
 
 	/*
 	 * A non-blocking lookup also works during recursive logging.
@@ -2585,12 +2606,10 @@ log_compute_data(const void *pc, GLogLevelFlags level, logfilter_data_t *data)
 	 * are not calling any routine, and the aim is to be as fast as possible
 	 * here.
 	 */
-	if (spinlock_hidden_try(&cache_slk)) {
-		if (pc != NULL && cache[idx].pc == pc) {
-			info = cache[idx].info;
+	if (log_stackinfo_cache != NULL && LOG_STACKINFO_TRYLOCK) {
+		if (lru_fixed_lookup_copy(log_stackinfo_cache, pc, PTRLEN(&info)))
 			found = TRUE;
-		}
-		spinunlock_hidden(&cache_slk);
+		LOG_STACKINFO_UNLOCK;
 	}
 
 	if (!found) {
@@ -2603,13 +2622,13 @@ log_compute_data(const void *pc, GLogLevelFlags level, logfilter_data_t *data)
 		 */
 
 		if (
+			log_stackinfo_cache != NULL &&
 			pc != NULL &&
 			info.file != NULL && info.routine != NULL &&
-			spinlock_hidden_try(&cache_slk)
+			LOG_STACKINFO_TRYLOCK
 		) {
-			cache[idx].info = info;
-			cache[idx].pc = pc;
-			spinunlock_hidden(&cache_slk);
+			lru_fixed_insert(log_stackinfo_cache, pc, PTRLEN(&info));
+			LOG_STACKINFO_UNLOCK;
 		}
 	}
 

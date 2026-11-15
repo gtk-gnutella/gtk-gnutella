@@ -870,6 +870,8 @@ src/lib/logfilter.h
 src/lib/log.h
 src/lib/lru_cache.c
 src/lib/lru_cache.h
+src/lib/lru_fixed.c
+src/lib/lru_fixed.h
 src/lib/magnet.c
 src/lib/magnet.h
 src/lib/Makefile.SH

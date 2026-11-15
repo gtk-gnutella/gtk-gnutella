@@ -182,6 +182,7 @@ LSRC = \
 	log.c \
 	logfilter.c \
 	lru_cache.c \
+	lru_fixed.c \
 	magnet.c \
 	malloc.c \
 	map.c \

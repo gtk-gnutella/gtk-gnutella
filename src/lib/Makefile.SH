@@ -57,12 +57,12 @@ YACC = $yacc
 # Automatically generated parameters -- do not edit
 
 USRINC = $usrinc
-COMMON_LIBS =  $libs
-OBJECTS =  \$(LOBJ)  filelock-test.o  float-test.o  ftw-test.o  launch-test.o  pattern-test.o  random-test.o  re-test.o  sort-test.o  spopen-test.o  stack-test.o  stat-test.o  thread-test.o  trie-test.o
-GLIB_CFLAGS =  $glibcflags
 DBUS_CFLAGS =  $dbuscflags
+OBJECTS =  \$(LOBJ)  filelock-test.o  float-test.o  ftw-test.o  launch-test.o  pattern-test.o  random-test.o  re-test.o  sort-test.o  spopen-test.o  stack-test.o  stat-test.o  thread-test.o  trie-test.o
 GLIB_LDFLAGS =  $glibldflags
 SOURCES =  \$(LSRC)  filelock-test.c  float-test.c  ftw-test.c  launch-test.c  pattern-test.c  random-test.c  re-test.c  sort-test.c  spopen-test.c  stack-test.c  stat-test.c  thread-test.c  trie-test.c
+COMMON_LIBS =  $libs
+GLIB_CFLAGS =  $glibcflags
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care
@@ -254,6 +254,7 @@ LSRC = \
 	log.c \
 	logfilter.c \
 	lru_cache.c \
+	lru_fixed.c \
 	magnet.c \
 	malloc.c \
 	map.c \
@@ -477,6 +478,7 @@ LOBJ = \
 	log.o \
 	logfilter.o \
 	lru_cache.o \
+	lru_fixed.o \
 	magnet.o \
 	malloc.o \
 	map.o \
