@@ -958,10 +958,11 @@ hash_table_insert(hash_table_t *ht, const void *key, const void *value)
 	g_assert(!ht->readonly);
 
 	if G_UNLIKELY(ht->fixed_size) {
-		if (ht->num_held == ht->num_bins) {
+		if (ht->num_held == ht->num_items) {
 			if (hash_table_find(ht, key, NULL))
-				return FALSE;
-			s_error("%s(): hash table is full", G_STRFUNC);
+				ht_return(ht, FALSE);
+			s_error("%s(): fixed hash table is full (%zu items)",
+				G_STRFUNC, ht->num_items);
 		}
 	} else {
 		hash_table_resize_on_insert(ht);
@@ -1087,8 +1088,9 @@ hash_table_replace(hash_table_t *ht, const void *key, const void *value)
 	item = hash_table_find(ht, key, &bin);
 	if (item == NULL) {
 		if G_UNLIKELY(ht->fixed_size) {
-			if (ht->num_held == ht->num_bins)
-				s_error("%s(): hash table is full", G_STRFUNC);
+			if (ht->num_held == ht->num_items)
+				s_error("%s(): fixed hash table is full (%zu items)",
+					G_STRFUNC, ht->num_items);
 		} else {
 			hash_table_resize_on_insert(ht);
 		}
