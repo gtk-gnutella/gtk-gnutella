@@ -39,7 +39,7 @@
  * commands remain on the original dispatch path until converted.
  *
  * To extend this command, update the declarative grammar below, not the
- * central parser.  Keyword ambiguity and option validity are automatic.
+ * central parser. Keyword ambiguity and option validity are automatic.
  *
  * @author Christian Biere
  * @date 2009
@@ -89,8 +89,8 @@
  * @param dst The destination buffer.
  * @param size The size of destination buffer.
  * @param valid The buffer to record validity of bytes in "dst". MUST be
- *        as large as "dst". If valid[i] is not zero, dst[i] is valid,
- *        otherwise addr[i] could not be read and dst[i] is zero.
+ *              as large as "dst". If valid[i] is not zero, dst[i] is valid,
+ *              otherwise addr[i] could not be read and dst[i] is zero.
  */
 static inline void
 read_memory(int fd[2], const unsigned char *addr, size_t length,
@@ -111,7 +111,7 @@ read_memory(int fd[2], const unsigned char *addr, size_t length,
 	}
 }
 
-static enum shell_reply	G_UNUSED	/* May be unused */
+static enum shell_reply G_UNUSED	/* May be unused */
 shell_exec_memory_dump(struct gnutella_shell *sh,
 	const shell_invocation_t *inv)
 {
@@ -290,13 +290,12 @@ memory_run_opt_shower(struct gnutella_shell *sh,
 
 static enum shell_reply
 shell_exec_memory_show_options(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	show_vec_t v[4];
 
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	v[0].cb = xmalloc_show_settings_log;
 	v[0].prefix = NULL;
@@ -312,77 +311,70 @@ shell_exec_memory_show_options(struct gnutella_shell *sh,
 
 static enum shell_reply
 shell_exec_memory_show_hole(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, vmm_dump_hole_log, "VMM ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_magazines(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, tmalloc_dump_magazines_log, "TMALLOC ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_pcache(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, vmm_dump_pcache_log, "VMM ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_pmap(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, vmm_dump_pmap_log, "VMM ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_pools(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, palloc_dump_pool_log, "PALLOC ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_xmalloc(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, xmalloc_dump_freelist_log, "XM ");
 }
 
 static enum shell_reply
 shell_exec_memory_show_zones(struct gnutella_shell *sh,
-	int argc, const char *argv[])
+	const shell_invocation_t *inv)
 {
 	shell_check(sh);
-	g_assert(argv);
-	g_assert(argc > 0);
+	shell_invocation_check(inv);
 
 	return memory_run_shower(sh, zalloc_dump_zones_log, "ZALLOC ");
 }
@@ -500,16 +492,21 @@ shell_exec_memory_check_xmalloc(struct gnutella_shell *sh,
 /*
  * Common option parsing for "memory stats" commands: -p and -u
  *
- * Options are parsed once by syntax.c, before the worker starts. */
+ * Options are parsed once by syntax.c, before the worker starts.
+ */
 #define MEMORY_STATS_HANDLER(name) \
 static enum shell_reply \
 memory_stats_ ## name (struct gnutella_shell *sh, \
 	const shell_invocation_t *inv) \
 { \
-	unsigned opt = shell_invocation_option(inv, "stats", 'p') ?  \
+	unsigned opt = shell_invocation_option(inv, "stats", 'p') ?	\
 		DUMP_OPT_PRETTY : 0; \
 	unsigned which = shell_invocation_option(inv, "stats", 'u') ? \
 		STATS_USAGE : 0; \
+	if (opt && which) { \
+		shell_set_msg(sh, "-p and -u are mutually exclusive"); \
+		return REPLY_ERROR; \
+	} \
 	return shell_exec_memory_stats_ ## name(sh, opt, which); \
 }
 
@@ -636,77 +633,77 @@ shell_help_memory(int argc, const char *argv[])
 
 
 /*
- * All syntax is declared here, near the implementing handlers.  The callback
+ * All syntax is declared here, near the implementing handlers.	The callback
  * merely exposes immutable data and is called once at parser construction.
  * No options or keywords are parsed in any of the migrated handlers.
  */
 
 static const shell_option_desc_t memory_stats_options[] = {
-    { "p" },		/* pretty-print by groupping thousands */
+	{ "p" },		/* pretty-print by groupping thousands */
 	{ "u" }			/* show usage stats, if available */
 };
 static const shell_option_desc_t memory_check_options[] = {
-    { "s" },		/* silent report, only show summary status */
+	{ "s" },		/* silent report, only show summary status */
 	{ "v" }			/* verbosely report */
 };
 static const shell_grammar_t memory_show[] = {
-    SHELL_LEGACY_LEAF("hole", shell_exec_memory_show_hole),
-    SHELL_LEGACY_LEAF("magazines", shell_exec_memory_show_magazines),
-    SHELL_LEGACY_LEAF("options", shell_exec_memory_show_options),
-    SHELL_LEGACY_LEAF("pcache", shell_exec_memory_show_pcache),
-    SHELL_LEGACY_LEAF("pmap", shell_exec_memory_show_pmap),
-    SHELL_LEGACY_LEAF("pools", shell_exec_memory_show_pools),
-    SHELL_LEGACY_LEAF("xmalloc", shell_exec_memory_show_xmalloc),
-    SHELL_LEGACY_LEAF("zones", shell_exec_memory_show_zones)
+	SHELL_LEAF("hole", shell_exec_memory_show_hole),
+	SHELL_LEAF("magazines", shell_exec_memory_show_magazines),
+	SHELL_LEAF("options", shell_exec_memory_show_options),
+	SHELL_LEAF("pcache", shell_exec_memory_show_pcache),
+	SHELL_LEAF("pmap", shell_exec_memory_show_pmap),
+	SHELL_LEAF("pools", shell_exec_memory_show_pools),
+	SHELL_LEAF("xmalloc", shell_exec_memory_show_xmalloc),
+	SHELL_LEAF("zones", shell_exec_memory_show_zones)
 };
 static const shell_grammar_t memory_stats[] = {
-    SHELL_LEAF("halloc", memory_stats_halloc),
-    SHELL_LEAF("omalloc", memory_stats_omalloc),
-    SHELL_LEAF("palloc", memory_stats_palloc),
-    SHELL_LEAF("tmalloc", memory_stats_tmalloc),
-    SHELL_LEAF("vmm", memory_stats_vmm),
-    SHELL_LEAF("xmalloc", memory_stats_xmalloc),
-    SHELL_LEAF("zalloc", memory_stats_zalloc)
+	SHELL_LEAF("halloc", memory_stats_halloc),
+	SHELL_LEAF("omalloc", memory_stats_omalloc),
+	SHELL_LEAF("palloc", memory_stats_palloc),
+	SHELL_LEAF("tmalloc", memory_stats_tmalloc),
+	SHELL_LEAF("vmm", memory_stats_vmm),
+	SHELL_LEAF("xmalloc", memory_stats_xmalloc),
+	SHELL_LEAF("zalloc", memory_stats_zalloc)
 };
 static const shell_grammar_t memory_check[] = {
-    SHELL_LEAF("xmalloc", memory_check_xmalloc)
+	SHELL_LEAF("xmalloc", memory_check_xmalloc)
 };
 static const shell_grammar_t memory_zone_actions[] = {
-    SHELL_LEAF("on", memory_usage_zone_on),
-    SHELL_LEAF("off", memory_usage_zone_off),
-    SHELL_LEAF("show", memory_usage_zone_show)
+	SHELL_LEAF("on", memory_usage_zone_on),
+	SHELL_LEAF("off", memory_usage_zone_off),
+	SHELL_LEAF("show", memory_usage_zone_show)
 };
 static const shell_grammar_t memory_zone_sizes[] = {
-    SHELL_VALUE_BRANCH("zone size", SHELL_SYNTAX_SIZE, memory_zone_actions)
+	SHELL_VALUE_BRANCH("zone size", SIZE, memory_zone_actions)
 };
 static const shell_grammar_t memory_usage[] = {
-    SHELL_BRANCH("zone", memory_zone_sizes)
+	SHELL_BRANCH("zone", memory_zone_sizes)
 };
 #ifdef ALLOW_DUMP
 static const shell_grammar_t memory_dump_length[] = {
-    SHELL_VALUE_LEAF("length", SHELL_SYNTAX_SIZE, shell_exec_memory_dump)
+	SHELL_VALUE_LEAF("length", SIZE, shell_exec_memory_dump)
 };
 static const shell_grammar_t memory_dump_address[] = {
-    SHELL_VALUE_BRANCH("address", SHELL_SYNTAX_POINTER, memory_dump_length)
+	SHELL_VALUE_BRANCH("address", POINTER, memory_dump_length)
 };
 #endif
 static const shell_grammar_t memory_commands[] = {
 #ifdef ALLOW_DUMP
-    SHELL_BRANCH("dump", memory_dump_address),
+	SHELL_BRANCH("dump", memory_dump_address),
 #endif
-    SHELL_BRANCH_OPTS("check", memory_check_options, memory_check),
-    SHELL_BRANCH("show", memory_show),
-    SHELL_BRANCH_OPTS("stats", memory_stats_options, memory_stats),
-    SHELL_BRANCH("usage", memory_usage)
+	SHELL_BRANCH_OPTS("check", memory_check_options, memory_check),
+	SHELL_BRANCH("show", memory_show),
+	SHELL_BRANCH_OPTS("stats", memory_stats_options, memory_stats),
+	SHELL_BRANCH("usage", memory_usage)
 };
 
 const shell_grammar_t *
 shell_grammar_memory(void)
 {
-    static const shell_grammar_t grammar =
-        SHELL_BRANCH("memory", memory_commands);
+	static const shell_grammar_t grammar =
+		SHELL_BRANCH("memory", memory_commands);
 
-    return &grammar;
+	return &grammar;
 }
 
 /* vi: set ts=4 sw=4 cindent: */

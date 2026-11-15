@@ -6,6 +6,7 @@
  * gtk-gnutella is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2 or later.
  */
+
 /**
  * @ingroup shell
  * @file
@@ -14,9 +15,13 @@
  *
  * The main shell command table contains legacy handlers or grammar callbacks.
  * On the first received, nonempty command, shell.c's ONCE_FLAG_RUNWAIT()
- * initializer passes the table to shell_parser_create().  Callback packs
- * return static command descriptions: this module constructs an indexed,
- * validated tree and precomputes each sibling's minimum unique prefix.
+ * initializer passes the table to shell_parser_create(), if not already
+ * done via shell_init().
+ *
+ * Callback packs return static command descriptions: this module constructs
+ * an indexed, validated tree and precomputes each sibling's minimum unique
+ * prefix.
+ *
  * Neither a command callback nor an execution handler initializes the tree.
  *
  * Resolution is always completed in the main thread: keywords are matched
@@ -34,6 +39,7 @@
  * @author Raphael Manfredi
  * @date 2026
  */
+
 #include "common.h"
 
 #include "syntax.h"
@@ -41,16 +47,19 @@
 #include "lib/ascii.h"
 #include "lib/halloc.h"
 #include "lib/hstrfn.h"
+#include "lib/omalloc.h"
 #include "lib/parse.h"
+#include "lib/pslist.h"
+#include "lib/str.h"
 #include "lib/walloc.h"
 
 #include "lib/override.h"	  /* Must be the last header included */
 
 typedef struct shell_compiled {
 	const char *name;
-	const shell_grammar_t *desc;
-	struct shell_compiled *children;
-	size_t count;
+	const shell_grammar_t *desc;		/* Original static grammar description */
+	struct shell_compiled *children;	/* Array of children (NULL if none) */
+	size_t count;						/* Amount of children */
 	size_t min_prefix;
 	const shell_command_def_t *command; /* Only for the root commands */
 } shell_compiled_t;
@@ -78,8 +87,8 @@ enum shell_invocation_magic { SHELL_INVOCATION_MAGIC = 0x7c28fb09 };
 
 struct shell_invocation {
 	enum shell_invocation_magic magic;
-	const char **argv;		 /* Borrowed: shell.c owns and frees the tokens */
 	int argc;
+	const char **argv;		 /* Borrowed: shell.c owns and frees the tokens */
 	shell_syntax_handler_t handler;
 	shell_cmd_handler_t legacy;
 	unsigned leaf_index;
@@ -104,8 +113,73 @@ shell_prefix(const char *word, const char *abbrev)
 		0 == ascii_strncasecmp(word, abbrev, len);
 }
 
+/* Used in case we fail a static validation, to provide better context */
+struct shell_grammar_parent {
+	const shell_grammar_t *node;
+	struct shell_grammar_parent *prev;	/* NULL if none */
+};
+
+/**
+ * Generate command name, from the start up to the current node.
+ *
+ * This is used during parsing of the grammar static descriptions, in case
+ * we notice a problem and need to issue a precise diagnostic: such a
+ * validation error causes an immediate crash since it is a bug.
+ *
+ * @return pointer to static data.
+ */
+static const char *
+shell_grammar_where(const struct shell_grammar_parent *current)
+{
+	const char *res = "";
+	char *s;
+	pslist_t *sl, *list = NULL;
+	size_t n = 0;
+	char **vec;
+	const char *file;
+	unsigned line;
+	const shell_grammar_t *node;
+
+	g_assert(current != NULL);
+
+	node = current->node;
+	file = node->file;
+	line = node->line;
+
+	while (current != NULL) {
+		node = current->node;
+		list = pslist_prepend_const(list, node->name);
+		current = current->prev;
+		n++;
+	}
+	list = pslist_reverse(list);
+
+	HALLOC_ARRAY(vec, n + 1);
+	vec[n--] = NULL;
+	PSLIST_FOREACH(list, sl) {
+		vec[n--] = sl->data;
+	}
+	g_assert(0 == n + 1);
+	pslist_free(list);
+
+	s = h_strjoinv(" ", vec);
+	res = str_smsg("\"%s\" (see \"%s:%u\")", s, file, line);
+
+	hfree(vec);
+	hfree(s);
+
+	return res;
+}
+
+/**
+ * Validate the grammar entry, including any registered options.
+ *
+ * @param g			grammar structure to validate for a node
+ * @param parent	full node parents set-up via recursion (for error report)
+ */
 static void
-shell_validate_grammar(const shell_grammar_t *g)
+shell_validate_grammar(
+	const shell_grammar_t *g, struct shell_grammar_parent *parent)
 {
 	size_t i, j;
 
@@ -124,24 +198,52 @@ shell_validate_grammar(const shell_grammar_t *g)
 		const char *name = g->options[i].name;
 		g_assert(name != NULL);
 		g_assert(name[0] > 0 && name[0] < 127);
-		g_assert(name[1] == '\0' ||
-			(name[1] == ':' && name[2] == '\0'));
-		for (j = 0; j < i; j++)
-			g_assert(g->options[j].name[0] != name[0]);
+		g_assert_log(
+			is_ascii_alnum(name[0]),
+			"%s(): option name '%s' for node \"%s\" in %s is not alphanumeric",
+			G_STRFUNC, name, g->name, shell_grammar_where(parent));
+		g_assert_log(
+			name[1] == '\0' || (name[1] == ':' && name[2] == '\0'),
+			"%s(): option name '%s' for node \"%s\" in %s "
+				"is not a letter/digit optionally followed by ':'",
+			G_STRFUNC, name, g->name, shell_grammar_where(parent));
+		for (j = 0; j < i; j++) {
+			g_assert_log(
+				g->options[j].name[0] != name[0],
+				"%s(): duplicate option '%s' for node \"%s\" in %s",
+				G_STRFUNC, name, g->name, shell_grammar_where(parent));
+		}
 	}
 }
 
+/**
+ * Compile static grammar description into a runtime data structure.
+ *
+ * @param dst		compiled structure destination (allocated with count items)
+ * @param src		static shell grammar node holding known children
+ * @param count		amount of children to compile in source
+ * @param parent	full node parents set-up via recursion (for error report)
+ */
 static void
 shell_compile_siblings(shell_compiled_t *dst,
-	const shell_grammar_t *src, size_t count)
+	const shell_grammar_t *src, size_t count,
+	struct shell_grammar_parent *parent)
 {
 	size_t i, j;
 	unsigned values = 0;
+	struct shell_grammar_parent current;
+
+	g_assert(parent->node != NULL);
+	g_assert(parent->node->child_count == count);
+
+	current.prev = parent;
 
 	for (i = 0; i < count; i++) {
 		size_t n;
 
-		shell_validate_grammar(&src[i]);
+		current.node = &src[i];
+
+		shell_validate_grammar(&src[i], &current);
 		dst[i].name = src[i].name;
 		dst[i].desc = &src[i];
 		if (src[i].type != SHELL_SYNTAX_KEYWORD) {
@@ -150,13 +252,19 @@ shell_compile_siblings(shell_compiled_t *dst,
 		}
 		for (j = 0; j < i; j++) {
 			if (src[j].type == SHELL_SYNTAX_KEYWORD)
-				g_assert(0 != ascii_strcasecmp(src[i].name, src[j].name));
+				g_assert_log(
+					0 != ascii_strcasecmp(src[i].name, src[j].name),
+					"%s(): duplicate entry \"%s\" in %s",
+					G_STRFUNC, src[i].name, shell_grammar_where(&current));
 		}
 		for (n = 1; n < strlen(src[i].name); n++) {
 			bool unique = TRUE;
 			for (j = 0; j < count; j++) {
-				if (i != j && src[j].type == SHELL_SYNTAX_KEYWORD &&
-					0 == ascii_strncasecmp(src[i].name, src[j].name, n)) {
+				if (
+					i != j &&
+					src[j].type == SHELL_SYNTAX_KEYWORD &&
+					0 == ascii_strncasecmp(src[i].name, src[j].name, n)
+				) {
 					unique = FALSE;
 					break;
 				}
@@ -171,9 +279,11 @@ shell_compile_siblings(shell_compiled_t *dst,
 	for (i = 0; i < count; i++) {
 		const shell_grammar_t *g = &src[i];
 		if (g->child_count != 0) {
-			dst[i].children = walloc0(g->child_count * sizeof *dst[i].children);
+			current.node = g;
+			OMALLOC0_ARRAY(dst[i].children, g->child_count);
 			dst[i].count = g->child_count;
-			shell_compile_siblings(dst[i].children, g->children, g->child_count);
+			shell_compile_siblings(
+				dst[i].children, g->children, g->child_count, &current);
 		}
 	}
 }
@@ -226,6 +336,16 @@ shell_compile_siblings(shell_compiled_t *dst,
  * declarations and the semantics of their options.
  */
 
+/**
+ * Initialize parsing data strutures from static grammar definitions.
+ *
+ * The memory allocated here is never freed.
+ *
+ * @param defs		array of known top-level commands (from "cmd.inc")
+ * @param count		amount of entries in array
+ *
+ * @return a data structure used to parse incoming shell commands.
+ */
 shell_parser_t *
 shell_parser_create(const shell_command_def_t *defs, size_t count)
 {
@@ -234,15 +354,17 @@ shell_parser_create(const shell_command_def_t *defs, size_t count)
 
 	g_assert(defs != NULL);
 	g_assert(count > 0);
-	WALLOC0(p);
-	p->roots = walloc0(count * sizeof *p->roots);
+	OMALLOC0(p);
+	OMALLOC0_ARRAY(p->roots, count);
 	p->count = count;
 
 	for (i = 0; i < count; i++) {
-		const shell_grammar_t *g =
-			defs[i].grammar ? (*defs[i].grammar)() : NULL;
+		const shell_grammar_t *g = defs[i].grammar ? (*defs[i].grammar)() : NULL;
 		shell_compiled_t *entry = &p->roots[i];
-		size_t n;
+		struct shell_grammar_parent current;
+
+		current.node = g;
+		current.prev = NULL;
 
 		g_assert(defs[i].name != NULL);
 		g_assert(defs[i].legacy_handler != NULL || g != NULL);
@@ -255,17 +377,22 @@ shell_parser_create(const shell_command_def_t *defs, size_t count)
 		if (g == NULL)
 			continue;		/* Unmigrated: original parser owns the arguments */
 
+		/*
+		 * We are dealing with a new SHELL_GRAMMAR_CMD() type.
+		 */
+
 		g_assert(g->type == SHELL_SYNTAX_KEYWORD);
 		g_assert(0 == ascii_strcasecmp(g->name, defs[i].name));
 		g_assert(g->handler == NULL && g->legacy_leaf == NULL);
 		g_assert(g->option_count == 0);
 		g_assert(g->child_count != 0);
-		entry->count = g->child_count;
-		entry->children = walloc0(g->child_count * sizeof *entry->children);
-		shell_compile_siblings(entry->children, g->children, g->child_count);
 
-		n = strlen(entry->name);
-		entry->min_prefix = n;
+		entry->count = g->child_count;
+		OMALLOC0_ARRAY(entry->children, g->child_count);
+		shell_compile_siblings(entry->children, g->children, g->child_count,
+			&current);
+
+		entry->min_prefix = strlen(entry->name);
 	}
 
 	/* Root commands also participate in the same exact-before-prefix policy. */
@@ -274,8 +401,10 @@ shell_parser_create(const shell_command_def_t *defs, size_t count)
 		for (n = 1; n < strlen(p->roots[i].name); n++) {
 			bool unique = TRUE;
 			for (j = 0; j < count; j++) {
-				if (i != j && 0 == ascii_strncasecmp(p->roots[i].name,
-						p->roots[j].name, n)) {
+				if (
+					i != j &&
+					0 == ascii_strncasecmp(p->roots[i].name, p->roots[j].name, n)
+				) {
 					unique = FALSE;
 					break;
 				}
@@ -285,6 +414,7 @@ shell_parser_create(const shell_command_def_t *defs, size_t count)
 		}
 		p->roots[i].min_prefix = n;
 	}
+
 	return p;
 }
 
@@ -361,8 +491,8 @@ shell_parse_options(struct gnutella_shell *sh, shell_invocation_t *inv,
 	if (g == NULL || g->option_count == 0)
 		return TRUE;
 
-	vec = walloc(g->option_count * sizeof *vec);
-	values = walloc0(g->option_count * sizeof *values);
+	WALLOC_ARRAY(vec, g->option_count);
+	WALLOC0_ARRAY(values, g->option_count);
 	for (i = 0; i < g->option_count; i++) {
 		vec[i].letter = g->options[i].name;
 		vec[i].value = &values[i];
@@ -383,8 +513,8 @@ shell_parse_options(struct gnutella_shell *sh, shell_invocation_t *inv,
 		inv->option_count += g->option_count;
 		*pos += parsed - 1;
 	}
-	wfree(values, g->option_count * sizeof *values);
-	wfree(vec, g->option_count * sizeof *vec);
+	WFREE_ARRAY(values, g->option_count);
+	WFREE_ARRAY(vec, g->option_count);
 	return parsed >= 0;
 }
 
@@ -402,12 +532,12 @@ shell_parse_value(struct gnutella_shell *sh, shell_invocation_t *inv,
 
 	v->type = node->desc->type;
 	switch (v->type) {
-	case SHELL_SYNTAX_SIZE:
+	case SHELL_SYNTAX_VALUE_AS_SIZE:
 		v->value.size = parse_size(str, &endptr, 10, &error);
 		if (error || '\0' != *endptr)
 			break;
 		return TRUE;
-	case SHELL_SYNTAX_POINTER:
+	case SHELL_SYNTAX_VALUE_AS_POINTER:
 		v->value.pointer = parse_pointer(str, &endptr, &error);
 		if (error || NULL == v->value.pointer || '\0' != *endptr)
 			break;
@@ -436,13 +566,13 @@ shell_parser_resolve(const shell_parser_t *p, struct gnutella_shell *sh,
 	inv->magic = SHELL_INVOCATION_MAGIC;
 	inv->argv = argv;
 	inv->argc = argc;
-	inv->values = walloc0(argc * sizeof *inv->values);
+	WALLOC0_ARRAY(inv->values, argc);
 
 	node = shell_find_child(sh, p->roots, p->count, argv[0], "root");
 	if (node == NULL)
 		goto failed;
 
-	if (0 != strcmp(argv[0], node->name)) {
+	if (0 != strcasecmp(argv[0], node->name)) {
 		char *old = deconstify_char(argv[0]);
 		argv[0] = h_strdup(node->name);
 		HFREE_NULL(old);
@@ -482,7 +612,7 @@ shell_parser_resolve(const shell_parser_t *p, struct gnutella_shell *sh,
 		g = child->desc;
 		leaf_index = i;
 		if (g->type == SHELL_SYNTAX_KEYWORD) {
-			if (0 != strcmp(argv[i], child->name)) {
+			if (0 != strcasecmp(argv[i], child->name)) {
 				char *old = deconstify_char(argv[i]);
 				argv[i] = h_strdup(child->name);
 				HFREE_NULL(old);
@@ -542,7 +672,7 @@ shell_invocation_free(shell_invocation_t **ptr)
 
 	if (inv->options != NULL)
 		hfree(inv->options);
-	wfree(inv->values, inv->argc * sizeof *inv->values);
+	WFREE_ARRAY(inv->values, inv->argc);
 	WFREE0(inv);
 	*ptr = NULL;
 }
@@ -575,6 +705,10 @@ shell_invocation_argv(const shell_invocation_t *inv)
 	return inv->argv;
 }
 
+/**
+ * Get the value associated with option letter for given node, NULL if no
+ * such option was registered for the given node.
+ */
 const char *
 shell_invocation_option_value(const shell_invocation_t *inv,
 	const char *node_name, char letter)
@@ -585,13 +719,16 @@ shell_invocation_option_value(const shell_invocation_t *inv,
 
 	for (i = 0; i < inv->option_count; i++) {
 		const shell_option_result_t *o = &inv->options[i];
-		if (o->letter == letter &&
-			0 == strcmp(o->node, node_name))
+		if (o->letter == letter && 0 == strcmp(o->node, node_name))
 			return o->value;
 	}
 	return NULL;
 }
 
+/**
+ * Check whether node has set an option letter (for instance "stats"
+ * in a "memory stats -p vmm", where we would query for 'p').
+ */
 bool
 shell_invocation_option(const shell_invocation_t *inv,
 	const char *node_name, char letter)
@@ -601,22 +738,66 @@ shell_invocation_option(const shell_invocation_t *inv,
 	return NULL != shell_invocation_option_value(inv, node_name, letter);
 }
 
-size_t
-shell_invocation_size(const shell_invocation_t *inv, unsigned index)
+static const char *
+shell_syntax_type_as_string(shell_syntax_type_t type)
 {
-	shell_invocation_check(inv);
-	g_assert(index < (unsigned) inv->argc);
-	g_assert(inv->values[index].type == SHELL_SYNTAX_SIZE);
-	return inv->values[index].value.size;
+	switch (type) {
+	case SHELL_SYNTAX_KEYWORD:          return "keyword";
+	case SHELL_SYNTAX_VALUE_AS_SIZE:    return "size";
+	case SHELL_SYNTAX_VALUE_AS_POINTER: return "pointer";
+	}
+
+	return "UNKNOWN";
 }
 
-const void *
-shell_invocation_pointer(const shell_invocation_t *inv, unsigned index)
+static void
+shell_invocation_valid_arg(const shell_invocation_t *inv,
+	const char *caller, unsigned idx, shell_syntax_type_t type)
 {
 	shell_invocation_check(inv);
-	g_assert(index < (unsigned) inv->argc);
-	g_assert(inv->values[index].type == SHELL_SYNTAX_POINTER);
-	return inv->values[index].value.pointer;
+
+	/*
+	 * If we have to call s_error(), don't bother with h_strjoinv() whose
+	 * result will never be freed!
+	 */
+
+	if (idx >= (unsigned) inv->argc) {
+		s_error("%s(): no argument at idx=%u (has only %d): %s",
+			caller, idx, inv->argc, h_strjoinv(" ", (char **) inv->argv));
+	}
+
+	if (inv->values[idx].type != type) {
+		s_error("%s(): argument at idx=%u is a %s, not a %s as requested: %s",
+			caller, idx,
+			shell_syntax_type_as_string(inv->values[idx].type),
+			shell_syntax_type_as_string(type),
+			h_strjoinv(" ", (char **) inv->argv));
+	}
+}
+
+/**
+ * Fetch argument idx in command, which must have been declared as a size.
+ */
+size_t
+shell_invocation_size(const shell_invocation_t *inv, unsigned idx)
+{
+	shell_invocation_valid_arg(inv, G_STRFUNC,
+		idx, SHELL_SYNTAX_VALUE_AS_SIZE);
+
+	return inv->values[idx].value.size;
+}
+
+/**
+ * Fetch argument idx in command, which must have been declared as a pointer
+ * (an hexadecimal value for instance).
+ */
+const void *
+shell_invocation_pointer(const shell_invocation_t *inv, unsigned idx)
+{
+	shell_invocation_valid_arg(inv, G_STRFUNC,
+		idx, SHELL_SYNTAX_VALUE_AS_POINTER);
+
+	return inv->values[idx].value.pointer;
 }
 
 /* vi: set ts=4 sw=4 cindent: */

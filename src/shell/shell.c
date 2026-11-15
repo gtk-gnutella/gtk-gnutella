@@ -840,6 +840,7 @@ shell_exec(struct gnutella_shell *sh, const char *line, const char **endptr)
 		shell_invocation_t *inv = NULL;
 		bool parsed;
 
+		/* Paranoid: in case they haven't called shell_init() yet */
 		ONCE_FLAG_RUNWAIT(shell_parser_once, shell_parser_init_once);
 
 		parsed = shell_parser_resolve(shell_parser, sh, argc, argv, &inv);
@@ -1554,6 +1555,14 @@ void
 shell_init(void)
 {
 	(void) shell_auth_cookie();
+
+	/*
+	 * Validate the static grammar declared. If we discover a logical error
+	 * whilst compiling the definitions, crash immediately instead of waiting
+	 * for the first command to arrive to the shell!
+	 */
+
+	ONCE_FLAG_RUNWAIT(shell_parser_once, shell_parser_init_once);
 }
 
 void
