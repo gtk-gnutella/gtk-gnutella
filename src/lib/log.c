@@ -2642,15 +2642,32 @@ log_compute_data(const void *pc, GLogLevelFlags level, logfilter_data_t *data)
 }
 
 /**
+ * Get my return address.
+ *
+ * To avoid log_logv() having to call stacktrace_caller(2) which can slow
+ * down things tremendously on Windows, we capture the return address in the
+ * log_xxx() wrapper and pass it to log_logv().
+ *
+ * This needs to be a macro, not a function call.
+ */
+#if HAS_GCC(3, 0)
+#define log_getreturnaddr() __builtin_return_address(0)
+#else
+#define log_getreturnaddr() NULL
+#endif	/* HAS_GCC(3, 0) */
+
+/**
  * Polymorphic logging dispatcher.
  *
  * @param la		logging agent
  * @param level		glib-compatible log level flags
+ * @param pc		PC of caller of log_xxx() before us, NULL if unknown
  * @param format	formatting string
  * @param args		variable argument list to format
  */
-static void G_PRINTF(3, 0)
-log_logv(logagent_t *la, GLogLevelFlags level, const char *format, va_list args)
+static void G_PRINTF(4, 0)
+log_logv(logagent_t *la, GLogLevelFlags level, const void *pc,
+	const char *format, va_list args)
 {
 	logagent_check(la);
 
@@ -2669,13 +2686,20 @@ log_logv(logagent_t *la, GLogLevelFlags level, const char *format, va_list args)
 		 * less frequent and not as important to filter as the others.
 		 *
 		 * Due to extensive log_info() calls to dump numerous internal statistics,
-		 * trapping log_info() via macros would laargely increase the code size
+		 * trapping log_info() via macros would largely increase the code size
 		 * for little added value: it does not matter much if the approximated
 		 * information is missing or slightly incorrect.
 		 */
 		if (logfilter_is_active()) {
 			logfilter_data_t data;
-			const void *pc = stacktrace_caller(2);	/* log_xxx(), then caller */
+
+			/*
+			 * If calller could not determine its return address, compute
+			 * it here but this is expensinve on Windows.
+			 */
+
+			if G_UNLIKELY(NULL == pc)
+				pc = stacktrace_caller(2);	/* log_xxx(), then caller */
 
 			log_compute_data(pc, level, &data);
 			logfilter_logv(level, &data, 1, format, TRUE, args);
@@ -2701,7 +2725,7 @@ log_critical(logagent_t *la, const char *format, ...)
 	va_list args;
 
 	va_start(args, format);
-	log_logv(la, G_LOG_LEVEL_CRITICAL, format, args);
+	log_logv(la, G_LOG_LEVEL_CRITICAL, log_getreturnaddr(), format, args);
 	va_end(args);
 }
 
@@ -2714,7 +2738,7 @@ log_warning(logagent_t *la, const char *format, ...)
 	va_list args;
 
 	va_start(args, format);
-	log_logv(la, G_LOG_LEVEL_WARNING, format, args);
+	log_logv(la, G_LOG_LEVEL_WARNING, log_getreturnaddr(), format, args);
 	va_end(args);
 }
 
@@ -2727,7 +2751,7 @@ log_message(logagent_t *la, const char *format, ...)
 	va_list args;
 
 	va_start(args, format);
-	log_logv(la, G_LOG_LEVEL_MESSAGE, format, args);
+	log_logv(la, G_LOG_LEVEL_MESSAGE, log_getreturnaddr(), format, args);
 	va_end(args);
 }
 
@@ -2740,7 +2764,7 @@ log_info(logagent_t *la, const char *format, ...)
 	va_list args;
 
 	va_start(args, format);
-	log_logv(la, G_LOG_LEVEL_INFO, format, args);
+	log_logv(la, G_LOG_LEVEL_INFO, log_getreturnaddr(), format, args);
 	va_end(args);
 }
 
@@ -2753,7 +2777,7 @@ log_debug(logagent_t *la, const char *format, ...)
 	va_list args;
 
 	va_start(args, format);
-	log_logv(la, G_LOG_LEVEL_DEBUG, format, args);
+	log_logv(la, G_LOG_LEVEL_DEBUG, log_getreturnaddr(), format, args);
 	va_end(args);
 }
 
