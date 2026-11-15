@@ -136,6 +136,54 @@ balloc_cram(balloc_t *b, size_t size, size_t buflen)
 	b->avail = next;		/* First free block in zone */
 }
 
+
+/**
+ * Compute the arena size needed to allocate a given number of blocks.
+ *
+ * The returned size includes the allocator descriptor, alignment padding
+ * and space for all the requested blocks.
+ *
+ * The arena must be aligned on MEM_ALIGNBYTES.
+ *
+ * @param size    size of each block
+ * @param count   number of blocks to accommodate
+ *
+ * @return required arena size, or 0 if the request cannot be satisfied.
+ */
+size_t
+balloc_arena_size(uint32 size, size_t count)
+{
+	size_t block_size, overhead;
+
+	if (0 == size || 0 == count)
+		return 0;
+
+	/* Avoid overflow when rounding the block size. */
+
+	if (size > MAX_INT_VAL(uint32) - BALLOC_MASK)
+		return 0;
+
+	block_size = balloc_round(size);
+
+	/*
+	 * Each free block must hold a pointer to the next free block.
+	 * Also reject any overflow caused by the rounding operation.
+	 */
+	if (block_size < size || block_size < sizeof(void *))
+		return 0;
+
+	/* The descriptor resides at the beginning of the arena. */
+
+	overhead = balloc_round(sizeof(balloc_t));
+
+	/* Avoid overflow when computing the total size. */
+
+	if (count > (SIZE_MAX - overhead) / block_size)
+		return 0;
+
+	return overhead + count * block_size;
+}
+
 /**
  * Initialize buffer to be suitable for allocating blocks of "size" bytes.
  *
@@ -147,6 +195,9 @@ void
 balloc_init(uint32 size, void *base, size_t length)
 {
 	balloc_t *b = base;
+
+	g_assert(size != 0);
+	g_assert(balloc_round(size) >= sizeof(void *));	/* For chaining links */
 
 	ZERO(b);
 	b->magic = BALLOC_MAGIC;
