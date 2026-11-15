@@ -76,6 +76,7 @@
 #include "rand31.h"
 #include "spinlock.h"
 #include "stringify.h"		/* For PLURAL() */
+#include "unsigned.h"
 #include "vmm.h"
 #include "xmalloc.h"
 
@@ -1667,7 +1668,9 @@ hash_table_new_full_fixed(hash_fn_t hash, eq_fn_t eq, void *arena, size_t len)
 {
 	hash_table_t *ht = arena;
 
+	g_assert(size_is_non_negative(len));
 	g_assert(len >= sizeof *ht);
+	g_assert(arena != NULL);
 
 	ZERO(ht);
 	hash_table_new_intern(ht, HASH_ITEMS_BINS, hash, eq,
