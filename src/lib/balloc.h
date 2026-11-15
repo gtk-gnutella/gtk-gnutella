@@ -41,6 +41,7 @@
 void balloc_init(uint32 size, void *base, size_t length);
 bool balloc_is_initialized(const void *base);
 size_t balloc_arena_size(uint32 size, size_t count);
+size_t balloc_memory(const void *base);
 
 void *balloc_alloc(void *base) G_MALLOC;
 void *balloc_try_alloc(void *base) G_MALLOC;

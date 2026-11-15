@@ -294,6 +294,19 @@ balloc_alloc(void *base)
 }
 
 /**
+ * Return memory used by the arena buffer.
+ */
+size_t
+balloc_memory(const void *base)
+{
+	const balloc_t *b = base;
+
+	balloc_check(b);
+
+	return b->length;
+}
+
+/**
  * Free block allocated via balloc_alloc().
  *
  * @param base		buffer base
