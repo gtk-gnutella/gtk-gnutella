@@ -106,166 +106,68 @@ int log_get_fd(enum log_file which);
 
 #if LOGFILTER_SUPPORTED
 
-#define s_carp(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
+#define S_LOGFILTER(lvl, flags, ...)				\
+G_STMT_START {										\
+	static const logfilter_data_t logdata_ = {		\
+		_WHERE_, G_STRFUNC, __LINE__, (flags)		\
+	};												\
+	logfilter_log((lvl), &logdata_, __VA_ARGS__);	\
 } G_STMT_END
+
+#define s_carp(...) \
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, LF_USR_CARP, __VA_ARGS__)
 
 #define s_carp_once(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP | LF_USR_ONCE \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, LF_USR_CARP | LF_USR_ONCE, __VA_ARGS__)
 
 #define s_critical(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP \
-	}; \
-	logfilter_log(G_LOG_LEVEL_CRITICAL, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_CRITICAL, LF_USR_CARP, __VA_ARGS__)
 
-#define s_warning(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, 0 \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+#define s_warning(...) S_LOGFILTER(G_LOG_LEVEL_WARNING, 0, __VA_ARGS__)
+#define s_message(...) S_LOGFILTER(G_LOG_LEVEL_MESSAGE, 0, __VA_ARGS__)
+#define s_info(...)    S_LOGFILTER(G_LOG_LEVEL_INFO,    0, __VA_ARGS__)
+#define s_debug(...)   S_LOGFILTER(G_LOG_LEVEL_DEBUG,   0, __VA_ARGS__)
 
-#define s_message(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, 0 \
-	}; \
-	logfilter_log(G_LOG_LEVEL_MESSAGE, &logdata_, __VA_ARGS__); \
-} G_STMT_END
-
-#define s_info(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, 0 \
-	}; \
-	logfilter_log(G_LOG_LEVEL_INFO, &logdata_, __VA_ARGS__); \
-} G_STMT_END
-
-#define s_debug(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, 0 \
-	}; \
-	logfilter_log(G_LOG_LEVEL_DEBUG, &logdata_, __VA_ARGS__); \
-} G_STMT_END
-
-#define s_minilog(flags, ...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG \
-	}; \
-	logfilter_log((flags), &logdata_, __VA_ARGS__); \
-} G_STMT_END
+#define s_minilog(level, ...) \
+	S_LOGFILTER((level), LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_minicarp(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP | LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, LF_USR_CARP | LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_minicarp_once(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP | LF_USR_ONCE | LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, \
+		LF_USR_CARP | LF_USR_ONCE | LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_minicrit(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_CARP | LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_CRITICAL, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_CRITICAL, LF_USR_CARP | LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_miniwarn(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_minimsg(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_MESSAGE, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_MESSAGE, LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_miniinfo(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_INFO, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_INFO, LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_minidbg(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_DEBUG, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_DEBUG, LF_USR_MINILOG, __VA_ARGS__)
 
 #define s_rawcrit(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, \
-		LF_USR_CARP | LF_USR_MINILOG | LF_USR_RAWLOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_CRITICAL, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_CRITICAL, \
+		LF_USR_CARP | LF_USR_MINILOG | LF_USR_RAWLOG, __VA_ARGS__)
 
 #define s_rawwarn(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG | LF_USR_RAWLOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_WARNING, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_WARNING, LF_USR_MINILOG | LF_USR_RAWLOG, __VA_ARGS__)
 
 #define s_rawmsg(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG | LF_USR_RAWLOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_MESSAGE, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_MESSAGE, LF_USR_MINILOG | LF_USR_RAWLOG, __VA_ARGS__)
 
 #define s_rawinfo(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG | LF_USR_RAWLOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_INFO, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_INFO, LF_USR_MINILOG | LF_USR_RAWLOG, __VA_ARGS__)
 
 #define s_rawdebug(...) \
-G_STMT_START { \
-	static const logfilter_data_t logdata_ = { \
-		_WHERE_, G_STRFUNC, __LINE__, LF_USR_MINILOG | LF_USR_RAWLOG \
-	}; \
-	logfilter_log(G_LOG_LEVEL_DEBUG, &logdata_, __VA_ARGS__); \
-} G_STMT_END
+	S_LOGFILTER(G_LOG_LEVEL_DEBUG, LF_USR_MINILOG | LF_USR_RAWLOG, __VA_ARGS__)
 
 #else	/* !LOGFILTER_SUPPORTED */
 void s_carp(const char *format, ...) G_PRINTF(1, 2);
