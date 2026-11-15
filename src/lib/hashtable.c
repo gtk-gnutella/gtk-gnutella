@@ -1693,6 +1693,56 @@ hash_table_new_fixed(void *arena, size_t len)
 	return hash_table_new_full_fixed(NULL, NULL, arena, len);
 }
 
+
+/**
+ * Compute the minimum arena size needed for a fixed hash table capable
+ * of holding at least the specified number of items.
+ *
+ * The returned size includes the hash table object, the bins, the
+ * alignment padding and the hash item array.
+ *
+ * @param capacity  minimum number of items to support
+ *
+ * @return required arena size, or 0 if it cannot be represented.
+ */
+size_t
+hash_table_fixed_arena_size(size_t capacity)
+{
+	hash_table_t ht;
+	size_t bytes_per_bin;
+	size_t max_bins;
+
+	/*
+	 * Each bin has a pointer and HASH_ITEMS_PER_BIN item slots.
+	 * Reserve enough space for the hash table object and worst-case
+	 * alignment padding before computing the maximum safe bin count.
+	 */
+	bytes_per_bin = sizeof ht.bins[0] +
+		HASH_ITEMS_PER_BIN * sizeof ht.items[0];
+
+	max_bins = (SIZE_MAX - sizeof ht - (MEM_ALIGNBYTES - 1)) /
+		bytes_per_bin;
+
+	/*
+	 * Fixed hash tables always use a power-of-two number of bins.
+	 */
+	ht.num_bins = HASH_ITEMS_BINS;
+
+	for (;;) {
+		if (ht.num_bins > max_bins)
+			return 0;
+
+		ht.num_items = ht.num_bins * HASH_ITEMS_PER_BIN;
+
+		if (ht.num_items >= capacity)
+			break;
+
+		ht.num_bins <<= 1;
+	}
+
+	return sizeof ht + hash_bins_items_arena_size(&ht, NULL);
+}
+
 void
 hash_table_destroy_real(hash_table_t *ht)
 {

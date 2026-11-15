@@ -67,6 +67,7 @@ hash_table_t *hash_table_new_full_not_leaking(hash_fn_t hash, eq_fn_t eq);
 hash_table_t *hash_table_new_fixed(void *arena, size_t len);
 hash_table_t *hash_table_new_full_fixed(hash_fn_t hash, eq_fn_t eq,
 	void *arena, size_t len);
+size_t hash_table_fixed_arena_size(size_t capacity);
 
 #if defined(MALLOC_SOURCE) || defined(VMM_SOURCE) || defined(THREAD_SOURCE)
 /* These routines are reserved for the tracking malloc code and for threads */
