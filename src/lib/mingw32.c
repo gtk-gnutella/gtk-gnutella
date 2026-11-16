@@ -8889,22 +8889,9 @@ int
 mingw_backtrace(void **buffer, int size, size_t offset)
 {
 	CONTEXT c;
-	HANDLE thread;
-
-	thread = GetCurrentThread();
 
 	ZERO(&c);
-	c.ContextFlags = CONTEXT_FULL;
-
-	/*
-	 * We'd need RtlCaptureContext() but it's not avaialable through MinGW.
-	 *
-	 * Although MSDN says the context will be corrupted, we're not doing
-	 * context-switching here.  What's important is that the stack addresses
-	 * be filled, and experience shows they are properly filled in.
-	 */
-
-	GetThreadContext(thread, &c);
+	RtlCaptureContext(&c);
 
 	return mingw_stack_unwind(buffer, size, &c, offset);
 }

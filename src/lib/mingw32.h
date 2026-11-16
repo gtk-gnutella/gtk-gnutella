@@ -49,6 +49,9 @@
 #include <sys/stat.h>
 #include <glib.h>
 
+/* Missing declaration in MinGW32 headers */
+WINBASEAPI VOID WINAPI RtlCaptureContext(PCONTEXT ContextRecord);
+
 #include "signal.h"				/* For signal_handler_t */
 #include "compat_gettid.h"		/* For systid_t */
 
