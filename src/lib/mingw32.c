@@ -7252,12 +7252,6 @@ mingw_is_readable_ptr(const void *p, size_t len)
 }
 
 static inline bool
-valid_ptr(const void * const p)
-{
-	return mingw_is_readable_ptr(p, 1);
-}
-
-static inline bool
 valid_stack_ptr(const void * const p, const void *top)
 {
 	ulong v = pointer_to_ulong(p);
@@ -7765,6 +7759,112 @@ mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov)
 	g_assert_not_reached();
 }
 
+
+/*
+ * The pointer checks performed by the MinGW unwinder are heavily clustered:
+ * nearby instruction bytes, return addresses and stack words are repeatedly
+ * examined during one backtrace.  Cache the result of VirtualQuery() per page.
+ *
+ * This cache lives on mingw_stack_unwind()'s stack: it needs no allocation,
+ * locking, thread-local storage or global state, even when unwinding due to
+ * an exception.
+ */
+
+#define MINGW_READABLE_PAGES 32	/* Power of 2, small direct-mapped cache */
+
+struct mingw_readable_page {
+	ulong base;				/* Page-aligned address */
+	uint known:1;			/* We have queried this page */
+	uint readable:1;		/* Result of the query */
+};
+
+struct mingw_unwind_memory {
+	size_t pagesize;
+	ulong pagemask;
+	unsigned pageshift;
+	struct mingw_readable_page page[MINGW_READABLE_PAGES];
+	unsigned hits;
+	unsigned queries;
+};
+
+/*
+ * Check that the requested byte range is readable, potentially spanning
+ * pages with different protections.
+ *
+ * Only one VirtualQuery() call per *uncached page* is necessary.  Failed
+ * queries are cached too.  The cache is a snapshot, not a guarantee against
+ * concurrent VirtualFree()/VirtualProtect() calls.
+ *
+ * @param mem	the stack unwinding cache
+ * @param p		start of the region to test
+ * @param len	how many bytes starting at p do we want to be readable?
+ *
+ * @return TRUE if the [p, p+len-1] region is readable.
+ */
+static bool
+mingw_unwind_is_readable(struct mingw_unwind_memory *m,
+	const void *p, size_t len)
+{
+	ulong addr = pointer_to_ulong(p);
+	const ulong limit = 0xfffff000UL;
+
+	if (0 == len || addr <= 0x1000UL || addr >= limit || len > limit - addr)
+		return FALSE;
+
+	while (len != 0) {
+		ulong base = addr & ~m->pagemask;
+		unsigned index = (base >> m->pageshift) & (MINGW_READABLE_PAGES - 1);
+		struct mingw_readable_page *e = &m->page[index];
+		size_t available = m->pagesize - (addr & m->pagemask);
+
+		if (e->known && e->base == base) {
+			m->hits++;
+		} else {
+			MEMORY_BASIC_INFORMATION mbi;
+			DWORD protection;
+
+			e->known = TRUE;
+			e->base = base;
+			m->queries++;
+
+			if (
+				sizeof mbi ==
+					VirtualQuery(ulong_to_pointer(base), VARLEN(mbi)) &&
+				MEM_COMMIT == mbi.State &&
+				0 == (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+			) {
+				protection = mbi.Protect & 0xff;
+				switch (protection) {
+				case PAGE_READONLY:
+				case PAGE_READWRITE:
+				case PAGE_WRITECOPY:
+				case PAGE_EXECUTE_READ:
+				case PAGE_EXECUTE_READWRITE:
+				case PAGE_EXECUTE_WRITECOPY:
+					e->readable = TRUE;
+					break;
+				default:
+					e->readable = FALSE;
+					break;
+				}
+			} else {
+				e->readable = FALSE;
+			}
+		}
+
+		if (!e->readable)
+			return FALSE;
+
+		if (len <= available)
+			return TRUE;
+
+		addr += available;
+		len -= available;
+	}
+
+	return TRUE;
+}
+
 /**
  * Scan forward looking for one of the SUB instructions that can substract
  * a value from the ESP register.
@@ -7779,6 +7879,7 @@ mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov)
  * @param at_start	known to be at the starting point of the routine
  * @param has_frame	set to TRUE if we saw a frame linking at the beginning
  * @param savings	indicates leading register savings done by the routine
+ * @param mem		our unwind-local valid-memory cache
  *
  * @return pointer to the start of the SUB instruction, NULL if we can't
  * find it, meaning the starting point was probably not the start of
@@ -7786,7 +7887,7 @@ mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov)
  */
 static const void *
 mingw_find_esp_subtract(const void *start, const void *max, bool at_start,
-	bool *has_frame, size_t *savings)
+	bool *has_frame, size_t *savings, struct mingw_unwind_memory *mem)
 {
 	const void *maxscan;
 	const uint8 *p = start;
@@ -7814,7 +7915,7 @@ mingw_find_esp_subtract(const void *start, const void *max, bool at_start,
 		uint8 op;
 		unsigned fill = 0;
 
-		if (!valid_ptr(p))
+		if (!mingw_unwind_is_readable(mem, p, 1))
 			BACKTRACE_RETURN("%p", NULL);
 
 		switch ((op = *p)) {
@@ -7998,7 +8099,8 @@ mingw_find_esp_subtract(const void *start, const void *max, bool at_start,
 	BACKTRACE_RETURN("%p", NULL);
 }
 
-static int mingw_inspect_stack(const void *sp, int words, const void *start);
+static int mingw_inspect_stack(const void *sp, int words, const void *start,
+	struct mingw_unwind_memory *mem);
 
 /**
  * Parse beginning of routine to know how many registers are saved, whether
@@ -8011,12 +8113,14 @@ static int mingw_inspect_stack(const void *sp, int words, const void *start);
  * @param has_frame		set to TRUE if we saw a frame linking at the beginning
  * @param savings		indicates leading register savings done by the routine
  * @param offset		computed stack offsetting
+ * @param mem			our unwind-local valid-memory cache
  *
  * @return TRUE if ``pc'' pointed to a recognized function prologue.
  */
 static bool
 mingw_analyze_prologue(const void *pc, const void *max, const void *sp,
-	bool at_start, bool *has_frame, size_t *savings, unsigned *offset)
+	bool at_start, bool *has_frame, size_t *savings, unsigned *offset,
+	struct mingw_unwind_memory *mem)
 {
 	const uint8 *sub;
 	int32 subvalue;
@@ -8030,7 +8134,7 @@ mingw_analyze_prologue(const void *pc, const void *max, const void *sp,
 	if (ptr_cmp(pc, max) >= 0)
 		BACKTRACE_RETURN("%d", FALSE);
 
-	sub = mingw_find_esp_subtract(pc, max, at_start, has_frame, savings);
+	sub = mingw_find_esp_subtract(pc, max, at_start, has_frame, savings, mem);
 
 	if (MINGW_EMPTY_STACKFRAME == sub) {
 		BACKTRACE_DEBUG(BACK_F_PROLOGUE,
@@ -8110,7 +8214,7 @@ mingw_analyze_prologue(const void *pc, const void *max, const void *sp,
 		G_STRFUNC, *has_frame ? "has" : "no");
 
 	{
-		int calloff = mingw_inspect_stack(sp, MINGW_SP_INSPECT, pc);
+		int calloff = mingw_inspect_stack(sp, MINGW_SP_INSPECT, pc, mem);
 
 		if (calloff == INT_MAX) {
 			BACKTRACE_DEBUG(BACK_F_PROLOGUE | BACK_F_PC,
@@ -8160,11 +8264,13 @@ check_offset:
  *
  * @param pc		supposed returned address
  * @param target	call target, if we can determine it (otherwise set to NULL)
+ * @param mem		our unwind-local valid-memory cache
  *
  * @return TRUE if we found a call instruction, with `target' set if possible.
  */
 static bool
-mingw_has_call_before(const void *pc, void **target)
+mingw_has_call_before(const void *pc, void **target,
+	struct mingw_unwind_memory *mem)
 {
 	const uint8 *p;
 
@@ -8173,7 +8279,7 @@ mingw_has_call_before(const void *pc, void **target)
 	if (target != NULL)
 		*target = NULL;		/* Assume we can't determine target */
 
-	if (!valid_ptr(pc))
+	if (!mingw_unwind_is_readable(mem, pc, 1))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	/*
@@ -8183,7 +8289,7 @@ mingw_has_call_before(const void *pc, void **target)
 	 */
 
 	p = const_ptr_add_offset(pc, -2);
-	if (!valid_ptr(p))
+	if (!mingw_unwind_is_readable(mem, p, 2))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	if (OPCODE_CALL_IND == peek_u8(p)) {
@@ -8211,7 +8317,7 @@ mingw_has_call_before(const void *pc, void **target)
 	 */
 
 	p--;
-	if (!valid_ptr(p))
+	if (!mingw_unwind_is_readable(mem, p, 3))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	if (OPCODE_CALL_IND == peek_u8(p)) {
@@ -8235,7 +8341,7 @@ mingw_has_call_before(const void *pc, void **target)
 	 */
 
 	p--;
-	if (!valid_ptr(p))
+	if (!mingw_unwind_is_readable(mem, p, 2))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	if (OPCODE_CALL_IND == peek_u8(p)) {
@@ -8254,7 +8360,7 @@ mingw_has_call_before(const void *pc, void **target)
 	 */
 
 	p--;
-	if (!valid_ptr(p))
+	if (!mingw_unwind_is_readable(mem, p, 5))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	if (OPCODE_CALL_NEAR == peek_u8(p)) {
@@ -8274,7 +8380,7 @@ mingw_has_call_before(const void *pc, void **target)
 	 */
 
 	p--;
-	if (!valid_ptr(p))
+	if (!mingw_unwind_is_readable(mem, p, 6))
 		BACKTRACE_RETURN("%d", FALSE);
 
 	if (OPCODE_CALL_IND == peek_u8(p)) {
@@ -8287,7 +8393,10 @@ mingw_has_call_before(const void *pc, void **target)
 			BACKTRACE_DEBUG(BACK_F_PC,
 				"indirect far call found at -6 in %p", loc);
 			/* Only dereference if aligned and readable */
-			if (0 == (pointer_to_ulong(loc) & 0x3) && valid_ptr(loc)) {
+			if (
+				0 == (pointer_to_ulong(loc) & 0x3) &&
+				mingw_unwind_is_readable(mem, PTRLEN(loc))
+			) {
 				void *dest = ulong_to_pointer(*loc);
 				if (target != NULL)
 					*target = dest;
@@ -8314,11 +8423,13 @@ mingw_has_call_before(const void *pc, void **target)
  * @param sp		the stack pointer
  * @param words		how many words to scan around sp
  * @param start		known routine start
+ * @param mem		our unwind-local valid-memory cache
  *
  * @return the best offset that yields a call, INT_MAX if no call found.
  */
 static int
-mingw_inspect_stack(const void *sp, int words, const void *start)
+mingw_inspect_stack(const void *sp, int words, const void *start,
+	struct mingw_unwind_memory *mem)
 {
 	int i;
 	int match = INT_MAX;
@@ -8341,10 +8452,10 @@ mingw_inspect_stack(const void *sp, int words, const void *start)
 
 		p = const_ptr_add_offset(sp, off * sizeof(int32));
 
-		if (valid_ptr(p)) {
+		if (mingw_unwind_is_readable(mem, p, sizeof(int32))) {
 			void *target;
 			const void *v = ulong_to_pointer(peek_le32(p));
-			bool has_call = mingw_has_call_before(v, &target);
+			bool has_call = mingw_has_call_before(v, &target, mem);
 			if (has_call && target != NULL) {
 				BACKTRACE_DEBUG(BACK_F_PC,
 					"SP[%d] = %p (%s) has CALL to %p (our %sstart is %p)",
@@ -8385,13 +8496,14 @@ mingw_inspect_stack(const void *sp, int words, const void *start)
  * @param next_pc		where next PC is written
  * @param next_sp		where next SP is written
  * @param next_sf		where next SF is written, NULL if none seen
+ * @param mem			our unwind-local valid-memory cache
  *
  * @return TRUE if we were able to recognize the start of the routine and
  * compute the proper stack offset, FALSE otherwise.
  */
 static bool
 mingw_get_return_address(const void **next_pc, const void **next_sp,
-	const void **next_sf)
+	const void **next_sf, struct mingw_unwind_memory *mem)
 {
 	const void *pc = *next_pc;
 	const void *sp = *next_sp;
@@ -8415,13 +8527,14 @@ mingw_get_return_address(const void **next_pc, const void **next_sp,
 
 	p = stacktrace_routine_start(pc - 1);
 
-	if (p != NULL && valid_ptr(p)) {
+	if (p != NULL && mingw_unwind_is_readable(mem, p, 1)) {
 		BACKTRACE_DEBUG(BACK_F_NAME | BACK_F_RA,
 			"%s: known routine start for pc=%p is %p (%s)",
 			G_STRFUNC, pc, p, mingw_routine_name(p));
 
 		if (
-			mingw_analyze_prologue(p, pc, sp, TRUE, &has_frame, &savings, &offset)
+			mingw_analyze_prologue(p, pc, sp, TRUE, &has_frame, &savings,
+				&offset, mem)
 		) {
 			start = p;
 			goto found_offset;
@@ -8452,7 +8565,7 @@ mingw_get_return_address(const void **next_pc, const void **next_sp,
 		uint8 op, pop;
 		const uint8 *next = p;
 
-		if (!valid_ptr(p) || !valid_ptr(p - 1))
+		if (!mingw_unwind_is_readable(mem, p - 1, 2))
 			BACKTRACE_RETURN("%d", FALSE);
 
 		/*
@@ -8555,7 +8668,7 @@ mingw_get_return_address(const void **next_pc, const void **next_sp,
 
 		if (
 			mingw_analyze_prologue(next, pc, sp, FALSE,
-				&has_frame, &savings, &offset)
+				&has_frame, &savings, &offset, mem)
 		) {
 			start = next;
 			goto found_offset;
@@ -8611,7 +8724,7 @@ found_offset:
 	 */
 
 	{
-		int calloff = mingw_inspect_stack(sp, MINGW_SP_INSPECT, start);
+		int calloff = mingw_inspect_stack(sp, MINGW_SP_INSPECT, start, mem);
 
 		if (INT_MAX != calloff && 0 != calloff) {
 			int off = calloff * sizeof(int32);
@@ -8627,7 +8740,7 @@ found_offset:
 		g_assert(savings >= 1);
 		sf = const_ptr_add_offset(sp, -4);
 
-		if (!valid_ptr(sf)) {
+		if (!mingw_unwind_is_readable(mem, PTRLEN(sf))) {
 			BACKTRACE_DEBUG(BACK_F_RA,
 				"%s: invalid stack frame location %p", G_STRFUNC, sf);
 			*next_sf = NULL;
@@ -8653,7 +8766,7 @@ next_pc:
 	if (NULL == *next_sf)
 		has_frame = FALSE;
 
-	if (!valid_ptr(sp)) {
+	if (!mingw_unwind_is_readable(mem, PTRLEN(sp))) {
 		BACKTRACE_DEBUG(BACK_F_PC | BACK_F_RA,
 			"%s: invalid SP %p (bad pointer)", G_STRFUNC, sp);
 		BACKTRACE_RETURN("%d", FALSE);
@@ -8661,14 +8774,14 @@ next_pc:
 
 	*next_pc = ulong_to_pointer(peek_le32(sp));	/* Pushed return address */
 
-	if (!valid_ptr(*next_pc)) {
+	if (!mingw_unwind_is_readable(mem, *next_pc, 1)) {
 		BACKTRACE_DEBUG(BACK_F_PC | BACK_F_RA,
 			"%s: invalid PC %p on stack (not a valid pointer)",
 			G_STRFUNC, *next_pc);
 		BACKTRACE_RETURN("%d", FALSE);
 	}
 
-	if (!mingw_has_call_before(*next_pc, NULL)) {
+	if (!mingw_has_call_before(*next_pc, NULL, mem)) {
 		BACKTRACE_DEBUG(BACK_F_PC | BACK_F_RA,
 			"%s: invalid SP %p: no CALL before SP[0] = %p",
 			G_STRFUNC, sp, *next_pc);
@@ -8711,8 +8824,15 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 	int i = 0;
 	const struct stackframe *sf;
 	const void *sp, *pc, *top, *prev_sp;
+	struct mingw_unwind_memory mem;
 
 	BACKTRACE_ENTRY;
+
+	ZERO(&mem);
+	mem.pagesize = mingw_getpagesize();
+	mem.pagemask = mem.pagesize - 1;
+	while ((1UL << mem.pageshift) < mem.pagesize)
+		mem.pageshift++;
 
 	/*
 	 * We used to rely on StackWalk() here, but we no longer do because
@@ -8786,7 +8906,7 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 		BACKTRACE_DEBUG(BACK_F_DRIVER,
 			"%s: i=%d, sp=%p, sf=%p, pc=%p", G_STRFUNC, i, sp, sf, pc);
 
-		if (!valid_ptr(pc)) {
+		if (!mingw_unwind_is_readable(&mem, pc, 1)) {
 			BACKTRACE_DEBUG(BACK_F_DRIVER, "%s: invalid PC, stop!", G_STRFUNC);
 			break;
 		}
@@ -8806,13 +8926,13 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 			sf = NULL;
 		}
 
-		if (!mingw_get_return_address(&pc, &sp, &next)) {
+		if (!mingw_get_return_address(&pc, &sp, &next, &mem)) {
 			if (sf != NULL) {
 				BACKTRACE_DEBUG(BACK_F_DRIVER,
 					"%s: trying to follow sf=%p", G_STRFUNC, sf);
 
 				next = sf->next;
-				if (!valid_ptr(sf->ret)) {
+				if (!mingw_unwind_is_readable(&mem, sf->ret, 1)) {
 					BACKTRACE_DEBUG(BACK_F_DRIVER,
 						"%s: invalid PC=%p in frame", G_STRFUNC, sf->ret);
 					break;
@@ -8832,7 +8952,7 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 					BACKTRACE_DEBUG(BACK_F_DRIVER | BACK_F_PC,
 						"%s: candidate PC=%p", G_STRFUNC, pc);
 
-					if (!mingw_has_call_before(pc, &target)) {
+					if (!mingw_has_call_before(pc, &target, &mem)) {
 						BACKTRACE_DEBUG(BACK_F_DRIVER | BACK_F_PC,
 							"%s: WARNING: no CALL found before PC=%p",
 							G_STRFUNC, pc);
