@@ -10022,7 +10022,14 @@ thread_launch(struct thread_element *te,
 	pthread_attr_init(&attr);
 
 	if (stack != 0) {
-		stacksize = MAX((size_t) PTHREAD_STACK_MIN, stack);
+		/* Avoid compiler warning when PTHREAD_STACK_MIN is 0 */
+		size_t minstack = PTHREAD_STACK_MIN;
+		if (0 == minstack)		/* On Windows, defined to 0 */
+			stacksize = stack;
+		else if (stack < minstack)
+			stacksize = minstack;
+		else
+			stacksize = stack;
 		stacksize = MAX(stacksize, (size_t) THREAD_STACK_MIN);
 	} else {
 		stacksize = MAX(THREAD_STACK_DFLT, PTHREAD_STACK_MIN);
