@@ -7190,11 +7190,71 @@ mingw_activate_backtrace_debug(void)
 	mingw_backtrace_flags = MINGW_BACKTRACE_FLAGS;
 }
 
+/**
+ * Is the current VM mapping allowing a memory read?
+ *
+ * @param p		start of the region to test
+ * @param len	how many bytes starting at p do we want to be readable?
+ *
+ * @return TRUE if the [p, p+len-1] region is readable.
+ */
+static bool
+mingw_is_readable_ptr(const void *p, size_t len)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t addr, base;
+    size_t offset;
+    DWORD prot;
+
+    if (NULL == p || 0 == len)
+        return FALSE;
+
+    if (sizeof mbi != VirtualQuery(p, &mbi, sizeof mbi))
+        return FALSE;
+
+    if (MEM_COMMIT != mbi.State)
+        return FALSE;
+
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+        return FALSE;
+
+    /*
+     * Ignore modifiers such as PAGE_NOCACHE.
+     */
+    prot = mbi.Protect & 0xff;
+
+    switch (prot) {
+    case PAGE_READONLY:
+    case PAGE_READWRITE:
+    case PAGE_WRITECOPY:
+    case PAGE_EXECUTE_READ:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        break;
+    default:
+        return FALSE;
+    }
+
+    /*
+     * Make sure the entire read fits within the region whose
+     * accessibility was verified.
+     */
+    addr = (uintptr_t) p;
+    base = (uintptr_t) mbi.BaseAddress;
+
+    if (addr < base)
+        return FALSE;
+
+    offset = addr - base;
+
+    return offset < mbi.RegionSize &&
+        len <= mbi.RegionSize - offset;
+}
+
 static inline bool
 valid_ptr(const void * const p)
 {
-	ulong v = pointer_to_ulong(p);
-	return v > 0x1000 && v < 0xfffff000 && mem_is_valid_ptr_noinit(p);
+	return mingw_is_readable_ptr(p, 1);
 }
 
 static inline bool
@@ -9160,7 +9220,10 @@ mingw_exception_log(int stid, uint code,
 	 */
 
 	if (NULL == name && NULL == file) {
-		if (valid_stack_ptr(sf, sf) && valid_ptr(sf->ret)) {
+		if (
+			valid_stack_ptr(sf, sf) &&
+			mingw_is_readable_ptr(PTRLEN(sf->ret))
+		) {
 			caller_pc = sf->ret;
 
 			/*
