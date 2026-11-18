@@ -4893,9 +4893,11 @@ mingw_vmm_commit(void *p, size_t size)
 		return NULL;
 
 	/* Common case: the entire hint lies in one owned, reserved region. */
-	if (VirtualQuery(p, VARLEN(mbi)) != 0 &&
+	if (
+		VirtualQuery(p, VARLEN(mbi)) != 0 &&
 		mbi.State == MEM_RESERVE && mbi.RegionSize >= size &&
-		mingw_vmm_owned_base(mbi.AllocationBase)) {
+		mingw_vmm_owned_base(mbi.AllocationBase)
+	) {
 		return VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE);
 	}
 
@@ -4904,8 +4906,10 @@ mingw_vmm_commit(void *p, size_t size)
 		if (0 == VirtualQuery((void *) at, VARLEN(mbi)))
 			return NULL;
 		until = (uintptr_t) mbi.BaseAddress + mbi.RegionSize;
-		if (until <= at || mbi.State != MEM_RESERVE ||
-			!mingw_vmm_owned_base(mbi.AllocationBase))
+		if (
+			until <= at || mbi.State != MEM_RESERVE ||
+			!mingw_vmm_owned_base(mbi.AllocationBase)
+		)
 			return NULL;
 		until = MIN(until, end);
 	}
@@ -4917,8 +4921,7 @@ mingw_vmm_commit(void *p, size_t size)
 		if (0 == VirtualQuery((void *) at, VARLEN(mbi)))
 			break;
 		until = MIN((uintptr_t) mbi.BaseAddress + mbi.RegionSize, end);
-		q = VirtualAlloc((void *) at, until - at,
-			MEM_COMMIT, PAGE_READWRITE);
+		q = VirtualAlloc((void *) at, until - at, MEM_COMMIT, PAGE_READWRITE);
 		if (NULL == q)
 			break;
 	}
@@ -4930,11 +4933,15 @@ mingw_vmm_commit(void *p, size_t size)
 	for (until = start; until < at; ) {
 		uintptr_t next;
 
-		if (0 == VirtualQuery((void *) until, VARLEN(mbi)))
-			s_error("%s(): VirtualQuery() failed during commit rollback", G_STRFUNC);
+		if (0 == VirtualQuery((void *) until, VARLEN(mbi))) {
+			s_error("%s(): VirtualQuery() failed during commit rollback",
+				G_STRFUNC);
+		}
 		next = MIN((uintptr_t) mbi.BaseAddress + mbi.RegionSize, at);
-		if (next <= until ||
-			!VirtualFree((void *) until, next - until, MEM_DECOMMIT))
+		if (
+			next <= until ||
+			!VirtualFree((void *) until, next - until, MEM_DECOMMIT)
+		)
 			s_error("%s(): cannot undo a partial Windows VM commit", G_STRFUNC);
 		until = next;
 	}
@@ -5015,9 +5022,10 @@ mingw_vmm_commit_arena(size_t size)
 
 	p = mingw_vmm_commit_hole(mingw_vmm.reserved, mingw_vmm.size,
 		size, cursor, end);
-	if (NULL == p)
+	if (NULL == p) {
 		p = mingw_vmm_commit_hole(mingw_vmm.reserved, mingw_vmm.size,
 			size, arena, cursor);
+	}
 	if (p != NULL) {
 		uintptr_t after = (uintptr_t) p + size;
 		mingw_vmm.base = (void *) (after == end ? arena : after);
@@ -5058,8 +5066,7 @@ mingw_valloc(void *hint, size_t size)
 	 * freed and need not be tracked in the ordinary VMM map.
 	 */
 	if G_UNLIKELY(vmm_is_crashing()) {
-		p = VirtualAlloc(NULL, size,
-			MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		if (p != NULL)
 			return p;
 		errno = ENOMEM;
@@ -5067,8 +5074,10 @@ mingw_valloc(void *hint, size_t size)
 	}
 
 	spinlock(&mingw_vmm_slk);
+
 	if (NULL == mingw_vmm.reserved)
 		mingw_vmm_init();
+
 	/* The VMM allocates whole pages; rounding here could overlap pages. */
 	g_assert(0 == size % mingw_vmm.page_size);
 
@@ -5078,11 +5087,16 @@ mingw_valloc(void *hint, size_t size)
 
 		/* Outside our reservations: try a new EXACT reservation only when
 		 * aligned to the OS allocation granularity. */
-		if (NULL == p &&
-			0 == ((uintptr_t) hint % mingw_vmm.granularity)) {
+		if (
+			NULL == p &&
+			0 == ((uintptr_t) hint % mingw_vmm.granularity)
+		) {
 			MEMORY_BASIC_INFORMATION mbi;
-			if (VirtualQuery(hint, VARLEN(mbi)) != 0 &&
-				mbi.State == MEM_FREE && mbi.RegionSize >= size) {
+
+			if (
+				VirtualQuery(hint, VARLEN(mbi)) != 0 &&
+				mbi.State == MEM_FREE && mbi.RegionSize >= size
+			) {
 				p = mingw_vmm_reserve_new(hint, size);
 				external = p != NULL;
 			}
@@ -5101,6 +5115,7 @@ mingw_valloc(void *hint, size_t size)
 
 	if (p != NULL)
 		mingw_vmm.allocated += size;
+
 	spinunlock(&mingw_vmm_slk);
 
 	if (NULL == p) {
@@ -5148,8 +5163,10 @@ mingw_vfree_fragment(void *addr, size_t size)
 			error = GetLastError();
 			break;
 		}
-		if (mbi.State != MEM_COMMIT ||
-			!mingw_vmm_owned_base(mbi.AllocationBase)) {
+		if (
+			mbi.State != MEM_COMMIT ||
+			!mingw_vmm_owned_base(mbi.AllocationBase)
+		) {
 			error = ERROR_INVALID_ADDRESS;
 			break;
 		}
