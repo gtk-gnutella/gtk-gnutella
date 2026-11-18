@@ -6557,7 +6557,7 @@ mingw_gettimeofday(struct timeval *tv, void *tz)
  * Retrieve the time of the specified clock.
  *
  * @note
- * Only the CLOCK_REALTIME clock is supported.
+ * Only the CLOCK_REALTIME and CLOCK_MONOTONIC clocks are supported.
  *
  * @param clock_id		the ID of the clock to fetch
  * @param tp			where the clock time should be written to
@@ -6573,7 +6573,9 @@ mingw_clock_gettime(int clock_id, struct timespec *tp)
 	static LARGE_INTEGER freq;
 	static tm_nano_t origin;
 
-	if G_UNLIKELY(clock_id != CLOCK_REALTIME) {
+	STATIC_ASSERT(CLOCK_REALTIME != CLOCK_MONOTONIC);
+
+	if G_UNLIKELY(clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -6601,14 +6603,24 @@ mingw_clock_gettime(int clock_id, struct timespec *tp)
 		errno = EINVAL;
 		return -1;
 	} else {
-		uint64 nanoseconds;		/* Elapsed nanoseconds since start */
+		uint64 ticks      = (uint64) (t.QuadPart - start.QuadPart);
+		uint64 frequency  = (uint64) freq.QuadPart;
+		uint64 remainder  = ticks % frequency;
 		tm_nano_t result;
 
-		t.QuadPart -= start.QuadPart;
-		nanoseconds = t.QuadPart * (uint64) TM_BILLION / freq.QuadPart;
-		result.tv_sec  = nanoseconds / TM_BILLION;
-		result.tv_nsec = nanoseconds % TM_BILLION;
-		tm_precise_add(&result, &origin);
+		/*
+		 * Convert elapsed ticks into seconds and nanoseconds.
+		 *
+		 * Divide first to avoid overflowing a 64-bit integer
+		 * when computing the nanosecond portion.
+		 */
+
+		result.tv_sec  = ticks / frequency;
+		result.tv_nsec = (remainder * (uint64) TM_BILLION) / frequency;
+
+		if (clock_id == CLOCK_REALTIME)
+			tm_precise_add(&result, &origin);
+
 		tm_nano_to_timespec(tp, &result);
 	}
 
