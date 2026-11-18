@@ -504,15 +504,22 @@ int mingw_nanosleep(const struct timespec *req, struct timespec *rem);
 /* waitpid() supported options */
 #define WNOHANG		(1U << 0)	/* don't wait */
 
-/* status queries -- Windows does not support signals nor core dumps */
-#define WIFEXITED(s)		TRUE		/* can't know termination was forced */
+/*
+ * status queries -- Windows does not support signals nor core dumps.
+ *
+ * The weird "TRUE || (s)" or "(s) * 0" expressions are to be able to force
+ * the compiler to treat "s" as being a used variable, even though the
+ * result is forced.
+ * 	--RAM, 2026-11-18
+ */
+#define WIFEXITED(s)		(TRUE || (s)) /* can't know termination was forced */
 #define WEXITSTATUS(s)		(s)
-#define WIFSIGNALED(s)		FALSE
-#define WTERMSIG(s)			0
-#define WCOREDUMP(s)		FALSE
-#define WIFSTOPPED(s)		FALSE
-#define WIFCONTINUED(s)		FALSE
-#define WSTOPSIG(s)			0
+#define WIFSIGNALED(s)		((s) && FALSE)
+#define WTERMSIG(s)			((s) * 0)
+#define WCOREDUMP(s)		(FALSE && (s))
+#define WIFSTOPPED(s)		(FALSE && (s))
+#define WIFCONTINUED(s)		(FALSE && (s))
+#define WSTOPSIG(s)			((s) * 0)
 
 pid_t mingw_wait(int *status);
 pid_t mingw_waitpid(pid_t pid, int *status, int options);
