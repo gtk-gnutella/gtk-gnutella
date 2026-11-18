@@ -164,9 +164,16 @@ tm_precise_time(tm_nano_t *tn)
 #ifdef HAS_CLOCK_GETTIME
 	struct timespec tp;
 
-	if (-1 == clock_gettime(CLOCK_REALTIME, &tp))
+	if (-1 == clock_gettime(CLOCK_REALTIME, &tp)) {
+		static bool warned;
+
+		if (!warned) {
+			s_carp("%s(): clock_gettime(CLOCK_REALTIME) failed: %m", G_STRFUNC);
+			warned = TRUE;
+		}
+
 		tm_precise_fallback(tn);
-	else
+	} else
 		timespec_to_tm_nano(tn, &tp);
 #else
 	tm_precise_fallback(tn);
