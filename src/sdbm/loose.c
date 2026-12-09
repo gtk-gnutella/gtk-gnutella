@@ -387,6 +387,52 @@ restart:
 }
 
 /**
+ * Compute current end of the database, accounting for possibly cached
+ * pages that have not yet been flushed to disk..
+ */
+static fileoffset_t
+loose_pagtail(const DBM *db)
+{
+	fileoffset_t pagtail, lrutail;
+
+	assert_sdbm_locked(db);
+
+	pagtail = lseek(db->pagf, 0L, SEEK_END);
+	lrutail = lru_tail_offset(db);
+
+	if (lrutail > pagtail)
+		pagtail = lrutail - 1;		/* This is the true current DB end */
+
+	return pagtail;
+}
+
+/**
+ * Check whether the offset of the page number is before the end of the DB.
+ */
+static bool
+loose_is_before_end(const DBM *db, long b, fileoffset_t *pagtail)
+{
+	fileoffset_t off = OFF_PAG(b);
+
+	/*
+	 * Re-update pagtail in case it changed (increased) since last time.
+	 *
+	 * Indeed, whilst iterating, ww may relinquish the lock on the database
+	 * and it can grow on data updated (the size of the .pag file can never
+	 * shrink during regular operations).
+	 *
+	 * Therefore we only need to recompute the given pagtail (as a side effect)
+	 * when the offset of the page is already beyond the cuf-off value we had
+	 * previously determined.
+	 */
+
+	if (off <= *pagtail)
+		return TRUE;
+
+	return off <= (*pagtail = loose_pagtail(db));	/* Updates pagtail */
+}
+
+/**
  * Perform loose iteration on the whole database, applying the callback
  * and optionally removing items when given a deleting callback.
  *
@@ -412,7 +458,7 @@ static size_t
 loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 	struct sdbm_loose_stats *stats, const char *caller)
 {
-	fileoffset_t pagtail, lrutail;
+	fileoffset_t pagtail;
 	long b;
 	size_t n = 0;
 	struct loose_vars v;
@@ -455,26 +501,13 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 	sdbm_synchronize(db);
 
 	/*
-	 * Find out the true database end, accounting for possibly cached pages
-	 * that have not yet been flushed to disk.
-	 */
-
-	pagtail = lseek(db->pagf, 0L, SEEK_END);
-	lrutail = lru_tail_offset(db);
-
-	if (lrutail > pagtail)
-		pagtail = lrutail - 1;		/* This is the true current DB end */
-
-	if (pagtail < 0)
-		goto done;
-
-	/*
 	 * Start at page 0, skipping any page we can't read.
 	 */
 
 	tm_now_exact(&last_check);
+	pagtail = loose_pagtail(db);
 
-	for (b = 0; OFF_PAG(b) <= pagtail; b++) {
+	for (b = 0; loose_is_before_end(db, b, &pagtail); b++) {
 		ulong mstamp;
 		const char *pag = lru_wire(db, b, &mstamp);
 
@@ -566,7 +599,6 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 		}
 	}
 
-done:
 	sdbm_unsynchronize(db);
 
 	hset_free_null(&v.seen);
