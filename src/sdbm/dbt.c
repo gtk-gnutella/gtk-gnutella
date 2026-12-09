@@ -131,7 +131,7 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 			name, writeable ? "writing" : "reading");
 	}
 	if (thread_safe)
-		sdbm_thread_safe(db);
+		sdbm_thread_safe(db, TRUE);
 	if (cache != 0) {
 		if (-1 == sdbm_set_cache(db, cache)) {
 			oops("error configuring LRU cache for \"%s\"", name);

@@ -107,7 +107,7 @@ size_t sdbm_foreach_remove(DBM *db, int flags, sdbm_cbr_t cb, void *arg);
 /*
  * only defined if compiled with THREADS set in "tune.h".
  */
-void sdbm_thread_safe(DBM *db);
+void sdbm_thread_safe(DBM *db, bool on);
 void sdbm_lock(DBM *db);
 void sdbm_unlock(DBM *db);
 bool sdbm_is_thread_safe(const DBM *db);

@@ -257,8 +257,14 @@ sdbm_free(DBM *db)
 {
 	sdbm_check(db);
 
+	if (atomic_int_get(&db->refcnt) > 1) {
+		s_error("%s(): sdbm \"%s\" still has %d references",
+			G_STRFUNC, sdbm_name(db), db->refcnt);
+	}
+
 #ifdef THREADS
-	sdbm_returns_free_null(&db->returned);
+	if (db->lock != NULL)
+		sdbm_thread_safe(db, FALSE);
 #endif
 
 	db->magic = 0;
@@ -448,19 +454,49 @@ success:
 
 #ifdef THREADS
 /**
- * Mark newly created database as being thread-safe.
+ * Set database thread-safe status.
  *
- * This will make all external operations on the database thread-safe.
+ * @param db	the database for which we change the thread-safe status
+ * @param on	if TRUE, set thread-safe, otherwise turn it off
  */
 void
-sdbm_thread_safe(DBM *db)
+sdbm_thread_safe(DBM *db, bool on)
 {
 	sdbm_check(db);
-	g_assert(NULL == db->lock);
 
-	WALLOC0(db->lock);
-	qlock_recursive_init(db->lock);
-	XMALLOC0_ARRAY(db->returned, THREAD_MAX);
+	if (on) {
+		/* Turn thread-safe ON */
+		if (NULL != db->lock) {
+			s_carp("%s(): sdbm \"%s\" was already thread-safe!",
+				G_STRFUNC, sdbm_name(db));
+			return;
+		}
+		if (atomic_int_get(&db->refcnt) > 1) {
+			s_error("%s(): sdbm \"%s\" has %d references but isn't thread-safe",
+				G_STRFUNC, sdbm_name(db), db->refcnt);
+		}
+		WALLOC0(db->lock);
+		qlock_recursive_init(db->lock);
+		XMALLOC0_ARRAY(db->returned, THREAD_MAX);
+	} else {
+		/* Turn thread-safe OFF */
+		if (NULL == db->lock) {
+			s_carp("%s(): sdbm \"%s\" was not thread-safe!",
+				G_STRFUNC, sdbm_name(db));
+			return;
+		}
+		/* When we're coming from sdbm_close(), we're already locked */
+		if (!sdbm_is_locked(db))
+			sdbm_synchronize(db);
+		if (atomic_int_get(&db->refcnt) > 1) {
+			s_error("%s(): sdbm \"%s\" still has %d references",
+				G_STRFUNC, sdbm_name(db), db->refcnt);
+		}
+		sdbm_returns_free_null(&db->returned);
+		qlock_destroy(db->lock);
+		WFREE0(db->lock);
+		db->lock = NULL;
+	}
 }
 
 /**
@@ -967,13 +1003,8 @@ sdbm_close_internal(DBM *db, bool clearfiles, bool destroy)
 	HFREE_NULL(db->datname);
 #endif
 
-	if (destroy) {
-		if (db->lock != NULL) {
-			qlock_destroy(db->lock);
-			WFREE(db->lock);
-		}
+	if (destroy)
 		sdbm_free(db);
-	}
 }
 
 /**
