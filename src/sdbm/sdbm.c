@@ -596,11 +596,14 @@ sdbm_ref(const DBM *db)
 /**
  * Remove one reference to the database, closing it when there are no more
  * references left.  The pointer itself is nullified, regardless.
+ *
+ * @return TRUE when there was a non-NULL pointer and it was closed.
  */
-void
+bool
 sdbm_unref(DBM **db_ptr)
 {
 	DBM *db;
+	bool closed = FALSE;
 
 	g_assert(db_ptr != NULL);
 
@@ -608,11 +611,15 @@ sdbm_unref(DBM **db_ptr)
 		sdbm_check(db);
 		g_assert(db->refcnt > 0);
 
-		if (atomic_int_dec_is_zero(&db->refcnt))
+		if (atomic_int_dec_is_zero(&db->refcnt)) {
+			closed = TRUE;
 			sdbm_close(db);
+		}
 
 		*db_ptr = NULL;
 	}
+
+	return closed;
 }
 
 /**
