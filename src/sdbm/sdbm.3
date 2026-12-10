@@ -227,7 +227,21 @@ The
 and
 .I mode
 parameters are the same as for
-.BR open (2).
+.BR open (2),
+except that the SDBM-specific flag
+.B DBM_SYNC
+may also be supplied in
+.IR flags .
+It requests synchronization of critical writes to the storage device,
+using fdatasync() or its platform equivalent.
+By default these writes are not explicitly synchronized with the storage
+device, although they are still issued to the kernel as required.
+Omitting this flag improves performance at the expense of an increased risk
+of inconsistency following an operating system crash or power failure.
+.B DBM_SYNC
+is not equivalent to
+.B O_SYNC
+and does not guarantee transactional durability.
 .LP
 To free the resources occupied while a database handle is active, call
 .BR sdbm_close (\|).
@@ -426,6 +440,12 @@ the database asynchronously, from a separate thread by using
 .BR sdbm_rebuild_async (\|)
 instead: concurrent usage from other threads is possible during that
 asynchronous rebuild.
+The temporary database is rebuilt without
+.B DBM_SYNC
+and, unless volatile, all its open files are synchronized to the storage
+device before replacing the original files, regardless of the original
+.B DBM_SYNC
+setting.  That setting is restored on the rebuilt database.
 .SH ITERATING
 It is possible to use high-level iterators on the database to process all the
 items (key / value pairs) via a common routine.  That processing callback
@@ -620,12 +640,17 @@ can be called.  To mitigate that risk, the application can call
 .BR sdbm_sync (\|)
 on a regular basis (say every 5 seconds).  That call returns the amount of
 pages flushed if everything was OK, and -1 if an I/O error occurred during
-flushing.
+flushing.  This call flushes the library caches, but is not a full
+storage-device synchronization barrier for all the database files.
 .LP
 Even with deferred writes, there are important operations that are nonetheless
-flushed immediately to disk, when splitting a page for instance.  Otherwise,
-in the advent of a crash, the disk data could contain twice the same key / value
-pair.  However, if the database is recreated from scratch each time it is
+written immediately to the kernel, when splitting a page for instance.
+Without those immediate writes, a crash could leave two pages containing the
+same key / value pair.
+When
+.B DBM_SYNC
+is set, selected critical writes are also synchronized to the storage device.
+However, if the database is recreated from scratch each time it is
 opened, there is no need for this precaution, since disk consistency does not
 matter then.  The database is said to be
 .I volatile
@@ -633,10 +658,13 @@ and this behaviour can be turned on by calling
 .BR sdbm_set_volatile (\|)
 with a
 .B \s-1TRUE\s0
-argument.  In which case it also automatically enables delayed writes and
-the database files will be deleted when
+argument.  This also automatically enables delayed writes,
+clears
+.B DBM_SYNC
+(with a warning if it was set), and the database files will be deleted when
 .BR sdbm_close (\|)
-is called.
+is called.  Making the database non-volatile again does not restore
+.B DBM_SYNC .
 .LP
 To know how a database descriptor has been configured, one can call
 .BR sdbm_get_cache (\|)

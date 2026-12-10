@@ -56,6 +56,7 @@ static bool unlink_db;
 static bool all_keys;
 static bool large_keys, large_values, common_head_tail;
 static bool loose_delete;
+static bool sync_disk;
 static bool async_rebuild, async_rebuild_launched;
 static int async_thread = -1;
 
@@ -68,7 +69,7 @@ static void G_NORETURN
 usage(void)
 {
 	fprintf(stderr,
-		"Usage: %s [-abdeiklprstvwyABCDEKSTUVX] [-R seed] [-c pages]\n"
+		"Usage: %s [-abdeiklprstvwyABCDEFKSTUVX] [-R seed] [-c pages]\n"
 		"       dbname [count]\n"
 		"  -a : rebuild the database asynchronously whilst testing\n"
 		"  -b : rebuild the database\n"
@@ -91,6 +92,7 @@ usage(void)
 		"  -C : count database items\n"
 		"  -D : enable LRU cache write delay\n"
 		"  -E : empty existing database on write test\n"
+		"  -F : enable DBM_SYNC (synchronize critical writes to disk)\n"
 		"  -K : use large keys with common head/tail parts\n"
 		"  -R : seed for repeatable random key sequence\n"
 		"  -S : shrink database before testing\n"
@@ -124,6 +126,9 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 
 	if (WR_EMPTY == (wflags & (WR_EMPTY|WR_DELETING)))
 		flags |= O_TRUNC;
+
+	if (sync_disk)
+		flags |= DBM_SYNC;
 
 	db = sdbm_open(name, flags, 0777);
 	if (NULL == db) {
@@ -659,7 +664,7 @@ main(int argc, char **argv)
 	const char *name;
 	long count;
 	long cache = 0;
-	const char options[] = "aAbBc:CdDeEiklKprR:sStTUvVwxXy";
+	const char options[] = "aAbBc:CdDeEFiklKprR:sStTUvVwxXy";
 
 	progstart(argc, argv);
 
@@ -695,6 +700,9 @@ main(int argc, char **argv)
 			break;
 		case 'e':			/* exists test */
 			eflag++;
+			break;
+		case 'F':			/* synchronize critical writes to disk */
+			sync_disk++;
 			break;
 		case 'i':			/* iteration test */
 			iflag++;
@@ -771,7 +779,7 @@ main(int argc, char **argv)
 	}
 
 	if (1 == argc) {
-		DBM *db = sdbm_open(name, O_RDONLY, 0);
+		DBM *db = sdbm_open(name, O_RDONLY | (sync_disk ? DBM_SYNC : 0), 0);
 		if (NULL == db) {
 			printf("No count argument and can't open \"%s\": %s\n",
 				name, strerror(errno));
@@ -787,7 +795,7 @@ main(int argc, char **argv)
 	}
 
 	if (xflag) {
-		DBM *db = sdbm_open(name, O_RDONLY, 0);
+		DBM *db = sdbm_open(name, O_RDONLY | (sync_disk ? DBM_SYNC : 0), 0);
 		if (NULL == db) {
 			oops("Can't open \"%s\"", name);
 			return 1;
@@ -807,6 +815,9 @@ main(int argc, char **argv)
 
 	if (wflag && (wflags & WR_VOLATILE))
 		printf("Volatile database, write test will not flush all values.\n");
+
+	if (sync_disk)
+		printf("DBM_SYNC requested at database opening.\n");
 
 	if (randomize)
 		printf("Using random keys with seed 0x%x.\n", rseed);

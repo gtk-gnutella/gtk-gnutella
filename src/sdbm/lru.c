@@ -287,10 +287,11 @@ log_lrustats(DBM *db)
 
 	sdbm_lru_check(cache);
 
-	s_info("sdbm: \"%s\" LRU cache size = %u page%s, %s writes, %s DB",
-		sdbm_name(db), PLURAL(cache->pages),
-		cache->write_deferred ? "deferred" : "synchronous",
-		db->is_volatile ? "volatile" : "persistent");
+	s_info("sdbm: \"%s\" LRU cache size = %u page%s, %s writes, %s DB, "
+		"disk sync %s", sdbm_name(db), PLURAL(cache->pages),
+		cache->write_deferred ? "deferred" : "immediate",
+		db->is_volatile ? "volatile" : "persistent",
+		(db->flags & DBM_SYNC) ? "on" : "off");
 	s_info("sdbm: \"%s\" LRU read cache hits = %.2f%% on %lu request%s",
 		sdbm_name(db), cache->rhits * 100.0 / MAX(raccesses, 1),
 		PLURAL(raccesses));
@@ -908,13 +909,13 @@ dirtypag(DBM *db, bool force)
 	}
 
 	/*
-	 * Flush current page to the disk.  If they are forcing the flush,
-	 * make sure we ask the kernel to synchronize the data as well.
+	 * Flush current page to the kernel.  If they are forcing the flush
+	 * and requested DBM_SYNC, synchronize the data to disk as well.
 	 */
 
 	if (flushpag(db, db->pagbuf, db->pagbno)) {
 		cp->dirty = FALSE;
-		if G_UNLIKELY(force)
+		if G_UNLIKELY(force && (db->flags & DBM_SYNC))
 			fd_fdatasync(db->pagf);
 		return TRUE;
 	}

@@ -59,4 +59,22 @@ rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 ./dbt -is $T $DB
 ./dbt -x $DB $MEDIUM
 
+# Exercise the explicit disk synchronization policy with big keys/values.
+# Use a small count to limit the cost of the synchronized case.
+for sync in '' -F; do
+    ./dbt $sync -Ewkv -D $T $DB 128
+    ./dbt $sync -rk $T $DB 128
+    ./dbt $sync -b $T $DB 1
+    ./dbt $sync -ark $T $DB 128
+    ./dbt $sync -x $DB 128
+    ./dbt $sync -dk -D $T $DB 128
+    ./dbt $sync -x $DB 0
+done
+
+# DBM_SYNC must be ignored for a volatile database.
+./dbt -F -VEwkv -D $T $DB 128
+test ! -e $DB.dir
+test ! -e $DB.pag
+test ! -e $DB.dat
+
 rm -f $DB.dir $DB.pag $DB.dat

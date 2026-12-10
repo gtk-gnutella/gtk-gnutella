@@ -170,7 +170,7 @@ sdbm_is_storable(size_t key_size, size_t value_size)
  * Open database with specified flags and mode (like open() arguments).
  *
  * @param file		the basename to use for deriving .pag, .dir and .dat names
- * @param flags		open() flags
+ * @param flags		open() flags, plus optional DBM_SYNC
  * @param mode		open() mode
  *
  * @return the created database, or NULL on error with errno set.
@@ -329,7 +329,7 @@ sdbm_name(const DBM *db)
  * @param dirname	the file to use for .dir
  * @param pagname	the file to use for .pag
  * @param datname	if not-NULL, the file to use for .dat (big keys/values)
- * @param flags		open() flags
+ * @param flags		open() flags, plus optional DBM_SYNC
  * @param mode		open() mode
  *
  * @return the created database, or NULL on error with errno set.
@@ -362,6 +362,35 @@ sdbm_prep(const char *dirname, const char *pagname,
 #endif
 
 	/*
+	 * These STATIC_ASSERT() calls ensure DBM_SYNC is not conflicting
+	 * with any of the O_* open() flags defined on this system.
+	 */
+
+	STATIC_ASSERT(0 == (DBM_SYNC &
+		(O_RDONLY | O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_EXCL)));
+
+#ifdef O_SYNC
+	STATIC_ASSERT(0 == (DBM_SYNC & O_SYNC));
+#endif
+#ifdef O_DSYNC
+	STATIC_ASSERT(0 == (DBM_SYNC & O_DSYNC));
+#endif
+#ifdef O_CLOEXEC
+	STATIC_ASSERT(0 == (DBM_SYNC & O_CLOEXEC));
+#endif
+#ifdef O_BINARY
+	STATIC_ASSERT(0 == (DBM_SYNC & O_BINARY));
+#endif
+
+	/*
+	 * Extract our own open flag before passing flags to file_open() or
+	 * saving them for subsequent opening of the database files.
+	 */
+
+	db->flags |= flags & DBM_SYNC;
+	flags &= ~DBM_SYNC;
+
+	/*
 	 * adjust user flags so that WRONLY becomes RDWR,
 	 * as required by this package. Also set our internal
 	 * flag for RDONLY if needed.
@@ -370,7 +399,7 @@ sdbm_prep(const char *dirname, const char *pagname,
 	if (flags & O_WRONLY)
 		flags = (flags & ~O_WRONLY) | O_RDWR;
 	else if (!(flags & O_RDWR))
-		db->flags = DBM_RDONLY;
+		db->flags |= DBM_RDONLY;
 
 	/*
 	 * open the files in sequence, and stat the dirfile.
@@ -914,28 +943,25 @@ flush_dirbuf(DBM *db)
 	w = compat_pwrite(db->dirf, db->dirbuf, DBM_DBLKSIZ, OFF_DIR(db->dirbno));
 
 	/*
-	 * The bitmap forest is a critical part, make sure the kernel flushes
-	 * it immediately to disk.
+	 * The bitmap forest is a critical part: if requested, make sure the
+	 * kernel synchronizes it to disk immediately.
 	 */
 
-#ifdef LRU
 	if (DBM_DBLKSIZ == w) {
+#ifdef LRU
 		db->dirbuf_dirty = FALSE;
-		fd_fdatasync(db->dirf);
+#endif
+		if (db->flags & DBM_SYNC)
+			fd_fdatasync(db->dirf);
 		return TRUE;
 	}
-#endif
 
-	if G_UNLIKELY(w != DBM_DBLKSIZ) {
-		s_critical("sdbm: \"%s\": cannot flush dir block #%ld: %s",
-			sdbm_name(db), db->dirbno,
-			-1 == w ? english_strerror(errno) : "Partial write");
+	s_critical("sdbm: \"%s\": cannot flush dir block #%ld: %s",
+		sdbm_name(db), db->dirbno,
+		-1 == w ? english_strerror(errno) : "Partial write");
 
-		ioerr(db, TRUE);
-		return FALSE;
-	}
-
-	return TRUE;
+	ioerr(db, TRUE);
+	return FALSE;
 }
 
 static void
@@ -2584,7 +2610,8 @@ sdbm_foreach_remove(DBM *db, int flags, sdbm_cbr_t cb, void *arg)
 }
 
 /**
- * Synchronize cached data to disk.
+ * Flush cached data to the kernel.
+ * This is not a full storage-device synchronization barrier.
  *
  * @return the amount of pages successfully flushed as a positive number
  * if everything was fine, 0 if there was nothing to flush, and -1 if there
@@ -2624,8 +2651,11 @@ sdbm_sync(DBM *db)
 #endif	/* LRU */
 
 #ifdef BIGDATA
-	if (big_sync(db))
-		npag++;
+	if G_UNLIKELY(!big_sync(db)) {
+		npag = (ssize_t) -1;
+		goto done;
+	}
+	npag++;
 #endif
 
 done:
@@ -3356,6 +3386,8 @@ sdbm_is_volatile(const DBM *db)
  * Set whether database is volatile (rebuilt from scratch each time it is
  * opened, so disk consistency is not so much an issue).
  * As a convenience, also turns delayed writes on if the argument is TRUE.
+ * Making a database volatile also clears DBM_SYNC, if requested at open
+ * time.  Making it non-volatile again does not restore DBM_SYNC.
  */
 int
 sdbm_set_volatile(DBM *db, bool yes)
@@ -3367,8 +3399,24 @@ sdbm_set_volatile(DBM *db, bool yes)
 	sdbm_synchronize(db);
 
 #ifdef LRU
+	if (yes && (db->flags & DBM_SYNC)) {
+		s_warning("sdbm: \"%s\": ignoring DBM_SYNC for volatile database",
+			sdbm_name(db));
+		db->flags &= ~DBM_SYNC;
+	}
+
 	db->is_volatile = yes;
 	result = yes ? setwdelay(db, TRUE) : 0;
+
+	/*
+	 * An asynchronous rebuild will eventually replace this descriptor.
+	 * Propagate changes in volatility to it.  DBM_SYNC is not enabled
+	 * on the temporary database whilst rebuilding.
+	 * The rebuilt database is protected by the lock on the original one.
+	 */
+
+	if (0 == result && db->rdb != NULL)
+		result = sdbm_set_volatile(db->rdb, yes);
 #else
 	(void) yes;
 	result = 0;

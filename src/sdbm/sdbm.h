@@ -26,6 +26,12 @@ typedef struct DBM DBM;
 #define DBM_ITERATING	(1 << 4)	/* within an iteration */
 #define DBM_BROKEN		(1 << 5)	/* broken database, do not use */
 
+/*
+ * SDBM-specific open flag, also retained in the database status flags.
+ * Must not overlap the native open() flags used by SDBM.
+ */
+#define DBM_SYNC		(1 << 28)	/* synchronize critical writes to disk */
+
 typedef struct {
 	char *dptr;
 	size_t dsize;

@@ -20,6 +20,7 @@
 #include "lru.h"
 #include "tmp.h"
 
+#include "lib/fd.h"
 #include "lib/halloc.h"
 #include "lib/hstrfn.h"
 #include "lib/log.h"
@@ -96,6 +97,34 @@ sdbm_attr_propagate(DBM *ndb, const DBM *db)
 }
 
 /**
+ * Flush the rebuilt database before replacing the original files.
+ *
+ * There is no need to synchronize critical writes whilst rebuilding into
+ * temporary files: a single synchronization of each file suffices once the
+ * copy is complete, before any of the original files are removed.
+ *
+ * @return 0 if OK, -1 on failure with errno set.
+ */
+static int
+sdbm_rebuild_sync(DBM *ndb)
+{
+#ifdef BIGDATA
+	if (ndb->big != NULL) {
+		int datf = big_datfno(ndb);
+
+		if (datf != -1 && -1 == fd_fdatasync(datf))
+			return -1;
+	}
+#endif
+	if (-1 == fd_fdatasync(ndb->pagf))
+		return -1;
+	if (-1 == fd_fdatasync(ndb->dirf))
+		return -1;
+
+	return 0;
+}
+
+/**
  * After the rebuild operation is complete and we have a new database
  * descriptor, replace the original descriptor with the new one and
  * discard the new one.
@@ -112,11 +141,15 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 	int error = 0;
 
 	assert_sdbm_locked(db);
+	g_assert(1 == ndb->refcnt);
 
-	if ((ssize_t) -1 == sdbm_sync(ndb)) {
-		error = errno;
+	if (
+		(ssize_t) -1 == sdbm_sync(ndb) ||
+		((db->flags & DBM_SYNC) && -1 == sdbm_rebuild_sync(ndb))
+	) {
+		error = errno != 0 ? errno : EIO;
 		sdbm_unlink(ndb);
-		return error;			/* Could not flush, rebuild failed! */
+		return error;
 	}
 
 	dirname = h_strdup(db->dirname);
@@ -135,6 +168,8 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 
 	if (db->flags & DBM_BROKEN)
 		ndb->flags |= DBM_BROKEN;
+
+	ndb->flags |= db->flags & DBM_SYNC;	/* Restore only after final flush */
 
 	ndb->openflags = db->openflags;
 	ndb->delta = db->delta;		/* Copy must be neutral (no changes) */
@@ -175,6 +210,8 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 	HFREE_NULL(dirname);
 	HFREE_NULL(pagname);
 	HFREE_NULL(datname);
+
+	ndb->refcnt = 1;			/* Restore original refcnt */
 	sdbm_free_null(&ndb);
 
 	return error;
@@ -264,7 +301,9 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	 * internally, but the intent is that we write to it for now).
 	 *
 	 * Flags will be properly restored to match the original once the copy
-	 * has been done and we are ready to replace the old descriptor.
+	 * has been done and we are ready to replace the old descriptor.  In
+	 * particular, do not propagate DBM_SYNC whilst rebuilding: the final
+	 * synchronization is handled by sdbm_rebuild_sync().
 	 */
 
 	ndb = sdbm_prep(dirname, pagname, datname,

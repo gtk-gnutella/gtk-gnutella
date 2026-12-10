@@ -44,7 +44,7 @@ struct DBM {
 	long delta;			/* algebraic count of pairs added (deleted if <0) */
 	int dirf;			/* directory file descriptor */
 	int pagf;			/* page file descriptor */
-	int flags;			/* status/error flags, see below */
+	int flags;			/* status/error and DBM_SYNC flags */
 	int keyptr;			/* current key in page for nextkey */
 	int openflags;		/* open() flags used for sdbm_open() */
 	int openmode;		/* open() mode used for sdbm_open() */

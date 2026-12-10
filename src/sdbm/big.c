@@ -379,13 +379,14 @@ flush_bitbuf(DBM *db)
 	w = compat_pwrite(dbg->fd, dbg->bitbuf, BIG_BLKSIZE, OFF_DAT(dbg->bitbno));
 
 	/*
-	 * The bitmap is a critical part hence request immediate flushing of the
-	 * data to the disk, in case a system crash occurs.
+	 * The bitmap is a critical part: if requested, synchronize it to disk
+	 * immediately, in case a system crash occurs.
 	 */
 
 	if (BIG_BLKSIZE == w) {
 		dbg->bitbuf_dirty = FALSE;
-		fd_fdatasync(dbg->fd);
+		if (db->flags & DBM_SYNC)
+			fd_fdatasync(dbg->fd);
 		return TRUE;
 	}
 
