@@ -198,12 +198,17 @@ dbstore_open(const char *name, const char *dir, const char *base,
 {
 	dbmw_t *dw;
 
+	if (dbstore_debug > 0) {
+		s_debug("DBSTORE opening DBMW \"%s\" in %s (base: %s, RAM fallback: %s)",
+			name, dir, base, bool_to_string(incore));
+	}
+
 	dw = dbstore_create_internal(name, dir, base, O_CREAT | O_RDWR,
 			kv, packing, cache_size, hash_func, eq_func, FALSE);
 
 	if (dw != NULL && dbstore_debug > 0) {
 		size_t count = dbmw_count(dw);
-		g_debug("DBSTORE opened DBMW \"%s\" (%u key%s) from %s",
+		s_debug("DBSTORE opened DBMW \"%s\" (%u key%s) from %s",
 			dbmw_name(dw), (unsigned) PLURAL(count), base);
 	}
 
@@ -217,7 +222,7 @@ dbstore_open(const char *name, const char *dir, const char *base,
 		size_t count = dbmw_count(dw);
 
 		if (dbstore_debug > 0) {
-			g_debug("DBSTORE loading DBMW \"%s\" (%u key%s) from %s",
+			s_debug("DBSTORE loading DBMW \"%s\" (%u key%s) from %s into RAM",
 				dbmw_name(dw), (unsigned) PLURAL(count), base);
 		}
 
@@ -225,12 +230,18 @@ dbstore_open(const char *name, const char *dir, const char *base,
 				kv, packing, cache_size, hash_func, eq_func, TRUE);
 
 		if (!dbmw_copy(dw, dram)) {
-			g_warning("DBSTORE could not load DBMW \"%s\" (%u key%s) from %s",
+			s_warning("DBSTORE could not load DBMW \"%s\" (%u key%s) from %s",
 				dbmw_name(dw), (unsigned) PLURAL(count), base);
 		}
 
 		dbmw_destroy(dw, TRUE);
 		dw = dram;
+
+		if (dbstore_debug > 0) {
+			count = dbmw_count(dw);
+			s_debug("DBSTORE memory DBMW \"%s\" (%u key%s) loaded from %s",
+				dbmw_name(dw), (unsigned) PLURAL(count), base);
+		}
 	}
 
 	return dw;
