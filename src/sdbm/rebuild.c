@@ -141,6 +141,7 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 #ifdef THREADS
 	g_assert(NULL == ndb->lock);		/* Since `ndb' was not thread-safe */
 	g_assert(NULL == ndb->returned);
+	/* These are fields from `db' that we want to keep */
 	ndb->lock = db->lock;
 	ndb->returned = db->returned;
 	ndb->refcnt = db->refcnt;
@@ -159,7 +160,7 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 	*db = *ndb;									/* struct copy */
 	db->pagbno = -1;							/* Restarting, no cached data */
 #ifdef THREADS
-	ndb->lock = NULL;							/* was copied over */
+	ndb->lock = NULL;							/* was copied over above */
 	ndb->returned = NULL;
 #endif
 
