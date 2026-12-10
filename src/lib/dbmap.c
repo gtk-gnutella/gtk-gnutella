@@ -369,6 +369,8 @@ check_db:
 		s_warning("SDBM \"%s\": I/O error after key counting, clearing",
 			sdbm_name(sdbm));
 		sdbm_clearerr(sdbm);
+	} else if (common_dbg && expect_superblock) {
+		s_debug("SDBM \"%s\": found %zu key%s", sdbm_name(sdbm), PLURAL(count));
 	}
 
 	return count;
