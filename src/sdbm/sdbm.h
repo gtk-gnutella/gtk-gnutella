@@ -157,9 +157,6 @@ size_t sdbm_loose_foreach_stats(DBM *, int, sdbm_cb_t, void *,
 size_t sdbm_loose_foreach_remove_stats(DBM *, int, sdbm_cbr_t, void *,
 	struct sdbm_loose_stats *);
 
-void sdbm_free_null(DBM **);
-void sdbm_close_internal(DBM *, bool, bool);
-
 #endif /* _sdbm_h_ */
 
 /* vi: set ts=4 sw=4 cindent: */

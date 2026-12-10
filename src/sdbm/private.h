@@ -179,4 +179,7 @@ ioerr(DBM *db, bool on_write)
 void sdbm_return_free(struct dbm_returns *r);
 datum *sdbm_datum_copy(datum *v, struct dbm_returns *r);
 
+void sdbm_close_internal(DBM *, bool, bool);
+void sdbm_free_null(DBM **);
+
 /* vi: set ts=4 sw=4 cindent: */

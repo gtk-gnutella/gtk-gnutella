@@ -271,7 +271,7 @@ sdbm_free(DBM *db)
 	WFREE(db);
 }
 
-/**
+/*
  * Call sdbm_free() and nullify pointed-at DBM descriptor.
  */
 void

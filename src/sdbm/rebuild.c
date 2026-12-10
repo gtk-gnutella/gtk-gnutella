@@ -251,7 +251,8 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	/*
 	 * Record the temporary extension associated with the rebuilt db.
 	 * That way, if the process dies during rebuild, the dead files will
-	 * be able to be reclaimed when they run sdbm_cleanup().
+	 * be able to be reclaimed when they run sdbm_prep() again on the
+	 * same database -- by using tmp_clean().
 	 */
 
 	tmp_add(db, ext);
