@@ -115,8 +115,9 @@ sdbm_lru_cpage_check(const struct lru_cpage * const c)
 }
 
 static inline void
-sdbm_lru_cpage_valid(const struct lru_cpage * const c, const DBM * const db)
+sdbm_lru_cpage_is_ours(const struct lru_cpage * const c, const DBM * const db)
 {
+	g_assert(c != NULL);
 	g_assert(SDBM_LRU_CPAGE_MAGIC == c->magic);
 	g_assert(db == c->db);
 }
@@ -405,7 +406,7 @@ flush_dirtypag(const DBM *db)
 	assert_sdbm_locked(db);
 
 	ELIST_FOREACH_DATA(&cache->lru, cp) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 		g_assert(!cp->invalid);
 		if (!flush_cpage(cp, &amount, &saved_errno))
 			break;
@@ -415,7 +416,7 @@ flush_dirtypag(const DBM *db)
 
 	if (0 == saved_errno) {
 		ELIST_FOREACH_DATA(&cache->wired, cp) {
-			sdbm_lru_cpage_valid(cp, db);
+			sdbm_lru_cpage_is_ours(cp, db);
 			if (cp->invalid)
 				continue;
 			if (!flush_cpage(cp, &amount, &saved_errno))
@@ -834,9 +835,9 @@ lru_unwire(DBM *db, const char *pag)
 
 			old = elist_tail(&cache->lru);
 
-			sdbm_lru_cpage_valid(old, db);
+			sdbm_lru_cpage_is_ours(old, db);
 
-			if (old->dirty && writebuf(old)) {
+			if (!old->dirty || writebuf(old)) {
 				if (db->pagbno == old->numpag)
 					db->pagbno = -1;
 				elist_remove(&cache->lru, old);
@@ -1002,7 +1003,7 @@ getcpage(DBM *db, long num)
 
 		cp = elist_tail(&cache->lru);
 
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 
 		if (cp->dirty && !writebuf(cp)) {
 			bool slot_found = FALSE;
@@ -1016,7 +1017,7 @@ getcpage(DBM *db, long num)
 			 */
 
 			ELIST_FOREACH_DATA(&cache->lru, cp) {
-				sdbm_lru_cpage_valid(cp, db);
+				sdbm_lru_cpage_is_ours(cp, db);
 				if (!cp->dirty) {
 					slot_found = TRUE;	/* OK, reuse cache slot then */
 					break;
@@ -1037,7 +1038,7 @@ getcpage(DBM *db, long num)
 					sdbm_name(db), cp->numpag);
 			} else {
 				cp = elist_tail(&cache->lru);
-				sdbm_lru_cpage_valid(cp, db);
+				sdbm_lru_cpage_is_ours(cp, db);
 				s_warning("sdbm: \"%s\": cannot discard dirty page #%ld: %m",
 					sdbm_name(db), cp->numpag);
 				return NULL;
@@ -1050,7 +1051,7 @@ getcpage(DBM *db, long num)
 		 */
 
 		g_assert(!cp->dirty);
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 
 		elist_moveto_head(&cache->lru, cp);
 		found = hevset_remove(cache->pagnum, &cp->numpag);
@@ -1166,7 +1167,7 @@ lru_discard(DBM *db, long bno)
 	elist_foreach_remove(&cache->lru, lru_discard_page, long_to_pointer(bno));
 
 	ELIST_FOREACH_DATA(&cache->wired, cp) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 		lru_discard_wired_page(cp, bno);
 	}
 
@@ -1193,7 +1194,7 @@ lru_invalidate(DBM *db, long bno)
 	cp = hevset_lookup(cache->pagnum, &bno);
 
 	if (cp != NULL) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 
 		/*
 		 * One should never be invalidating a dirty page, unless something
@@ -1238,13 +1239,13 @@ lru_tail_offset(const DBM *db)
 	assert_sdbm_locked(db);
 
 	ELIST_FOREACH_DATA(&cache->lru, cp) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 		if (cp->dirty)
 			bno = MAX(bno, cp->numpag);
 	}
 
 	ELIST_FOREACH_DATA(&cache->wired, cp) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 		if (cp->dirty)
 			bno = MAX(bno, cp->numpag);
 	}
@@ -1276,7 +1277,7 @@ readbuf(DBM *db, long num, bool *loaded)
 	cp = hevset_lookup(cache->pagnum, &num);
 
 	if (cp != NULL) {
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 
 		if G_UNLIKELY(cp->wired) {
 			/* A wired page could have been invalidated : re-read it then */
@@ -1346,7 +1347,7 @@ cachepag(DBM *db, char *pag, long num)
 		unsigned weird = 0;
 		char *cpag;
 
-		sdbm_lru_cpage_valid(cp, db);
+		sdbm_lru_cpage_is_ours(cp, db);
 
 		/*
 		 * Do not move the page to the head of the cache list.
@@ -1402,7 +1403,6 @@ cachepag(DBM *db, char *pag, long num)
 		return flushpag(db, pag, num);
 	}
 }
-
 #endif	/* LRU */
 
 /**
@@ -1450,6 +1450,7 @@ readpag(DBM *db, char *pag, long num)
 	if G_UNLIKELY(got < 0) {
 		s_critical("sdbm: \"%s\": cannot read page #%ld: %m",
 			sdbm_name(db), num);
+		db->pagbno = -1;				/* No cached data */
 		ioerr(db, FALSE);
 		return FALSE;
 	}
