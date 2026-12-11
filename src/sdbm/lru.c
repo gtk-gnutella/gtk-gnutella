@@ -862,8 +862,47 @@ freepage:
 	 * Unwired page not kept in the cache.
 	 */
 
-	if (cp->dirty)
-		writebuf(cp);
+	if (cp->dirty) {
+		bool had_ioerr = booleanize(db->flags & DBM_IOERR_W);
+
+		/*
+		 * Keep page in the cache if we cannot flush it for now.
+		 *
+		 * Note that we cache it regardless of the amount of pages in
+		 * the cache, since this is the most up-to-date copy of the data
+		 * we have around.
+		 *
+		 * We insert it at the head of the LRU list to keep it for
+		 * a while, hoping thiis is a transient disk error.
+		 */
+
+		if (!writebuf(cp)) {
+			size_t cnt;
+
+			/* Clear I/O error condition if we had none */
+			if (!had_ioerr)
+				db->flags &= ~DBM_IOERR_W;
+
+			/* Keep the page in the cache then since we cannot flush it */
+
+			s_warning("sdbm: \"%s\": cannot flush dirty unwired page #%ld: %m",
+				sdbm_name(db), cp->numpag);
+
+			if (!hevset_contains(cache->pagnum, &cp->numpag)) {
+				elist_prepend(&cache->lru, cp);
+				hevset_insert(cache->pagnum, &cp->numpag);
+				cnt = elist_count(&cache->lru);
+				s_warning("sdbm: \"%s\": added page #%ld to LRU cache "
+					"(holds %zu page%s",
+					sdbm_name(db), cp->numpag, PLURAL(cnt));
+			} else {
+				cnt = elist_count(&cache->lru);
+				s_critical("sdbm: \"%s\": page #%ld was already in LRU cache "
+					"(holds %zu page%s",
+					sdbm_name(db), cp->numpag, PLURAL(cnt));
+			}
+		}
+	}
 
 	if (db->pagbno == cp->numpag) {
 		db->pagbuf = NULL;		/* Reference to cp->page becoming invalid */
