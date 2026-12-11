@@ -21,6 +21,7 @@
 #include "tmp.h"
 
 #include "lib/fd.h"
+#include "lib/file.h"
 #include "lib/halloc.h"
 #include "lib/hstrfn.h"
 #include "lib/log.h"
@@ -137,8 +138,8 @@ sdbm_rebuild_sync(DBM *ndb)
 static int
 sdbm_replace_descriptor(DBM *db, DBM *ndb)
 {
-	char *dirname, *pagname, *datname;
-	int error = 0;
+	int error = 0, openflags;
+	bool dat_opened;
 
 	assert_sdbm_locked(db);
 	g_assert(1 == ndb->refcnt);
@@ -152,67 +153,94 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 		return error;
 	}
 
-	dirname = h_strdup(db->dirname);
-	pagname = h_strdup(db->pagname);
-	datname = h_strdup(db->datname);
-
-	HFREE_NULL(ndb->name);		/* Name could be different on async rebuild */
-	ndb->name = h_strdup(db->name);
-
 	g_assert(NULL == ndb->rdb);
-	ndb->rdb = db->rdb;			/* In case was also asynchronously rebuilt */
 	db->rdb = NULL;
 
-	if (db->flags & DBM_RDONLY)
-		ndb->flags |= DBM_RDONLY;	/* New DB was opened read/write */
-
-	if (db->flags & DBM_BROKEN)
-		ndb->flags |= DBM_BROKEN;
-
-	ndb->flags |= db->flags & DBM_SYNC;	/* Restore only after final flush */
-
-	ndb->openflags = db->openflags;
-	ndb->delta = db->delta;		/* Copy must be neutral (no changes) */
 #ifdef THREADS
 	g_assert(NULL == ndb->lock);		/* Since `ndb' was not thread-safe */
 	g_assert(NULL == ndb->returned);
-	/* These are fields from `db' that we want to keep */
-	ndb->lock = db->lock;
-	ndb->returned = db->returned;
-	ndb->refcnt = db->refcnt;
-#endif
-#ifdef BIGDATA
-	big_free(ndb);
-	ndb->big = db->big;			/* We're going to keep this db->big object */
 #endif
 #ifdef LRU
 	lru_close(ndb);				/* We only keep the current LRU cache */
 	lru_discard(db, 0);			/* All pages invalid since DB was rebuilt */
-	ndb->cache = db->cache;		/* Keep current DB cache (invalidated) */
-	db->cache = NULL;			/* Must not be freed by sdbm_close_internal() */
+	db->dirbuf_dirty = FALSE;
 #endif
-	sdbm_close_internal(db, TRUE, FALSE);		/* Keep object around */
-	*db = *ndb;									/* struct copy */
-	db->pagbno = -1;							/* Restarting, no cached data */
-#ifdef THREADS
-	ndb->lock = NULL;							/* was copied over above */
-	ndb->returned = NULL;
-#endif
+	db->pagbno = -1;						/* Restarting, no cached data */
+	memset(db->dirbuf, 0, DBM_DBLKSIZ);
+	db->dirbno = -1;
+	db->maxbno = ndb->maxbno;
 
 	/*
-	 * The original object is now the new database, we only need to rename
-	 * the files to let the rebuilt database be fully operational.
+	 * Transfer files.
 	 */
 
-	if (-1 == sdbm_rename_files(db, dirname, pagname, datname))
+	fd_forget_and_close(&ndb->dirf);
+	fd_forget_and_close(&ndb->pagf);
+	fd_forget_and_close(&db->dirf);
+	fd_forget_and_close(&db->pagf);
+
+#ifdef BIGDATA
+	dat_opened = big_close(ndb);
+	big_close(db);
+#endif
+
+	/* Clear the O_TRUNC, O_EXCL and O_CREAT flags. */
+	openflags = db->openflags & ~(O_TRUNC | O_EXCL | O_CREAT);
+
+	if (-1 == rename(ndb->dirname, db->dirname)) {
 		error = errno;
+		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
+			sdbm_name(db), ndb->dirname, db->dirname);
+		db->flags |= DBM_BROKEN;
+	}
+	HFREE_NULL(ndb->dirname);
 
-	HFREE_NULL(dirname);
-	HFREE_NULL(pagname);
-	HFREE_NULL(datname);
+	if (-1 == rename(ndb->pagname, db->pagname)) {
+		error = errno;
+		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
+			sdbm_name(db), ndb->pagname, db->pagname);
+		db->flags |= DBM_BROKEN;
+	}
+	HFREE_NULL(ndb->pagname);
 
-	ndb->refcnt = 1;			/* Restore original refcnt */
+#ifdef BIGDATA
+	if (dat_opened && -1 == rename(ndb->datname, db->datname)) {
+		error = errno;
+		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
+			sdbm_name(db), ndb->datname, db->datname);
+		db->flags |= DBM_BROKEN;
+	}
+	HFREE_NULL(ndb->datname);
+#endif
+
+	if (!(db->flags & DBM_BROKEN)) {
+		db->pagf = file_open(db->pagname, openflags, db->openmode);
+		if (-1 == db->pagf) {
+			error = errno;
+			db->flags |= DBM_BROKEN;
+		}
+	}
+
+	if (!(db->flags & DBM_BROKEN)) {
+		db->dirf = file_open(db->dirname, openflags, db->openmode);
+		if (-1 == db->dirf) {
+			error = errno;
+			db->flags |= DBM_BROKEN;
+		}
+	}
+
+#ifdef BIGDATA
+	if (!(db->flags & DBM_BROKEN) && dat_opened && -1 == big_reopen(db)) {
+		error = errno;
+		db->flags |= DBM_BROKEN;
+	}
+
+#endif
+
 	sdbm_free_null(&ndb);
+
+	if (db->flags & DBM_BROKEN)
+		s_warning("sdbm: \"%s\" is now broken", sdbm_name(db));
 
 	return error;
 }
