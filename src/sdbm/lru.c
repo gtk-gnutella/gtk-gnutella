@@ -1161,6 +1161,9 @@ lru_discard(DBM *db, long bno)
 	struct lru_cache *cache = db->cache;
 	struct lru_cpage *cp;
 
+	if G_UNLIKELY(NULL == cache)
+		return;		/* No cache was configured */
+
 	sdbm_lru_check(cache);
 	assert_sdbm_locked(db);
 

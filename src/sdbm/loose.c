@@ -626,6 +626,9 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
  * It should be less costly to update a dummy structure than have code check
  * for a NULL variable to avoid updating the stats.  This is what this dummy
  * structure is for!
+ *
+ * Hence we do not care about it being global and possibly concurrently updated
+ * given its values are never going to be processed.
  */
 static struct sdbm_loose_stats loose_dummy_stats;
 
