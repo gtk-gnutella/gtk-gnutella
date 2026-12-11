@@ -595,6 +595,8 @@ loose_db(const char *name, long count, long cache, int safe, tm_t *done)
 	SHOW_LONG(items);
 	SHOW_LONG(big_keys);
 	SHOW_LONG(big_values);
+	SHOW_LONG(unreadable_keys);
+	SHOW_LONG(unreadable_values);
 
 	if (loose_delete) {
 		SHOW_LONG(kept);

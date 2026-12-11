@@ -229,6 +229,12 @@ restart:
 		d = getnkey(v->db, pag, n + 1);
 		key = sdbm_datum_copy(&d, &v->key);
 
+		if G_UNLIKELY(key->dptr == NULL) {
+			g_assert(0 == key->dsize);
+			v->stats->unreadable_keys++;
+			continue;
+		}
+
 		/*
 		 * Read the value, same logic as code for the key above.
 		 */
@@ -240,6 +246,12 @@ restart:
 
 		d = getnval(v->db, pag, n + 1);
 		value = sdbm_datum_copy(&d, &v->value);
+
+		if G_UNLIKELY(value->dptr == NULL) {
+			g_assert(0 == value->dsize);
+			v->stats->unreadable_values++;
+			continue;
+		}
 
 		/*
 		 * We now have the key and the value, safely copied in a private

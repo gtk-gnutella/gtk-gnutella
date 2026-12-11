@@ -149,6 +149,9 @@ struct sdbm_loose_stats {
 	size_t big_values;		/* Big values seen */
 	size_t thread_yields;	/* Amount of thread voluntary yields */
 	size_t thread_sleeps;	/* Amount of thread voluntary sleeps */
+	/* Unreadable (big) keys and values are silently skipped during traversals */
+	size_t unreadable_keys;
+	size_t unreadable_values;
 };
 
 size_t sdbm_loose_foreach(DBM *, int, sdbm_cb_t, void *);
