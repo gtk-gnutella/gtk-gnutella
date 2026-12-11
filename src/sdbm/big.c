@@ -261,7 +261,7 @@ big_reopen(DBM *db)
 	g_assert(-1 == dbg->fd);
 
 	dbg->fd = file_open(db->datname,
-		db->openflags & ~(O_CREAT | O_TRUNC | O_EXCL), 0);
+		db->openflags & ~(O_CREAT | O_TRUNC | O_EXCL), db->openmode);
 
 	if (-1 == dbg->fd)
 		return -1;
