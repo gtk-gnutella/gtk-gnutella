@@ -496,9 +496,9 @@ loose_iterator(void *arg)
 	if (loose_delete) {
 		struct loose_cbr_args v;
 		v.count = a->count;
-		sdbm_loose_foreach_remove_stats(a->db, 0, loose_cbr, &v, a->stats);
+		sdbm_loose_foreach_remove_stats(a->db, flags, loose_cbr, &v, a->stats);
 	} else {
-		sdbm_loose_foreach_stats(a->db, 0, loose_cb, NULL, a->stats);
+		sdbm_loose_foreach_stats(a->db, flags, loose_cb, NULL, a->stats);
 	}
 	sdbm_unref(&a->db);
 
