@@ -294,6 +294,7 @@ big_free(DBM *db)
 	buf_free_null(&dbg->valbuf);
 	fd_forget_and_close(&dbg->fd);
 	dbg->magic = 0;
+	db->big = NULL;
 	WFREE(dbg);
 }
 

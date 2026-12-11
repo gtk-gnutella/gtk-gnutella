@@ -266,8 +266,14 @@ sdbm_free(DBM *db)
 	if (db->lock != NULL)
 		sdbm_thread_safe(db, FALSE);
 #endif
+#ifdef BIGDATA
+	big_free(db);
+#endif
 
+	WFREE_NULL(db->pagbuf, DBM_PBLKSIZ);
+	WFREE_NULL(db->dirbuf, DBM_DBLKSIZ);
 	HFREE_NULL(db->name);
+
 	db->magic = 0;
 	WFREE(db);
 }

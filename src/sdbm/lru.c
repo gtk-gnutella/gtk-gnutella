@@ -665,6 +665,10 @@ lru_close(DBM *db)
 
 		free_cache(cache);
 		db->cache = NULL;
+
+		/* No cached page */
+		db->pagbuf = NULL;
+		db->pagbno = -1;
 	}
 }
 
