@@ -212,7 +212,7 @@ big_close(DBM *db)
 /**
  * Prepare the bitmap cache.
  */
-static void
+static bool
 big_bitmap_setup(DBMBIG *dbg)
 {
 	filestat_t buf;
@@ -220,15 +220,18 @@ big_bitmap_setup(DBMBIG *dbg)
 	g_assert(is_valid_fd(dbg->fd));		/* .dat file already opened */
 	g_assert(dbg->bitbuf != NULL);
 
-	if (-1 == fstat(dbg->fd, &buf)) {
-		buf.st_size = 0;
-	} else {
-		if (buf.st_size < BIG_BLKSIZE) {
-			buf.st_size = 0;
-		} else {
-			dbg->bitmaps = 1 +
-				(buf.st_size - BIG_BLKSIZE) / (BIG_BITCOUNT * BIG_BLKSIZE);
-		}
+	if (-1 == fstat(dbg->fd, &buf))
+		return FALSE;
+
+	if (buf.st_size != 0 && buf.st_size < BIG_BLKSIZE) {
+		errno = EIO;
+		return FALSE;
+	}
+
+	dbg->bitmaps = 0;
+	if (buf.st_size >= BIG_BLKSIZE) {
+		dbg->bitmaps = 1 +
+			(buf.st_size - BIG_BLKSIZE) / (BIG_BITCOUNT * BIG_BLKSIZE);
 	}
 
 	dbg->bitbuf_dirty = FALSE;
@@ -245,6 +248,27 @@ big_bitmap_setup(DBMBIG *dbg)
 		dbg->bitbno = 0;
 		dbg->bitmaps = 1;
 	}
+
+	return TRUE;
+}
+
+/**
+ * Common initialization of DBMBIG for big_open() and big_reopen()
+ */
+static int
+big_common_open(DBMBIG *dbg)
+{
+	compat_fadvise_random(dbg->fd, 0, 0);
+
+	if (!big_bitmap_setup(dbg)) {
+		int saved_errno = errno;
+		fd_forget_and_close(&dbg->fd);
+		errno = saved_errno;
+		return -1;
+	}
+
+	errno = 0;
+	return 0;
 }
 
 /**
@@ -266,10 +290,7 @@ big_reopen(DBM *db)
 	if (-1 == dbg->fd)
 		return -1;
 
-	compat_fadvise_random(dbg->fd, 0, 0);
-	big_bitmap_setup(dbg);
-
-	return 0;
+	return big_common_open(dbg);
 }
 
 /**
@@ -316,13 +337,10 @@ big_open(DBM *db)
 	if (-1 == dbg->fd)
 		return -1;
 
-	dbg->bitbuf = walloc(BIG_BLKSIZE);
-	compat_fadvise_random(dbg->fd, 0, 0);
+	if (NULL == dbg->bitbuf)
+		dbg->bitbuf = walloc(BIG_BLKSIZE);
 
-	big_bitmap_setup(dbg);
-
-	errno = 0;
-	return 0;
+	return big_common_open(dbg);
 }
 
 /**
@@ -395,6 +413,9 @@ flush_bitbuf(DBM *db)
 		sdbm_name(db), dbg->bitbno / BIG_BITCOUNT,
 		-1 == w ? english_strerror(errno) : "Partial write");
 
+	if (w >= 0)
+		errno = EIO;		/* On partial write() */
+
 	ioerr(db, TRUE);
 	return FALSE;
 }
@@ -420,7 +441,9 @@ fetch_bitbuf(DBM *db, long num)
 
 		dbg->bitread++;
 		got = compat_pread(dbg->fd, dbg->bitbuf, BIG_BLKSIZE, OFF_DAT(bno));
-		if (got < 0) {
+		if (got < 0 || (got != 0 && got != BIG_BLKSIZE)) {
+			if (got >= 0)
+				errno = EIO;		/* On partial read, report I/O error */
 			s_critical("sdbm: \"%s\": could not read bitmap block #%ld: %m",
 				sdbm_name(db), num);
 			ioerr(db, FALSE);
@@ -774,8 +797,10 @@ big_fetch(DBM *db, const void *bvec, size_t len, buf_t *buf)
 	size_t remain;
 	uint32 prev_bno;
 
-	if (-1 == dbg->fd && -1 == big_open(db))
+	if (-1 == dbg->fd && -1 == big_open(db)) {
+		ioerr(db, FALSE);
 		return -1;
+	}
 
 	g_assert(is_valid_fd(dbg->fd));
 
@@ -822,7 +847,10 @@ big_fetch(DBM *db, const void *bvec, size_t len, buf_t *buf)
 		}
 
 		dbg->bigread++;
-		if (-1 == compat_pread(dbg->fd, q, toread, OFF_DAT(bno))) {
+		errno = 0;
+		if ((ssize_t) toread != compat_pread(dbg->fd, q, toread, OFF_DAT(bno))) {
+			if (0 == errno)
+				errno = EIO;
 			s_critical("sdbm: \"%s\": "
 				"could not read %zu bytes starting at data block #%u: %m",
 				sdbm_name(db), toread, bno);
@@ -853,6 +881,7 @@ corrupted_page:
 
 fault:
 	errno = EFAULT;		/* Data corrupted somehow (.pag or .dat file) */
+	ioerr(db, FALSE);
 	return -1;
 }
 
@@ -912,6 +941,8 @@ bigkey_eq(DBM *db, const char *bkey, size_t blen, const char *key, size_t siz)
 			PLURAL(blen), bigkey_length(len),
 			db->pagbno);
 		sdbm_page_dump(db, db->pagbuf, db->pagbno);
+		errno = EIO;
+		ioerr(db, FALSE);
 		return FALSE;
 	}
 
@@ -973,6 +1004,8 @@ bigkey_eq(DBM *db, const char *bkey, size_t blen, const char *key, size_t siz)
 	) {
 		s_critical("sdbm: \"%s\": found %zu-byte key page/data inconsistency",
 			sdbm_name(db), siz);
+		errno = EIO;
+		ioerr(db, FALSE);
 		return FALSE;
 	}
 
@@ -1072,8 +1105,10 @@ big_store(DBM *db, const void *bvec, const void *data, size_t len)
 
 	g_return_val_if_fail(NULL == dbg->bitcheck, -1);
 
-	if (-1 == dbg->fd && -1 == big_open(db))
+	if (-1 == dbg->fd && -1 == big_open(db)) {
+		ioerr(db, FALSE);
 		return -1;
+	}
 
 	g_assert(is_valid_fd(dbg->fd));
 
@@ -1115,7 +1150,10 @@ big_store(DBM *db, const void *bvec, const void *data, size_t len)
 		}
 
 		dbg->bigwrite++;
-		if (-1 == compat_pwrite(dbg->fd, q, towrite, OFF_DAT(bno))) {
+		errno = 0;
+		if ((ssize_t) towrite != compat_pwrite(dbg->fd, q, towrite, OFF_DAT(bno))) {
+			if (0 == errno)
+				errno = EIO;
 			s_critical("sdbm: \"%s\": "
 				"could not write %zu bytes starting at data block #%u: %m",
 				sdbm_name(db), towrite, bno);
@@ -1331,21 +1369,45 @@ success:
 char *
 bigkey_get(DBM *db, const char *bkey, size_t blen)
 {
-	size_t len = big_length(bkey);
+	size_t len;
 	DBMBIG *dbg = db->big;
+	void *p;
 
 	sdbm_big_check(dbg);
 
-	if (bigkey_length(len) != blen) {
+	if (blen < sizeof(uint32) + 2 * BIG_KEYSAVED)
+		goto corrupted;
+
+	len = big_length(bkey);
+	if (len < 2 * BIG_KEYSAVED || bigkey_length(len) != blen) {
 		s_critical("sdbm: \"%s\": %s(): bad key length %zu in .pag #%ld",
 			sdbm_name(db), G_STRFUNC, len, db->pagbno);
+		goto corrupted;
+	}
+
+	if (-1 == big_fetch(db, bigkey_blocks(bkey), len, dbg->keybuf)) {
+		ioerr(db, FALSE);
 		return NULL;
 	}
 
-	if (-1 == big_fetch(db, bigkey_blocks(bkey), len, dbg->keybuf))
-		return NULL;
+	p = buf_data(dbg->keybuf);
 
-	return buf_data(dbg->keybuf);
+	if (
+		0 != memcmp(p, bigkey_head(bkey), BIG_KEYSAVED) ||
+		0 != memcmp(
+			ptr_add_offset(p, len - BIG_KEYSAVED),
+			bigkey_tail(bkey),
+			BIG_KEYSAVED
+		)
+	)
+		goto corrupted;
+
+	return p;
+
+corrupted:
+	errno = EIO;
+	ioerr(db, FALSE);
+	return NULL;
 }
 
 /**
@@ -1365,9 +1427,11 @@ bigval_get(DBM *db, const char *bval, size_t blen)
 
 	sdbm_big_check(dbg);
 
-	if (bigval_length(len) != blen) {
+	if (0 == len || bigval_length(len) != blen) {
 		s_critical("sdbm: \"%s\": %s(): bad value length %zu in .pag #%ld",
 			sdbm_name(db), G_STRFUNC, len, db->pagbno);
+		errno = EIO;
+		ioerr(db, FALSE);
 		return NULL;
 	}
 
