@@ -1268,10 +1268,13 @@ sdbm_delete(DBM *db, datum key)
 	 * If concurrently rebuilding, make sure we replicate the deletion
 	 * to the database being rebuilt.  We may not have the key there yet
 	 * though, so we do not choke on errors.
+	 *
+	 * Ignore the returned value of sdbm_delete() since, on I/O errors,
+	 * the replicated database will be flagged.
 	 */
 
 	if G_UNLIKELY(db->rdb != NULL)
-		sdbm_delete(db->rdb, key);
+		(void) sdbm_delete(db->rdb, key);
 
 	/*
 	 * update the page file
@@ -1311,6 +1314,7 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 	assert_sdbm_locked(db);
 
 	if G_UNLIKELY(0 == val.dsize) {
+		/* Attempting to store `nullitem' is permitted and yields an empty value */
 		val.dptr = "";
 	}
 	if G_UNLIKELY(db == NULL || bad(key) || bad(val)) {
@@ -1416,10 +1420,13 @@ inserted:
 	 * to the database being rebuilt.  We need to force DBM_REPLACE because
 	 * we do not know whether the key already exists in the copy and the
 	 * rebuilt database needs to hold the freshest copy of the data.
+	 *
+	 * We do not need to check for the returned value of storepair() since
+	 * ioerr() will be called on db->rdb on I/O errors.
 	 */
 
 	if G_UNLIKELY(db->rdb != NULL)
-		storepair(db->rdb, key, val, DBM_REPLACE, NULL);
+		(void) storepair(db->rdb, key, val, DBM_REPLACE, NULL);
 
 	/*
 	 * After a split, we force a physical flush of the page even if they
@@ -1555,8 +1562,11 @@ makroom(DBM *db, long int hash, size_t need)
 
 			oldtail = lseek(db->pagf, 0L, SEEK_END);
 			while (OFF_PAG(newp) > oldtail) {
-				if (lseek(db->pagf, 0L, SEEK_END) < 0 ||
-				    write(db->pagf, zer, DBM_PBLKSIZ) < 0) {
+				if (
+					lseek(db->pagf, 0L, SEEK_END) < 0 ||
+				    write(db->pagf, zer, DBM_PBLKSIZ) < 0
+				) {
+					ioerr(db, TRUE);
 					return FALSE;
 				}
 				oldtail += DBM_PBLKSIZ;
@@ -2413,11 +2423,15 @@ sdbm_deletekey(DBM *db)
 	 * If concurrently rebuilding, make sure we replicate the deletion
 	 * to the database being rebuilt.  We may not have the key there yet
 	 * though, so we do not choke on errors.
+	 *
+	 * We ignore errors from sdbm_delete() since I/O errors will be flagged
+	 * on the db->rdb descriptor by the operation but this has no impact
+	 * on the current db itself.
 	 */
 
 	if G_UNLIKELY(db->rdb != NULL) {
 		datum key = getnkey(db, db->pagbuf, db->keyptr);
-		sdbm_delete(db->rdb, key);
+		(void) sdbm_delete(db->rdb, key);
 	}
 
 	/*

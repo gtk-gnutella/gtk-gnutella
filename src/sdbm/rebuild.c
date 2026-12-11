@@ -248,10 +248,13 @@ rebuild_copy(const datum key, const datum value, void *arg)
 	 * since all writes to `db' are replicated to `db->rdb', it means the
 	 * data is already up-to-date if it exists for a key.  Hence we use
 	 * the DBM_INSERT flag to avoid replacing existing data.
+	 *
+	 * We do not need to check for the returned value of sdbm_store(). If it
+	 * returns -1 due to an I/O error, db->rdb will have been flagged
+	 * appropriately already by the processing code through an ioerr() call.
 	 */
 
-	if (-1 == sdbm_store(db->rdb, key, value, DBM_INSERT))
-		ioerr(db, TRUE);
+	(void) sdbm_store(db->rdb, key, value, DBM_INSERT);
 }
 
 /**
