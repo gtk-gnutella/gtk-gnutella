@@ -56,7 +56,7 @@ sdbm_can_rebuild(const DBM *db, bool async)
 		errno = EBUSY;		/* Already iterating */
 		return FALSE;
 	}
-	if (async && db->rdb != NULL) {
+	if (db->rdb != NULL) {
 		errno = EBUSY;		/* Already rebuilding concurrently */
 		return FALSE;
 	}
