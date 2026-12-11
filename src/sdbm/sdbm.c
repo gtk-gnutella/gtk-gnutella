@@ -3287,6 +3287,9 @@ sdbm_clear(DBM *db)
 	result = 0;
 
 done:
+#ifdef LRU
+	db->dirbuf_dirty = FALSE;
+#endif
 	sdbm_return(db, result);
 
 error:
