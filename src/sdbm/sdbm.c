@@ -267,6 +267,7 @@ sdbm_free(DBM *db)
 		sdbm_thread_safe(db, FALSE);
 #endif
 
+	HFREE_NULL(db->name);
 	db->magic = 0;
 	WFREE(db);
 }
