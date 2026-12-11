@@ -2861,7 +2861,7 @@ sdbm_shrink(DBM *db)
 
 		r = compat_pread(db->pagf, VARLEN(count), offset);
 		if G_UNLIKELY(-1 == r || r != sizeof count)
-			return FALSE;
+			goto error;
 
 	computed:
 		if (count != 0)
