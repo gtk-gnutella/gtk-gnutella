@@ -1238,9 +1238,22 @@ readbuf(DBM *db, long num, bool *loaded)
 	if (cp != NULL) {
 		sdbm_lru_cpage_valid(cp, db);
 
-		if (!cp->wired)
+		if G_UNLIKELY(cp->wired) {
+			/* A wired page could have been invalidated : re-read it then */
+			cached = !cp->invalid;
+			if (cp->invalid) {
+				if (!readpag(db, cp->page, num))
+					return FALSE;
+				ATOMIC_INC(&cp->mstamp);	/* Content may have changed */
+				cp->invalid = FALSE;		/* Was just refreshed from disk */
+				cp->dirty = FALSE;
+			}
+		} else {
+			/* An unwired page is always valid */
+			g_assert(!cp->invalid);
 			elist_moveto_head(&cache->lru, cp);
-		cached = TRUE;
+			cached = TRUE;
+		}
 		cache->rhits++;
 	} else {
 		cp = getcpage(db, num);
