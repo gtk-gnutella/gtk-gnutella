@@ -17,6 +17,9 @@
 #include "tune.h"
 #include "private.h"
 #include "pair.h"
+#ifdef BIGDATA
+#include "big.h"
+#endif
 
 #include "lib/override.h"		/* Must be the last header included */
 
@@ -55,12 +58,22 @@ sdbm_chkpage(const char *pag)
 		unsigned ino_end = (n + 1) * sizeof(unsigned short);
 		off = DBM_PBLKSIZ;
 		for (ino++; n > 0; ino += 2) {
-			unsigned short koff = poffset(ino[0]);
-			unsigned short voff = poffset(ino[1]);
+			unsigned koff = poffset(ino[0]);
+			unsigned voff = poffset(ino[1]);
 			if G_UNLIKELY(koff > off || voff > off || voff > koff)
 				return FALSE;
 			if G_UNLIKELY(koff < ino_end || voff < ino_end)
 				return FALSE;
+#ifdef BIGDATA
+			/* An indirection needs a length and at least one block number. */
+			if (
+				is_big(ino[0]) &&
+				off - koff < 2 * sizeof(uint32) + 2 * BIG_KEYSAVED
+			)
+				return FALSE;
+			if (is_big(ino[1]) && koff - voff < 2 * sizeof(uint32))
+				return FALSE;
+#endif
 			off = voff;
 			n -= 2;
 		}
