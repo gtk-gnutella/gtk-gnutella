@@ -105,7 +105,9 @@ loose_deleted(struct sdbm_pair *pv, int pcnt, int n)
 	removed = pv[n].klen + pv[n].vlen;	/* Total length in page */
 	ARRAY_REMOVE(pv, n, pcnt);
 
-	for (i = pcnt - 1; i >= n; i--) {
+	/* Start at index 'pcnt - 2' since we removed one item from pv[] */
+
+	for (i = pcnt - 2; i >= n; i--) {
 		struct sdbm_pair *p = &pv[i];
 
 		p->koff += removed;		/* Move towards end of page */
