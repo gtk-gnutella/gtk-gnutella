@@ -137,7 +137,7 @@ loose_process(struct loose_vars *v,
 	struct sdbm_pair *pv;
 	size_t kept = 0, restarted = 0, processed = 0;
 	int n;
-	bool locked;
+	bool locked = FALSE;
 
 	assert_sdbm_locked(v->db);
 	g_assert(pag != NULL);
