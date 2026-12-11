@@ -406,13 +406,18 @@ flush_dirtypag(const DBM *db)
 
 	ELIST_FOREACH_DATA(&cache->lru, cp) {
 		sdbm_lru_cpage_valid(cp, db);
+		g_assert(!cp->invalid);
 		if (!flush_cpage(cp, &amount, &saved_errno))
 			break;
 	}
 
-	if (saved_errno != 0) {
+	/* Only flush wired pages if OK so far */
+
+	if (0 == saved_errno) {
 		ELIST_FOREACH_DATA(&cache->wired, cp) {
 			sdbm_lru_cpage_valid(cp, db);
+			if (cp->invalid)
+				continue;
 			if (!flush_cpage(cp, &amount, &saved_errno))
 				break;
 		}
