@@ -888,19 +888,15 @@ freepage:
 			s_warning("sdbm: \"%s\": cannot flush dirty unwired page #%ld: %m",
 				sdbm_name(db), cp->numpag);
 
-			if (!hevset_contains(cache->pagnum, &cp->numpag)) {
-				elist_prepend(&cache->lru, cp);
-				hevset_insert(cache->pagnum, &cp->numpag);
-				cnt = elist_count(&cache->lru);
-				s_warning("sdbm: \"%s\": added page #%ld to LRU cache "
-					"(holds %zu page%s",
-					sdbm_name(db), cp->numpag, PLURAL(cnt));
-			} else {
-				cnt = elist_count(&cache->lru);
-				s_critical("sdbm: \"%s\": page #%ld was already in LRU cache "
-					"(holds %zu page%s",
-					sdbm_name(db), cp->numpag, PLURAL(cnt));
-			}
+			g_assert(hevset_contains(cache->pagnum, &cp->numpag));
+
+			elist_moveto_head(&cache->lru, cp);
+			cnt = elist_count(&cache->lru);
+			s_warning("sdbm: \"%s\": keeping dirty page #%ld in LRU cache "
+				"(holds %zu page%s)",
+				sdbm_name(db), cp->numpag, PLURAL(cnt));
+
+			return;
 		}
 	}
 
