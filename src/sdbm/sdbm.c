@@ -966,12 +966,14 @@ flush_dirbuf(DBM *db)
 }
 
 static void
-sdbm_unlink_file(const char *name, const char *path)
+sdbm_unlink_file(const DBM *db, const char *path)
 {
 	g_assert(path != NULL);
 
-	if (-1 == unlink(path))
-		s_critical("sdbm: \"%s\": cannot unlink \"%s\": %m", name, path);
+	if (-1 == unlink(path) && errno != ENOENT) {
+		s_critical("sdbm: \"%s\": cannot unlink \"%s\": %m",
+			sdbm_name(db), path);
+	}
 }
 
 /**
@@ -1022,11 +1024,11 @@ sdbm_close_internal(DBM *db, bool clearfiles, bool destroy)
 	log_sdbm_warnings(db);
 
 	if (clearfiles) {
-		sdbm_unlink_file(sdbm_name(db), db->dirname);
-		sdbm_unlink_file(sdbm_name(db), db->pagname);
+		sdbm_unlink_file(db, db->dirname);
+		sdbm_unlink_file(db, db->pagname);
 #ifdef BIGDATA
-		if (db->datname != NULL && file_exists(db->datname))
-			sdbm_unlink_file(sdbm_name(db), db->datname);
+		if (db->datname != NULL)
+			sdbm_unlink_file(db, db->datname);
 #endif	/* BIGDATA */
 	}
 
