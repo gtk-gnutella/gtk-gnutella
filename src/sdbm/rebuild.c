@@ -351,7 +351,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		 */
 
 		if G_UNLIKELY(sdbm_error(ndb)) {
-			errno = EIO;
+			error = EIO;
 			goto error;
 		}
 
