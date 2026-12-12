@@ -511,6 +511,7 @@ sdbm_thread_safe(DBM *db, bool on)
 			s_error("%s(): sdbm \"%s\" has %d references but isn't thread-safe",
 				G_STRFUNC, sdbm_name(db), db->refcnt);
 		}
+		(void) sdbm_name(db);	/* Initialize before publishing the lock */
 		WALLOC0(db->lock);
 		qlock_recursive_init(db->lock);
 		XMALLOC0_ARRAY(db->returned, THREAD_MAX);
@@ -645,7 +646,7 @@ sdbm_unref(DBM **db_ptr)
 
 	if (NULL != (db = *db_ptr)) {
 		sdbm_check(db);
-		g_assert(db->refcnt > 0);
+		g_assert(atomic_int_get(&db->refcnt) > 0);
 
 		if (atomic_int_dec_is_zero(&db->refcnt)) {
 			closed = TRUE;
@@ -894,6 +895,10 @@ fetch_pagbuf(DBM *db, long pagnum)
 			db->pagbno = pagnum;
 			return TRUE;
 		} else {
+#ifdef LRU
+			lru_invalidate(db, pagnum);
+			db->pagbuf = NULL;
+#endif
 			db->pagbno = -1;
 			return FALSE;
 		}
@@ -967,6 +972,9 @@ flush_dirbuf(DBM *db)
 		sdbm_name(db), db->dirbno,
 		-1 == w ? english_strerror(errno) : "Partial write");
 
+	if (w >= 0)
+		errno = EIO;		/* Also return EIO on partial writes */
+
 	ioerr(db, TRUE);
 	return FALSE;
 }
@@ -1002,8 +1010,7 @@ sdbm_close_internal(DBM *db, bool clearfiles, bool destroy)
 #endif
 
 #ifdef LRU
-	if (is_valid_fd(db->pagf))
-		lru_close(db);
+	lru_close(db);
 #else
 	WFREE_NULL(db->pagbuf, DBM_PBLKSIZ);
 #endif	/* LRU */
@@ -1078,14 +1085,14 @@ sdbm_can_release(DBM *db, const char *caller, const char *what)
 
 #ifdef THREADS
 	/* When coming from sdbm_unref(), refcnt will be 0 due to decrementing */
-	g_assert(db->refcnt >= 0);
-	if (db->refcnt >= 2) {
-		s_carp("%s(): attempting to %s SDBM \"%s\" (still has %d ref%s)",
-			caller, what, sdbm_name(db), PLURAL(db->refcnt));
-
-		atomic_int_dec(&db->refcnt);
-		g_assert(db->refcnt >= 0);
-		return FALSE;
+	{
+		int refs = atomic_int_get(&db->refcnt);
+		g_assert(refs >= 0);
+		if (refs > 0 && !atomic_int_dec_is_zero(&db->refcnt)) {
+			s_carp("%s(): attempting to %s SDBM \"%s\" (still has %d ref%s)",
+				caller, what, sdbm_name(db), PLURAL(refs));
+			return FALSE;
+		}
 	}
 #else	/* !THREADS */
 	(void) caller;
@@ -1633,6 +1640,9 @@ makroom(DBM *db, long int hash, size_t need)
 			 */
 
 			db->pagbno = newp;
+#ifdef LRU
+			modifypag(db, pag);
+#endif
 			memcpy(pag, New, DBM_PBLKSIZ);
 		}
 #ifdef LRU
@@ -1656,9 +1666,12 @@ makroom(DBM *db, long int hash, size_t need)
 			}
 		}
 #endif	/* LRU */
-		else if G_UNLIKELY((
-			db->pagwrite++,
-			compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp)) < 0)
+		else if G_UNLIKELY(
+			(
+				db->pagwrite++,
+				DBM_PBLKSIZ !=
+					compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
+			)
 		) {
 			s_warning("sdbm: \"%s\": cannot flush new page #%ld: %m",
 				sdbm_name(db), newp);
@@ -1773,6 +1786,7 @@ restore:
 			goto failed;
 		}
 		pag = db->pagbuf;		/* Must refresh pointer to current page */
+		modifypag(db, pag);		/* About to anyway... */
 #endif
 
 		db->pagbno = curbno;
@@ -1808,7 +1822,10 @@ restore:
 		lru_invalidate(db, newp);	/* We're about to commit a newer version */
 #endif
 		memset(New, 0, DBM_PBLKSIZ);
-		if (compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp)) < 0) {
+		if (
+			DBM_PBLKSIZ !=
+				compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
+		) {
 			s_critical("sdbm: \"%s\": cannot zero-back new split page #%ld: %m",
 				sdbm_name(db), newp);
 			ioerr(db, TRUE);
@@ -2161,8 +2178,12 @@ static bool
 getpage(DBM *db, long int hash)
 {
 	long pagb;
+	ulong errors = db->read_errors + db->write_errors;
 
 	pagb = getpageb(db, hash, TRUE);
+
+	if (errors != db->read_errors + db->write_errors)
+		return FALSE;
 
 	if G_UNLIKELY(!fetch_pagbuf(db, pagb))
 		return FALSE;
@@ -2258,7 +2279,10 @@ fetch_dirbuf(DBM *db, long dirb)
 
 		db->dirread++;
 		got = compat_pread(db->dirf, db->dirbuf, DBM_DBLKSIZ, OFF_DIR(dirb));
-		if G_UNLIKELY(got < 0) {
+		if G_UNLIKELY(got < 0 || (got != 0 && got != DBM_DBLKSIZ)) {
+			if (got > 0)
+				errno = EIO;
+			db->dirbno = -1;
 			s_critical("sdbm: \"%s\": could not read dir page #%ld: %m",
 				sdbm_name(db), dirb);
 			ioerr(db, FALSE);
@@ -2811,6 +2835,9 @@ sdbm_shrink(DBM *db)
 
 	sdbm_synchronize(db);
 
+	if (-1 == sdbm_sync(db))
+		goto error;
+
 	if G_UNLIKELY(db->flags & DBM_BROKEN) {
 		errno = ESTALE;
 		goto error;
@@ -2860,8 +2887,11 @@ sdbm_shrink(DBM *db)
 #endif
 
 		r = compat_pread(db->pagf, VARLEN(count), offset);
-		if G_UNLIKELY(-1 == r || r != sizeof count)
+		if G_UNLIKELY(-1 == r || r != sizeof count) {
+			if (r >= 0)
+				errno = EIO;
 			goto error;
+		}
 
 	computed:
 		if (count != 0)
@@ -2970,7 +3000,7 @@ sdbm_shrink(DBM *db)
 no_idx_change:
 
 #ifdef BIGDATA
-	if G_UNLIKELY(!big_shrink(db))
+	if G_UNLIKELY(db->big != NULL && !big_shrink(db))
 		goto error;
 #endif
 
@@ -3195,7 +3225,7 @@ sdbm_rename(DBM *db, const char *base)
 #ifdef BIGDATA
 	if (db->datname != NULL) {
 		datname = h_strconcat(base, DBM_DATFEXT, NULL_PTR);
-		if (NULL == pagname) {
+		if (NULL == datname) {
 			errno = ENOMEM;
 			goto error;
 		}
@@ -3268,28 +3298,28 @@ sdbm_clear(DBM *db)
 		goto error;
 	db->pagbno = -1;
 	db->pagtail = 0L;
+#ifdef LRU
+	lru_discard(db, 0);
+#endif
 	if G_UNLIKELY(-1 == ftruncate(db->dirf, 0))
 		goto error;
 	db->dirbno = -1;
+#ifdef LRU
+	db->dirbuf_dirty = FALSE;
+#endif
 	db->maxbno = 0;
 	db->curbit = 0;
 	db->hmask = 0;
 	db->blkptr = 0;
 	db->keyptr = 0;
-#ifdef LRU
-	lru_discard(db, 0);
-#endif
 	sdbm_clearerr(db);
 #ifdef BIGDATA
-	if G_UNLIKELY(!big_clear(db))
+	if G_UNLIKELY(db->big != NULL && !big_clear(db))
 		goto error;
 #endif
 	result = 0;
 
 done:
-#ifdef LRU
-	db->dirbuf_dirty = FALSE;
-#endif
 	sdbm_return(db, result);
 
 error:
@@ -3532,7 +3562,7 @@ sdbm_datfno(DBM *db)
 	if G_UNLIKELY(db->flags & DBM_BROKEN) {
 		fno = -1;
 	} else {
-		fno = big_datfno(db);
+		fno = db->big != NULL ? big_datfno(db) : -1;
 	}
 #else
 	fno = -1;
