@@ -137,9 +137,9 @@ loose_process(struct loose_vars *v,
 	ulong cur_mstamp = mstamp;
 	int cur_cnt = cnt;
 	struct sdbm_pair *pv;
-	size_t kept = 0, restarted = 0, processed = 0;
+	size_t kept = 0, restarted = 0;
 	int n;
-	bool locked = FALSE;
+	bool locked = v->allkeys;	/* Need to keep page locked to get all keys */
 
 	assert_sdbm_locked(v->db);
 	g_assert(pag != NULL);
@@ -155,20 +155,23 @@ loose_process(struct loose_vars *v,
 	 */
 
 	WALLOC_ARRAY(pv, cnt);
-	cur_cnt = readpairv(v->db, pag, pv, cnt, !v->allkeys);
+	cur_cnt = readpairv(v->db, pag, pv, cnt, TRUE);
 
-	g_assert(cur_cnt == cnt);	/* Since we still hold the lock on the DB */
-
-	if (v->allkeys) {
-		/*
-		 * Since they want all the keys, we need to keep the page locked to
-		 * prevent concurrent updates whilst we process the page and avoid
-		 * a key being processed twice.
-		 */
-
-		locked = TRUE;
-		v->stats->locked++;
+	if (cur_cnt != cnt) {
+		/* Malformed page, should never happen */
+		s_warning("%s(): sdbm \"%s\": skipping malformed page #%ld",
+				G_STRFUNC, sdbm_name(v->db), num);
+		goto done;
 	}
+
+	/*
+	 * When they want all the keys, we need to keep the page locked to
+	 * prevent concurrent updates whilst we process the page and avoid
+	 * a key being processed twice.
+	 */
+
+	if (locked)
+		v->stats->locked++;
 
 restart:
 
@@ -179,12 +182,11 @@ restart:
 	 * the page -- that will guarantee no concurrent modification can happen.
 	 */
 
-	if G_UNLIKELY(restarted++ > LOOSE_RESTART_MAX) {
+	if G_UNLIKELY(restarted++ > LOOSE_RESTART_MAX && !locked) {
 		assert_sdbm_locked(v->db);
-		g_assert(!locked);
 		cur_mstamp = lru_wired_mstamp(v->db, pag);
 		v->stats->locked++;
-		locked = TRUE;		/* Keep DB locked throughout page processing */
+		locked = TRUE;		/* Keep DB locked throughout page processing now */
 	}
 
 	/*
@@ -198,7 +200,8 @@ restart:
 	for (n = 0; n < cur_cnt; n++) {
 		datum d, *key = NULL, *value = NULL;
 		struct sdbm_pair *p = &pv[n];
-		bool restart, deleted = FALSE;
+		bool restart;
+		uint khash = p->khash;
 
 		g_assert(n >= 0 && n < cnt);	/* `cnt', the physical size of pv[] */
 
@@ -260,7 +263,6 @@ restart:
 		 * buffer, ready to be processed.
 		 */
 
-		processed++;
 		v->stats->items++;
 
 		/*
@@ -273,38 +275,21 @@ restart:
 			sdbm_unsynchronize(v->db);
 
 		if (v->type->deleting) {
-			if ((*v->type->u.cbr)(*key, *value, v->arg)) {
-				int r;
-				bool refused = FALSE;
+			bool remove = (*v->type->u.cbr)(*key, *value, v->arg);
 
+			/* Keep the lock from the modification check through deletion */
+
+			if (!locked)
+				sdbm_synchronize(v->db);
+
+			if (remove) {
 				v->stats->deletions++;
-
-				/*
-				 * Be extra safe: if something changed on the page, we do not
-				 * delete the entry because the callback could have made a
-				 * wrong decision.  We cannot know whether it is the pair
-				 * that we want to delete that was targeted by the concurrent
-				 * update though.
-				 */
-
-				if (locked) {
-					r = sdbm_delete(v->db, *key);
-				} else {
-					sdbm_synchronize(v->db);
-
-					if G_LIKELY(cur_mstamp == lru_wired_mstamp(v->db, pag))
-						r = sdbm_delete(v->db, *key);
-					else
-						refused = TRUE;
-
-					sdbm_unsynchronize(v->db);
-				}
-
-				if G_UNLIKELY(refused) {
+				if (cur_mstamp != lru_wired_mstamp(v->db, pag)) {
+					/* Refuse deletion, page was modified when we lost the lock */
 					kept++;
 					v->stats->kept++;
 					v->stats->deletion_refused++;
-				} else if (-1 == r) {
+				} else if (-1 == sdbm_delete(v->db, *key)) {
 					s_critical_once_per(LOG_PERIOD_SECOND,
 						"%s(): sdbm \"%s\": cannot delete key on page #%ld: %m",
 						G_STRFUNC, sdbm_name(v->db), num);
@@ -322,12 +307,11 @@ restart:
 					 * the last pair we were supposed to process.
 					 */
 
-					if G_LIKELY(n != cur_cnt - 1) {
+					if (n != cur_cnt - 1)
 						loose_deleted(pv, cur_cnt, n);
-						cur_cnt--;		/* One less pair to process */
-						n--;			/* Stay at same index in next loop */
-						deleted = TRUE;	/* In case we restart below */
-					}
+
+					cur_cnt--;
+					n--;
 				}
 			} else {
 				kept++;
@@ -338,10 +322,10 @@ restart:
 				(*v->type->u.cb)(*key, *value, v->arg);
 			kept++;
 			v->stats->kept++;
-		}
 
-		if (!locked)
-			sdbm_synchronize(v->db);
+			if (!locked)
+				sdbm_synchronize(v->db);
+		}
 
 		/*
 		 * If we detect a mismatch in the wired page modification stamp,
@@ -352,27 +336,29 @@ restart:
 		 * processed based on their hash.
 		 */
 
-		restart = !locked && cur_mstamp != lru_wired_mstamp(v->db, pag);
+		restart = cur_mstamp != lru_wired_mstamp(v->db, pag);
 
 		if G_UNLIKELY(restart) {
-			g_assert(!v->allkeys);	/* Otherwise we lock the page! */
-
-			if (deleted && n != cur_cnt - 1)
-				n++;		/* Undo n-- above since we processed that key */
-
-			/*
-			 * Record all the processed keys so far to ensure we do not
-			 * reprocess the same keys over and over.
-			 *
-			 * We do that now, when we know we have to restart, to not
-			 * add undue overhead in the regular case where no restart
-			 * will be required.
-			 */
-
-			while (n-- > 0) {
-				p = &pv[n];
-				hset_insert(v->seen, uint_to_pointer(p->khash));
+			if (locked) {
+				/* Locked callbacks must not mutate the database themselves */
+				s_warning("%s(): sdbm \"%s\": page #%ld changed during traversal",
+					G_STRFUNC, sdbm_name(v->db), num);
+				/* Continue anyway */
 			}
+
+			/* Include the current key even when its vector entry was removed */
+			hset_insert(v->seen, uint_to_pointer(khash));
+
+			{
+				int i;
+
+				for (i = 0; i <= n; i++)
+					hset_insert(v->seen, uint_to_pointer(pv[i].khash));
+			}
+
+			/* Reload page before using it again */
+			if (!lru_wired_refresh(v->db, pag))
+				break;
 
 			/*
 			 * We need to refresh the page, but we limit ourselves to the
@@ -390,6 +376,7 @@ restart:
 		}
 	}
 
+done:
 	WFREE_ARRAY(pv, cnt);
 
 	assert_sdbm_locked(v->db);
@@ -412,10 +399,14 @@ loose_pagtail(const DBM *db)
 	assert_sdbm_locked(db);
 
 	pagtail = lseek(db->pagf, 0L, SEEK_END);
+
+	if (pagtail < 0)
+		return 0;				/* Cannot lseek(), act as if file was empty */
+
 	lrutail = lru_tail_offset(db);
 
 	if (lrutail > pagtail)
-		pagtail = lrutail - 1;		/* This is the true current DB end */
+		pagtail = lrutail;		/* This is the true current DB end */
 
 	return pagtail;
 }
@@ -440,10 +431,10 @@ loose_is_before_end(const DBM *db, long b, fileoffset_t *pagtail)
 	 * previously determined.
 	 */
 
-	if (off <= *pagtail)
+	if (off < *pagtail)
 		return TRUE;
 
-	return off <= (*pagtail = loose_pagtail(db));	/* Updates pagtail */
+	return off < (*pagtail = loose_pagtail(db));	/* Updates pagtail */
 }
 
 /**
@@ -514,6 +505,11 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 
 	sdbm_synchronize(db);
 
+	if (db->flags & DBM_BROKEN) {
+		errno = ESTALE;
+		goto done;
+	}
+
 	/*
 	 * Start at page 0, skipping any page we can't read.
 	 */
@@ -575,9 +571,7 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 				 * further slow down our concurrent processing.
 				 *
 				 * NB: we don't need the SDBM lock to update the stats because
-				 * this variable is not going to be shared by callers, unless
-				 * it is the dummy stats structure at which point we don't care
-				 * about concurrent updates.
+				 * each traversal owns its statistics structure.
 				 */
 
 				if (elapsed > 1200) {
@@ -613,6 +607,7 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 		}
 	}
 
+done:
 	sdbm_unsynchronize(db);
 
 	hset_free_null(&v.seen);
@@ -621,16 +616,6 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 
 	return n;
 }
-
-/*
- * It should be less costly to update a dummy structure than have code check
- * for a NULL variable to avoid updating the stats.  This is what this dummy
- * structure is for!
- *
- * Hence we do not care about it being global and possibly concurrently updated
- * given its values are never going to be processed.
- */
-static struct sdbm_loose_stats loose_dummy_stats;
 
 /**
  * Loosely iterate on the whole database, applying callback on each item
@@ -684,7 +669,9 @@ sdbm_loose_foreach_stats(DBM *db, int flags, sdbm_cb_t cb, void *arg,
 size_t
 sdbm_loose_foreach(DBM *db, int flags, sdbm_cb_t cb, void *arg)
 {
-	return sdbm_loose_foreach_stats(db, flags, cb, arg, &loose_dummy_stats);
+	struct sdbm_loose_stats stats;
+
+	return sdbm_loose_foreach_stats(db, flags, cb, arg, &stats);
 }
 
 /**
@@ -740,8 +727,9 @@ sdbm_loose_foreach_remove_stats(DBM *db, int flags, sdbm_cbr_t cb, void *arg,
 size_t
 sdbm_loose_foreach_remove(DBM *db, int flags, sdbm_cbr_t cb, void *arg)
 {
-	return sdbm_loose_foreach_remove_stats(db, flags, cb, arg,
-		&loose_dummy_stats);
+	struct sdbm_loose_stats stats;
+
+	return sdbm_loose_foreach_remove_stats(db, flags, cb, arg, &stats);
 }
 
 #else	/* !LRU */

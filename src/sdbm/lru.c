@@ -351,6 +351,7 @@ writebuf(struct lru_cpage *cp)
 {
 	sdbm_lru_cpage_check(cp);
 	assert_sdbm_locked(cp->db);
+	g_assert(!cp->invalid);
 
 	if (!flushpag(cp->db, cp->page, cp->numpag))
 		return FALSE;
@@ -376,7 +377,7 @@ flush_cpage(struct lru_cpage *cp, ssize_t *amount, int *error)
 			(*amount)++;
 			return TRUE;
 		} else {
-			*error = errno;
+			*error = errno != 0 ? errno : EIO;
 			return FALSE;
 		}
 	}
@@ -762,6 +763,11 @@ lru_wire(DBM *db, long num, ulong *mstamp)
 		}
 		cp->numpag = num;
 		hevset_insert(cache->pagnum, cp);
+	} else if (cp->invalid) {
+		if (!readpag(db, cp->page, num))
+			return NULL;
+		cp->invalid = FALSE;
+		ATOMIC_INC(&cp->mstamp);
 	}
 
 	g_assert(cp->wired);
@@ -790,6 +796,31 @@ lru_wired_mstamp(DBM *db, const char *pag)
 
 	atomic_mb();
 	return cp->mstamp;
+}
+
+/**
+ * Reload an invalid wired page before restarting a loose traversal.
+ *
+ * @return FALSE when an invalidated page could not be refreshed from disk.
+ */
+bool
+lru_wired_refresh(DBM *db, const char *pag)
+{
+	struct lru_cpage *cp = sdbm_lru_cpage_get(db, pag, FALSE);
+
+	assert_sdbm_locked(db);
+	g_assert(cp != NULL && cp->wired);
+
+	if (!cp->invalid)
+		return TRUE;
+
+	if (!readpag(db, cp->page, cp->numpag))
+		return FALSE;
+
+	cp->invalid = FALSE;
+	ATOMIC_INC(&cp->mstamp);
+
+	return TRUE;
 }
 
 /**
@@ -891,7 +922,9 @@ freepage:
 
 			g_assert(hevset_contains(cache->pagnum, &cp->numpag));
 
-			elist_moveto_head(&cache->lru, cp);
+			/* The cache limit is soft when the only current copy is dirty */
+
+			elist_prepend(&cache->lru, cp);
 			cnt = elist_count(&cache->lru);
 			s_warning("sdbm: \"%s\": keeping dirty page #%ld in LRU cache "
 				"(holds %zu page%s)",
@@ -965,6 +998,7 @@ dirtypag(DBM *db, bool force)
 		return TRUE;
 	}
 
+	cp->dirty = TRUE;		/* Retain the current image for a retry */
 	return FALSE;
 }
 
@@ -1068,6 +1102,7 @@ getcpage(DBM *db, long num)
 	 */
 
 	cp->numpag = num;
+	cp->invalid = FALSE;
 	hevset_insert(cache->pagnum, cp);
 
 	g_assert_log(hevset_count(cache->pagnum) ==
@@ -1103,7 +1138,7 @@ lru_cached_page(DBM *db, long num)
 			(SDBM_LRU_CPAGE_MAGIC == cp->magic && db == cp->db));
 	}
 
-	return NULL == cp ? NULL : cp->page;
+	return (NULL == cp || cp->invalid) ? NULL : cp->page;
 }
 
 static bool
@@ -1213,6 +1248,8 @@ lru_invalidate(DBM *db, long bno)
 		if (cp->wired) {
 			ATOMIC_INC(&cp->mstamp);
 			cp->invalid = TRUE;
+			cp->dirty = FALSE;
+			memset(cp->page, 0, DBM_PBLKSIZ);
 		} else {
 			bool found;
 			elist_remove(&cache->lru, cp);
@@ -1237,6 +1274,9 @@ lru_tail_offset(const DBM *db)
 	const struct lru_cache *cache = db->cache;
 	const struct lru_cpage *cp;
 	long bno = -1;
+
+	if G_UNLIKELY(NULL == cache)
+		return 0;
 
 	sdbm_lru_check(cache);
 	assert_sdbm_locked(db);
@@ -1291,14 +1331,17 @@ readbuf(DBM *db, long num, bool *loaded)
 				ATOMIC_INC(&cp->mstamp);	/* Content may have changed */
 				cp->invalid = FALSE;		/* Was just refreshed from disk */
 				cp->dirty = FALSE;
+				cache->rmisses++;
+			} else {
+				cache->rhits++;
 			}
 		} else {
 			/* An unwired page is always valid */
 			g_assert(!cp->invalid);
 			elist_moveto_head(&cache->lru, cp);
 			cached = TRUE;
+			cache->rhits++;
 		}
-		cache->rhits++;
 	} else {
 		cp = getcpage(db, num);
 		if (NULL == cp)
@@ -1386,6 +1429,8 @@ cachepag(DBM *db, char *pag, long num)
 		 * Supersede cached page with new page created by makroom().
 		 */
 
+		modifypag(db, cpag);
+		cp->invalid = FALSE;
 		memmove(cpag, pag, DBM_PBLKSIZ);
 
 		if (cache->write_deferred) {
@@ -1393,12 +1438,14 @@ cachepag(DBM *db, char *pag, long num)
 		} else {
 			cp->dirty = !flushpag(db, pag, num);
 		}
-		return TRUE;
+		return !cp->dirty || cache->write_deferred;
 	} else if (cache->write_deferred) {
 		cp = getcpage(db, num);
 		if (NULL == cp)
 			return FALSE;
 
+		modifypag(db, cp->page);
+		cp->invalid = FALSE;
 		memmove(cp->page, pag, DBM_PBLKSIZ);
 		cp->dirty = TRUE;
 		return TRUE;
@@ -1480,9 +1527,20 @@ readpag(DBM *db, char *pag, long num)
 		}
 
 		memset(pag, 0, DBM_PBLKSIZ);
+
+		if (got != 0) {
+			errno = EIO;
+			db->bad_pages++;
+			ioerr(db, FALSE);
+			return FALSE;
+		}
 	}
 
-	(void) lru_chkpage(db, pag, num);
+	if (!lru_chkpage(db, pag, num)) {
+		errno = EIO;
+		ioerr(db, FALSE);
+		return FALSE;
+	}
 
 	debug(("pag read: %ld\n", num));
 
@@ -1526,6 +1584,7 @@ flushpag(DBM *db, char *pag, long num)
 		} else {
 			s_critical("sdbm: \"%s\": could only flush %u bytes from page #%ld",
 				sdbm_name(db), (unsigned) w, num);
+			errno = EIO;
 		}
 		ioerr(db, TRUE);
 		db->flush_errors++;

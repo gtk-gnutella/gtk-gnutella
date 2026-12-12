@@ -6,6 +6,8 @@
 #define lru_invalidate sdbm__lru_invalidate
 #define lru_tail_offset sdbm__lru_tail_offset
 #define lru_wire sdbm__lru_wire
+#define lru_wired_mstamp sdbm__lru_wired_mstamp
+#define lru_wired_refresh sdbm__lru_wired_refresh
 #define lru_unwire sdbm__lru_unwire
 #define lru_page_log sdbm__lru_page_log
 #define readbuf sdbm__readbuf
@@ -39,6 +41,7 @@ void lru_invalidate(DBM *, long);
 fileoffset_t lru_tail_offset(const DBM *);
 const char *lru_wire(DBM *, long, ulong *);
 ulong lru_wired_mstamp(DBM *, const char *);
+bool lru_wired_refresh(DBM *db, const char *pag);
 void lru_unwire(DBM *, const char *);
 void lru_page_log(const DBM *, const char *);
 
