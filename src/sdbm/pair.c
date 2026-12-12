@@ -1091,6 +1091,8 @@ splpage(DBM *db, char *pag, char *pagzero, char *pagone, long int sbit)
 		pagcount(pagzero) + pagcount(pagone) + removed + dropped);
 
 	if G_UNLIKELY(dropped != 0) {
+		errno = EIO;
+		ioerr(db, FALSE);
 		db->removed_keys += dropped;
 		s_warning("sdbm: \"%s\": dropped %d/%d key%s (page inconsistency) "
 			"on page #%ld", sdbm_name(db),
@@ -1098,6 +1100,8 @@ splpage(DBM *db, char *pag, char *pagzero, char *pagone, long int sbit)
 	}
 
 	if G_UNLIKELY(removed != 0) {
+		errno = EIO;
+		ioerr(db, FALSE);
 		db->removed_keys += removed;
 		s_warning("sdbm: \"%s\": removed %d/%d key%s (unreadable, big) "
 			"on page #%ld", sdbm_name(db),
