@@ -1,4 +1,4 @@
-: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-255]
+: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-263]
 : $X-Id$
 
 case $CONFIG in
@@ -55,10 +55,10 @@ SED = $sed
 
 USRINC = $usrinc
 OBJECTS =   \$(OBJ)  \$(DBA_OBJ)  \$(DBU_OBJ)  \$(DBE_OBJ)  \$(DBT_OBJ)
-GLIB_CFLAGS =  $glibcflags
-GLIB_LDFLAGS =  $glibldflags
 COMMON_LIBS =  $libs
 SOURCES =   \$(SRC)  \$(DBA_SRC)  \$(DBU_SRC)  \$(DBE_SRC)  \$(DBT_SRC)
+GLIB_LDFLAGS =  $glibldflags
+GLIB_CFLAGS =  $glibcflags
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care
@@ -86,6 +86,7 @@ all:: .FORCE_DEPEND
 SRC = \
 	big.c \
 	chkpage.c \
+	fsck.c \
 	hash.c \
 	loose.c \
 	lru.c \
@@ -97,13 +98,14 @@ SRC = \
 OBJ = \
 	big.o \
 	chkpage.o \
+	fsck.o \
 	hash.o \
 	loose.o \
 	lru.o \
 	pair.o \
 	rebuild.o \
 	sdbm.o \
-	tmp.o 
+	tmp.o
 
 SDBM_FLAGS = -DSDBM -DDUFF
 
@@ -152,23 +154,25 @@ DBE_SRC = \
 
 DBT_SRC = \
 	dbt.c \
+	fsck-test.c \
 	util.c
 
 DBA_OBJ = \
 	dba.o \
-	util.o 
+	util.o
 
 DBU_OBJ = \
 	dbu.o \
-	util.o 
+	util.o
 
 DBE_OBJ = \
 	dbe.o \
-	util.o 
+	util.o
 
 DBT_OBJ = \
 	dbt.o \
-	util.o 
+	fsck-test.o \
+	util.o
 
 LDFLAGS =
 LIBS = -L. -lsdbm -L../lib -lshared $(GLIB_LDFLAGS) $(COMMON_LIBS)
@@ -325,4 +329,3 @@ Makefiles.SH::
 !NO!SUBS!
 chmod 644 Makefile
 $eunicefix Makefile
-

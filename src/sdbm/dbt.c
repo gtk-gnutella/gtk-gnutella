@@ -46,6 +46,8 @@
 #include "lib/override.h"
 
 extern void oops(char *fmt, ...) G_PRINTF(1, 2);
+extern void dbt_fsck_report(const char *, const char *, int flags);
+extern void dbt_fsck_test(const char *);
 
 static bool progress;
 static bool shrink, rebuild, thread_safe;
@@ -73,6 +75,7 @@ usage(void)
 	fprintf(stderr,
 		"Usage: %s [-abdeiklprstvwyABCDEFKMSTUVX] [-R seed] [-c pages]\n"
 		"       dbname [count]\n"
+		"       (or use -q source destination / -Q prefix)\n"
 		"  -a : rebuild the database asynchronously whilst testing\n"
 		"  -b : rebuild the database\n"
 		"  -c : set LRU cache size\n"
@@ -82,6 +85,7 @@ usage(void)
 		"  -k : use large keys\n"
 		"  -l : perform loose iteration test (implies -T)\n"
 		"  -p : show test progress\n"
+		"  -q : recover a closed database: dbt [-F] -q source destination\n"
 		"  -r : perform a read test\n"
 		"  -s : perform safe iteration test\n"
 		"  -t : show timing results for each test\n"
@@ -97,6 +101,7 @@ usage(void)
 		"  -F : enable DBM_SYNC (synchronize critical writes to disk)\n"
 		"  -K : use large keys with common head/tail parts\n"
 		"  -M : destructive concurrent rebuild / mutation regression test\n"
+		"  -Q : deterministic recovery regression test: dbt -Q prefix\n"
 		"  -R : seed for repeatable random key sequence\n"
 		"  -S : shrink database before testing\n"
 		"  -T : make database handle thread-safe\n"
@@ -888,12 +893,13 @@ main(int argc, char **argv)
 	bool wflag = 0, rflag = 0, iflag = 0, tflag = 0, sflag = 0;
 	bool eflag = 0, dflag = 0, bflag = 0, lflag = 0, xflag = 0;
 	bool stats = 0, count_items = 0, mflag = 0;
+	bool qflag = 0, Qflag = 0;
 	int wflags = 0;
 	int c;
 	const char *name;
 	long count;
 	long cache = 0;
-	const char options[] = "aAbBc:CdDeEFiklKMprR:sStTUvVwxXy";
+	const char options[] = "aAbBc:CdDeEFiklKMpqQrR:sStTUvVwxXy";
 
 	progstart(argc, argv);
 
@@ -950,6 +956,12 @@ main(int argc, char **argv)
 		case 'M':			/* concurrent rebuild mutation regression */
 			mflag++;
 			break;
+		case 'q':
+			qflag = TRUE;
+			break;
+		case 'Q':
+			Qflag = TRUE;
+			break;
 		case 'p':			/* show test progress */
 			progress++;
 			break;
@@ -1004,6 +1016,21 @@ main(int argc, char **argv)
 		usage();
 
 	name = argv[optind];
+
+	if (qflag || Qflag) {
+		if (qflag == Qflag || argc != (qflag ? 2 : 1) ||
+			wflag || rflag || iflag || lflag || eflag || dflag || mflag ||
+			bflag || xflag || count_items || async_rebuild || rebuild || shrink ||
+			wflags || thread_safe || unlink_db || large_keys ||
+			large_values || randomize || cache || tflag || progress || stats ||
+			all_keys || loose_delete)
+			usage();
+		if (qflag)
+			dbt_fsck_report(name, argv[optind + 1], sync_disk ? DBM_SYNC : 0);
+		else
+			dbt_fsck_test(name);
+		return 0;
+	}
 
 	if (mflag) {
 		/* -M is destructive and does not cooperate with many other flags */

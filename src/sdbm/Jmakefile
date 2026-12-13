@@ -26,6 +26,7 @@
 SRC = \
 	big.c \
 	chkpage.c \
+	fsck.c \
 	hash.c \
 	loose.c \
 	lru.c \
@@ -65,6 +66,7 @@ DBE_SRC = \
 
 DBT_SRC = \
 	dbt.c \
+	fsck-test.c \
 	util.c
 
 DBA_OBJ = \

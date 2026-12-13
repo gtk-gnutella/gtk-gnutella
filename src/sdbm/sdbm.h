@@ -130,6 +130,63 @@ bool sdbm_chkpage(const char *);
 void sdbm_warn_if_not_separate(const DBM *db, const char *caller);
 
 /*
+ * Offline recovery into a separate database (never modifies the source).
+ * All counters describe physical occurrences, except recovered_pairs and
+ * the block counters (which count distinct blocks).
+ */
+struct sdbm_fsck_stats {
+	uint64 source_dir_bytes;	/* Logical file lengths at source opening */
+	uint64 source_pag_bytes;
+	uint64 source_dat_bytes;
+	uint64 output_dir_bytes;	/* Logical file lengths after output verification */
+	uint64 output_pag_bytes;
+	uint64 output_dat_bytes;
+	uint64 pages;				/* Physical pages attempted, including short tail */
+	uint64 empty_pages;
+	uint64 unreadable_pages;	/* I/O failure or short read */
+	uint64 malformed_pages;	/* Invalid offset table: whole page skipped */
+	uint64 pairs;				/* Candidates on structurally valid pages */
+	uint64 recovered_pairs;	/* Distinct keys in the output */
+	uint64 rejected_pairs;	/* Candidates whose key or value could not be used */
+	uint64 unreadable_keys;
+	uint64 unreadable_values;
+	uint64 unstorable_pairs;
+	uint64 misplaced_keys;	/* Known directory placement disagrees */
+	uint64 directory_errors;	/* Keys whose placement could not be determined */
+	uint64 duplicate_pairs;	/* Identical to the value retained at encounter */
+	uint64 conflicting_pairs;	/* Different from the value retained at encounter */
+	uint64 duplicate_replaced; /* Conflicts resolved in favour of current page */
+	uint64 big_keys;
+	uint64 big_values;
+	uint64 invalid_references; /* Malformed/out-of-range big datum (per datum) */
+	uint64 payload_read_errors; /* Big datums with incomplete payload reads */
+	uint64 missing_data;	/* Big datums with references to absent payload bytes */
+	uint64 bad_key_signatures; /* Big key head/tail mismatch */
+	uint64 shared_blocks;		/* Blocks referred to at least twice */
+	uint64 referenced_free_blocks;
+	uint64 unreferenced_blocks; /* Set bitmap bits without observed references */
+	uint64 rejected_pair_blocks; /* Blocks referenced only by rejected pairs */
+	uint64 allocated_past_eof; /* Set bits beyond last physical data block */
+	uint64 unreadable_bitmaps;
+	uint64 invalid_bitmaps;	/* Bitmap's own allocation bit is clear */
+	bool missing_directory;
+	int directory_open_error; /* Non-ENOENT error opening optional .dir */
+	bool partial_directory;
+	bool missing_dat_file;	/* Absent or empty .dat with big data references */
+	int data_open_error;	/* Non-ENOENT error opening optional .dat */
+	bool scan_complete;		/* All physical pages structurally inspected */
+	bool reference_scan_complete; /* No unknown references on skipped pages/vectors */
+	bool possible_data_loss;	/* Detected loss or unresolved record conflicts */
+	bool uncertain_payloads;	/* Allocation/ownership evidence is ambiguous */
+	bool suspicious_recovery; /* Possible data loss or uncertain payloads */
+	uint64 output_cleanup_errors; /* Failed unlinks after a fatal error */
+	bool output_complete;	/* Output flushed and independently verified */
+};
+
+int sdbm_fsck(const char *source, const char *dest, int flags,
+	struct sdbm_fsck_stats *stats);
+
+/*
  * Loose iteration support.
  */
 

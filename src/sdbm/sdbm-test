@@ -11,6 +11,9 @@ set -ex
 
 rm -f $DB.dir $DB.pag $DB.dat
 rm -f $DB.dir.* $DB.pag.* $DB.dat.*
+for fixture in "$DB.fsck-input" "$DB.fsck-output"; do
+    rm -f "$fixture.dir" "$fixture.pag" "$fixture.dat" "$fixture.tmp"
+done
 
 ./dbt -w $T $DB $SMALL
 ./dbt -r $T $DB $SMALL
@@ -78,6 +81,9 @@ done
 ./dbt -Mk -c 2 $DB $SMALL
 ./dbt -MF -c 2 -D $DB 128
 
+# Deterministic corruption recovery, independent of the mutation tests.
+./dbt -Q $DB
+
 # DBM_SYNC must be ignored for a volatile database.
 ./dbt -F -VEwkv -D $T $DB 128
 test ! -e $DB.dir
@@ -85,3 +91,7 @@ test ! -e $DB.pag
 test ! -e $DB.dat
 
 rm -f $DB.dir $DB.pag $DB.dat
+
+# Exercise sdbm_fsck(), normally cleans up after itself
+rm -f $DB-fsck.*
+./dbt -Q $DB

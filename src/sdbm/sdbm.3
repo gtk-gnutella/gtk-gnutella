@@ -1,7 +1,7 @@
 .\" $Id: sdbm.3,v 1.2 90/12/13 13:00:57 oz Exp $
 .TH SDBM 3 "1 March 1990"
 .SH NAME
-sdbm, sdbm_open, sdbm_prep, sdbm_close, sdbm_unlink, sdbm_fetch, sdbm_store, sdbm_replace, sdbm_delete, sdbm_exists, sdbm_firstkey, sdbm_nextkey, sdbm_hash, sdbm_rdonly, sdbm_error, sdbm_clearerr, sdbm_dirfno, sdbm_pagfno, sdbm_datfno \- data base subroutines
+sdbm, sdbm_open, sdbm_prep, sdbm_close, sdbm_unlink, sdbm_fetch, sdbm_store, sdbm_replace, sdbm_delete, sdbm_exists, sdbm_firstkey, sdbm_nextkey, sdbm_hash, sdbm_rdonly, sdbm_error, sdbm_clearerr, sdbm_dirfno, sdbm_pagfno, sdbm_datfno, sdbm_fsck \- data base subroutines
 .SH SYNOPSIS
 .nf
 .ft B
@@ -20,6 +20,8 @@ datum nullitem = { NULL, 0 };
 void sdbm_close(\s-1DBM\s0 *db)
 void sdbm_unlink(\s-1DBM\s0 *db)
 int sdbm_rebuild(\s-1DBM\s0 *db)
+int sdbm_fsck(const char *source, const char *dest, int flags,
+        struct sdbm_fsck_stats *stats)
 .sp
 datum sdbm_fetch(\s-1DBM\s0 *db, key)
 int sdbm_store(\s-1DBM\s0 *db, datum key, datum val, int flags)
@@ -776,6 +778,122 @@ blocks, etc...) is reported by setting
 .B errno
 to
 .BR \s-1EFAULT\s0 .
+.SH OFFLINE RECOVERY
+.BR sdbm_fsck (\|)
+recovers a closed database into a separate set of files.  The first two
+arguments are basenames (without .pag, .dir or .dat extensions), the flags
+can be 0 or
+.B DBM_SYNC
+to request data synchronization before returning.
+The caller must ensure exclusive access to both file sets throughout recovery;
+in particular, no live database handle may have unflushed pages.  Recovery
+never writes, creates, truncates or unlinks any source file.  The source .pag
+must exist; a missing .dir or .dat does not prevent recovery of
+readable pairs.  The destination's .pag, .dir, .dat and .tmp names must
+not exist, and new files are created with mode 0600, subject to umask.
+The output does not replace the input and there is no automatic file
+installation or restart protocol.
+.LP
+Recovery scans every physical page, including pages unreachable through
+the directory.  It skips unreadable or structurally malformed pages
+as a whole, and skips individual unreadable or unstorable pairs in other
+pages.  It reconstructs the directory and allocation bitmaps through
+ordinary SDBM insertion.  Original allocation bits do not veto reading
+big-data payloads: the vector lengths, ordered block numbers, bitmap
+block exclusions, physical file bounds, and big-key head/tail signatures
+are checked independently.  Values have no payload checksum.
+.LP
+Identical duplicate pairs collapse to one.  A conflicting duplicate
+replaces the retained value only if its current page matches the original
+directory's placement; otherwise the first retained value wins.  Thus
+within a correctly placed page the last conflicting occurrence wins.
+The directory is only evidence and may be incorrect.  Placement checks
+are bounded and never determine which source pages are visited.
+.LP
+On success, the output has been flushed, its constituent file descriptors
+synchronized once (if
+.B DBM_SYNC
+was specified in the flags), and its pages,
+block references, allocation bitmaps,
+key placement and ordinary lookups checked again through new descriptors.
+The optional .dat is absent when no big data was required.  The output
+is structurally coherent, but successful recovery does not guarantee
+that every original record survived or that its bytes are authentic.
+.LP
+The function returns zero even when source corruption or lost records
+are reported.  It returns -1 with errno set if recovery cannot complete,
+including a destination write, store, sync or verification failure.
+On failure it attempts to remove only output files that it created;
+output_cleanup_errors counts failed removal attempts.  An interrupted
+process may leave incomplete output, which must not be used.  File
+contents are synchronized but the parent directory is not synchronized.
+.LP
+The optional statistics structure is cleared on entry.  On success,
+output_complete is true.  The pair accounting identity is:
+.nf
+pairs = recovered_pairs + rejected_pairs
+        + duplicate_pairs + conflicting_pairs
+.fi
+These are physical candidate counts except recovered_pairs, which counts
+unique recovered keys.  A rejected pair might have a readable duplicate;
+an unreadable page may contain an unknown number of records.  Therefore
+rejected_pairs is not a count of lost distinct keys.
+.LP
+scan_complete means every physical page was read and structurally
+validated; reference_scan_complete additionally means that no reference
+vectors were skipped or invalid.  unreferenced_blocks counts allocated
+bits with no observed reference, including allocated_past_eof (a subset).
+When reference_scan_complete is false these are only possible orphans.
+rejected_pair_blocks counts distinct in-range blocks referenced only by
+rejected candidates, not by any readable storable candidate (including
+valid duplicate candidates).  shared_blocks counts distinct blocks
+referenced at least twice, not extra reference occurrences.  Bitmap
+statistics exclude each bitmap's own bit, which is checked separately.
+.LP
+possible_data_loss indicates skipped pages, rejected candidates or
+conflicting duplicates.  uncertain_payloads indicates shared blocks,
+referenced free blocks or unavailable allocation information.  These
+flags are independent: an identical split duplicate can share blocks
+without detected logical loss, and unreferenced blocks alone need not
+imply record loss.  suspicious_recovery is the logical OR of
+possible_data_loss and uncertain_payloads.  With output_complete true
+and suspicious_recovery false, no evidence of record loss or payload
+uncertainty was found.  This is not a guarantee of authentic payloads:
+SDBM has no full payload checksum, and an absent record may leave no
+trace.  Shared blocks, even in identical duplicates, are conservatively
+considered uncertain.  Missing or incorrect directory information and
+unreferenced allocations alone do not set suspicious_recovery.
+.LP
+missing_dat_file means the source .dat file was absent (not inaccessible
+or merely empty).  It is normal for a database with no big datums.
+missing_data counts individual big keys or values for which a structurally
+valid block vector points to absent payload bytes, including an absent or
+empty .dat, a reference beyond EOF, or a short nonnegative payload read.
+It is not a count of lost distinct records.  Invalid descriptor layouts,
+I/O errors without a byte count and big-key head/tail signature mismatches
+are reported separately; missing_data is a subset of unreadable_keys plus
+unreadable_values.  A reference beyond EOF might itself be corrupted.
+.LP
+source_dir_bytes, source_pag_bytes and source_dat_bytes are the logical
+file lengths obtained when opening the source.  output_dir_bytes,
+output_pag_bytes and output_dat_bytes are the logical file lengths of
+the independently reopened and verified output.  These are not allocated
+filesystem space (sparse files may occupy fewer blocks).  An absent or
+unavailable file contributes zero; consult missing_directory,
+missing_dat_file and the open-error fields to distinguish those cases.
+The output lengths are only reported after successful verification.
+Data file statistics apply only to builds supporting big data.
+.LP
+directory_errors counts readable keys for which
+placement was unavailable; misplaced_keys counts known disagreements.
+Directory paths not used by any readable key are not exhaustively checked.
+On fatal error counters may be partial; output_complete remains false.
+.LP
+The dbt program accepts -q source destination for offline recovery and
+prints the complete statistics.  The -Q prefix option creates deterministic
+corruption fixtures under prefix.fsck-input and prefix.fsck-output,
+asserts statistics and exact recovered records, and verifies that the
+source bytes have not changed.  Both test basenames must be unused.
 .SH AUTHORS
 "Ozan S. Yigit" <oz@nexus.yorku.ca>
 .sp
@@ -871,6 +989,8 @@ The following functions:
 .BR sdbm_rebuild (\|)
 .br
 .BR sdbm_rebuild_async (\|)
+.br
+.BR sdbm_fsck (\|)
 .br
 .BR sdbm_get_cache (\|)
 .br
