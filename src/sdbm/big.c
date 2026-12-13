@@ -258,6 +258,9 @@ big_bitmap_setup(DBMBIG *dbg)
 static int
 big_common_open(DBMBIG *dbg)
 {
+	if (NULL == dbg->bitbuf)
+		dbg->bitbuf = walloc(BIG_BLKSIZE);
+
 	compat_fadvise_random(dbg->fd, 0, 0);
 
 	if (!big_bitmap_setup(dbg)) {
@@ -283,6 +286,7 @@ big_reopen(DBM *db)
 
 	sdbm_big_check(dbg);
 	g_assert(-1 == dbg->fd);
+	g_assert(db->datname != NULL);
 
 	dbg->fd = file_open(db->datname,
 		db->openflags & ~(O_CREAT | O_TRUNC | O_EXCL), db->openmode);
@@ -329,6 +333,7 @@ big_open(DBM *db)
 {
 	DBMBIG *dbg = db->big;
 
+	sdbm_big_check(dbg);
 	g_assert(-1 == dbg->fd);
 	g_assert(db->datname != NULL);
 
@@ -336,9 +341,6 @@ big_open(DBM *db)
 
 	if (-1 == dbg->fd)
 		return -1;
-
-	if (NULL == dbg->bitbuf)
-		dbg->bitbuf = walloc(BIG_BLKSIZE);
 
 	return big_common_open(dbg);
 }
