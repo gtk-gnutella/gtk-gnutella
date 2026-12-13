@@ -178,8 +178,28 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 		oops("error opening database \"%s\" in %s mode",
 			name, writeable ? "writing" : "reading");
 	}
-	if (thread_safe)
-		sdbm_thread_safe(db, TRUE);
+
+	/*
+	 * Turn thread-safety on and off, just for exercising the lock
+	 * creation logic.
+	 */
+
+	g_assert(!sdbm_is_thread_safe(db));
+	g_assert(!sdbm_thread_safe(db, FALSE));
+
+	g_assert(sdbm_thread_safe(db, TRUE));
+	g_assert(sdbm_is_thread_safe(db));
+	g_assert(!sdbm_thread_safe(db, TRUE));
+	g_assert(sdbm_thread_safe(db, FALSE));
+	g_assert(!sdbm_is_thread_safe(db));
+
+	if (thread_safe) {
+		if (!sdbm_thread_safe(db, TRUE))
+			oops("error setting \"%s\" thread-safe", name);
+	}
+
+	g_assert(equiv(thread_safe, sdbm_is_thread_safe(db)));
+
 	if (cache != 0) {
 		if (-1 == sdbm_set_cache(db, cache)) {
 			oops("error configuring LRU cache for \"%s\"", name);
@@ -784,7 +804,8 @@ mutation_db(const char *name, long count, long cache, int wflags)
 	db = sdbm_open(name, flags, 0777);
 	if (NULL == db)
 		oops("cannot create mutation test database");
-	sdbm_thread_safe(db, TRUE);
+	if (!sdbm_thread_safe(db, TRUE))
+		oops("error setting \"%s\" thread-safe", sdbm_name(db));
 	if ((cache != 0 && -1 == sdbm_set_cache(db, cache)) ||
 		-1 == sdbm_set_wdelay(db, booleanize(wflags & WR_DELAY)))
 		oops("cannot configure mutation test database");
@@ -815,7 +836,8 @@ mutation_db(const char *name, long count, long cache, int wflags)
 	if (NULL == db)
 		oops("cannot reopen database for cold-cache rebuild");
 	/* Rebuild immediately after open, before anything initializes the LRU. */
-	sdbm_thread_safe(db, TRUE);
+	if (!sdbm_thread_safe(db, TRUE))
+		oops("error setting \"%s\" thread-safe", sdbm_name(db));
 	start_async_rebuild(db, FALSE);
 	finish_async_rebuild();
 	mutation_verify(db, count, FALSE);

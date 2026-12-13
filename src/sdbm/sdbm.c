@@ -423,19 +423,20 @@ success:
  *
  * @param db	the database for which we change the thread-safe status
  * @param on	if TRUE, set thread-safe, otherwise turn it off
+ *
+ * @return whether state was changed (i.e. FALSE means the database was already
+ * in the requested state).
  */
-void
+bool
 sdbm_thread_safe(DBM *db, bool on)
 {
 	sdbm_check(db);
 
+	if (booleanize(db->lock != NULL) == booleanize(on))
+		return FALSE;
+
 	if (on) {
 		/* Turn thread-safe ON */
-		if (NULL != db->lock) {
-			s_carp("%s(): sdbm \"%s\" was already thread-safe!",
-				G_STRFUNC, sdbm_name(db));
-			return;
-		}
 		if (atomic_int_get(&db->refcnt) > 1) {
 			s_error("%s(): sdbm \"%s\" has %d references but isn't thread-safe",
 				G_STRFUNC, sdbm_name(db), db->refcnt);
@@ -446,11 +447,6 @@ sdbm_thread_safe(DBM *db, bool on)
 		XMALLOC0_ARRAY(db->returned, THREAD_MAX);
 	} else {
 		/* Turn thread-safe OFF */
-		if (NULL == db->lock) {
-			s_carp("%s(): sdbm \"%s\" was not thread-safe!",
-				G_STRFUNC, sdbm_name(db));
-			return;
-		}
 		/* When we're coming from sdbm_close(), we're already locked */
 		if (!sdbm_is_locked(db))
 			sdbm_synchronize(db);
@@ -463,6 +459,8 @@ sdbm_thread_safe(DBM *db, bool on)
 		WFREE0(db->lock);
 		db->lock = NULL;
 	}
+
+	return TRUE;
 }
 
 /**
