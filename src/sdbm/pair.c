@@ -344,6 +344,86 @@ bad:
  * (key, value) pair management.
  */
 
+/**
+ * Determine how to store a key/value pair in a page.
+ *
+ * Prefer inline keys to avoid extra I/O when comparing keys.  Offload values
+ * when a pair would occupy at least half the page, unless doing so would
+ * waste more than half a .dat block.  When the key must be offloaded, keep
+ * small values inline if possible.
+ *
+ * @param key_size		length of the expanded key
+ * @param value_size	length of the expanded value
+ * @param needed		payload bytes needed in the page, excluding both offsets
+ * @param bigkey		whether to store the key indirectly
+ * @param bigval		whether to store the value indirectly
+ *
+ * All output arguments are optional and only filled in on success.
+ *
+ * @return TRUE if the pair can be stored, FALSE otherwise.
+ */
+bool
+pair_storage_needs(size_t key_size, size_t value_size,
+	size_t *needed, bool *bigkey, bool *bigval)
+{
+	size_t kl = key_size, vl = value_size;
+	bool bk = FALSE, bv = FALSE;
+
+#ifdef BIGDATA
+	/*
+	 * Even if the entire pair held nothing but block numbers, neither
+	 * item could exceed this bound.  Check it before big*_length() to
+	 * avoid overflow when rounding arbitrary size_t arguments.
+	 */
+	const size_t maxsize = DBM_PAIRMAX / sizeof(uint32) * DBM_BBLKSIZ;
+
+	if (key_size > maxsize || value_size > maxsize)
+		return FALSE;
+
+	if (
+		key_size > DBM_PAIRMAX || value_size > DBM_PAIRMAX - key_size ||
+		(
+			key_size + value_size >= DBM_PAIRMAX / 2 &&
+			value_size >= DBM_BBLKSIZ / 2
+		)
+	) {
+		vl = bigval_length(value_size);
+		bv = TRUE;
+
+		if (vl >= DBM_PAIRMAX)
+			return FALSE;
+
+		if (key_size > DBM_PAIRMAX || vl > DBM_PAIRMAX - key_size) {
+			kl = bigkey_length(key_size);
+			bk = TRUE;
+
+			if (kl > DBM_PAIRMAX)
+				return FALSE;
+
+			if (
+				value_size <= DBM_PAIRMAX / 2 &&
+				value_size <= DBM_PAIRMAX - kl
+			) {
+				vl = value_size;
+				bv = FALSE;
+			}
+		}
+	}
+#endif	/* BIGDATA */
+
+	if (kl > DBM_PAIRMAX || vl > DBM_PAIRMAX - kl)
+		return FALSE;
+
+	if (needed != NULL)
+		*needed = kl + vl;
+	if (bigkey != NULL)
+		*bigkey = bk;
+	if (bigval != NULL)
+		*bigval = bv;
+
+	return TRUE;
+}
+
 bool
 fitpair(const DBM *db, const char *pag, size_t need)
 {
@@ -355,13 +435,16 @@ fitpair(const DBM *db, const char *pag, size_t need)
 	g_return_val_unless(pair_count_check(db, pag), FALSE);
 
 	off = ((n = ino[0]) > 0) ? poffset(ino[n]) : DBM_PBLKSIZ;
-	nfree = off - (n + 1) * sizeof(short);
-	need += 2 * sizeof(unsigned short);
+	if G_UNLIKELY(!pair_offset_check(db, pag, off))
+		return FALSE;
 
-	debug(("free %lu need %lu\n",
+	nfree = off - (n + 1) * sizeof(unsigned short);
+
+	debug(("free %lu need %lu (+ offsets)\n",
 		(unsigned long) nfree, (unsigned long) need));
 
-	return need <= nfree;
+	return nfree >= 2 * sizeof(unsigned short) &&
+		need <= nfree - 2 * sizeof(unsigned short);
 }
 
 /**
@@ -458,97 +541,68 @@ putpair_ext(const DBM *db, char *pag,
 bool
 putpair(DBM *db, char *pag, datum key, datum val)
 {
+	unsigned short *ino = INO(pag);
+	unsigned n, off, koff, voff;
+	size_t need, kl;
+	bool bk, bv;
+
 	g_return_val_unless(pair_count_check(db, pag), FALSE);
+
+	if G_UNLIKELY(!pair_storage_needs(key.dsize, val.dsize, &need, &bk, &bv)) {
+		errno = EINVAL;
+		return FALSE;
+	}
+
+	/* Validate the whole layout before changing the page or allocating data. */
+	if G_UNLIKELY(!fitpair(db, pag, need)) {
+		errno = EIO;
+		return FALSE;
+	}
+
+	kl = key.dsize;
+#ifdef BIGDATA
+	if (bk)
+		kl = bigkey_length(key.dsize);
+#endif
+
+	off = ((n = ino[0]) > 0) ? poffset(ino[n]) : DBM_PBLKSIZ;
+	koff = off - kl;
+	voff = off - need;
+
+	g_assert(kl <= need);
+	g_assert(voff <= koff);
+	g_assert(pair_offset_is_valid(koff, n + 2));
+	g_assert(pair_offset_is_valid(voff, n + 2));
 
 	MODIFY(db, pag);
 
 #ifdef BIGDATA
-	/*
-	 * Our strategy for using big values is the following: if the key+value
-	 * won't fit in expanded form in the page, there's no question we have
-	 * to use a big value and/or big key.
-	 *
-	 * If it would fit however but the size of key+value is >= DBM_PAIRMAX/2
-	 * and the value will waste less than half the .dat page then we force a
-	 * big value to be used.  The rationale is to avoid filling-up the page
-	 * and ending up having to split it later on for the next hashing conflict.
-	 *
-	 * NOTE: any change to the logic below must also be reported to
-	 * sdbm_storage_needs().
-	 */
+	if (bk) {
+		if (!bigkey_put(db, pag + koff, kl, key.dptr, key.dsize))
+			return FALSE;
+	} else
+#endif
+		memcpy(pag + koff, key.dptr, key.dsize);
 
-	if (
-		key.dsize <= DBM_PAIRMAX && DBM_PAIRMAX - key.dsize >= val.dsize &&
-		(
-			key.dsize + val.dsize < DBM_PAIRMAX / 2 ||
-			val.dsize < DBM_BBLKSIZ / 2
-		)
-	) {
-		/* Expand both the key and the value in the page */
-		putpair_ext(db, pag, key, FALSE, val, FALSE);
-	} else {
-		unsigned n;
-		unsigned off;
-		unsigned short *ino = INO(pag);
-		size_t vl;
-		bool largeval;
+#ifdef BIGDATA
+	if (bv) {
+		if (!bigval_put(db, pag + voff, koff - voff, val.dptr, val.dsize)) {
+			int error = errno != 0 ? errno : EIO;
 
-		off = ((n = ino[0]) > 0) ? poffset(ino[n]) : DBM_PBLKSIZ;
-
-		/*
-		 * Avoid large keys if possible since comparisons involve extra I/Os.
-		 * Therefore try to see if we can get away with only storing the
-		 * value as a large item.
-		 */
-
-		vl = bigval_length(val.dsize);
-
-		/*
-		 * Handle the key first.
-		 */
-
-		if (key.dsize > DBM_PAIRMAX || DBM_PAIRMAX - key.dsize < vl) {
-			size_t kl = bigkey_length(key.dsize);
-			/* Large key (and could use a large value as well) */
-			off -= kl;
-			g_return_val_unless(pair_offset_check(db, pag, off), FALSE);
-			if (!bigkey_put(db, pag + off, kl, key.dptr, key.dsize))
-				return FALSE;
-			ino[n + 1] = off | BIG_FLAG;
-			largeval = val.dsize > DBM_PAIRMAX / 2 ||
-				val.dsize > DBM_PAIRMAX - bigkey_length(key.dsize);
-		} else {
-			/* Regular inlined key, only the value will be held in .dat */
-			off -= key.dsize;
-			g_return_val_unless(pair_offset_check(db, pag, off), FALSE);
-			memcpy(pag + off, key.dptr, key.dsize);
-			ino[n + 1] = off;
-			largeval = TRUE;
+			/* The key has not been published in the page yet. */
+			if (bk)
+				(void) bigkey_free(db, pag + koff, kl);
+			errno = error;
+			return FALSE;
 		}
+	} else
+#endif
+		memcpy(pag + voff, val.dptr, val.dsize);
 
-		/*
-		 * Now the data.
-		 */
-
-		if (largeval) {
-			off -= vl;
-			g_return_val_unless(pair_offset_check(db, pag, off), FALSE);
-			if (!bigval_put(db, pag + off, vl, val.dptr, val.dsize))
-				return FALSE;
-			ino[n + 2] = off | BIG_FLAG;
-		} else {
-			off -= val.dsize;
-			g_return_val_unless(pair_offset_check(db, pag, off), FALSE);
-			memcpy(pag + off, val.dptr, val.dsize);
-			ino[n + 2] = off;
-		}
-
-		ino[0] += 2;	/* Stored 2 items: 1 key, 1 value */
-	}
-#else
-	(void) db;
-	putpair_ext(db, pag, key, FALSE, val, FALSE);
-#endif	/* BIGDATA */
+	/* Publish the new pair only after both items were stored successfully. */
+	ino[n + 1] = bk ? (koff | BIG_FLAG) : koff;
+	ino[n + 2] = bv ? (voff | BIG_FLAG) : voff;
+	ino[0] += 2;
 
 	return TRUE;
 }

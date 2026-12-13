@@ -15,6 +15,7 @@
 #define replpair sdbm__replpair
 #define replaceable sdbm__replaceable
 #define paircount sdbm__paircount
+#define pair_storage_needs sdbm__pair_storage_needs
 #define readpairv sdbm__readpairv
 
 #define INO(p)		((unsigned short *) (p))
@@ -63,6 +64,7 @@ struct sdbm_pair {
 	uint vbig:1;		/* Whether value is a big value */
 };
 
+extern bool pair_storage_needs(size_t, size_t, size_t *, bool *, bool *);
 extern bool fitpair(const DBM *, const char *, size_t);
 extern bool putpair(DBM *, char *, datum, datum);
 extern datum getpair(DBM *, char *, datum);

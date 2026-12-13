@@ -80,105 +80,12 @@ static const long masks[] = {
 };
 
 /**
- * Can the key/value pair of the given size fit, and how much room do we
- * need for it in the page?
- *
- * @return FALSE if it will not fit, TRUE if it fits with the required
- * page size filled in ``needed'', if not NULL.
- */
-static bool
-sdbm_storage_needs(size_t key_size, size_t value_size, size_t *needed)
-{
-#ifdef BIGDATA
-	/*
-	 * This is the same logic as in putpair().
-	 *
-	 * Instead of just checking:
-	 *
-	 *		key_size <= DBM_PAIRMAX && DBM_PAIRMAX - key_size >= value_size
-	 *
-	 * which would only indicate whether the expanded key and value can
-	 * fit in the page we look at whether the sum of key + value sizes is
-	 * big enough to warrant offloading of the value in a .dat file, thereby
-	 * reducing the memory constraints in the .pag file.  However we don't
-	 * offload the value to the .dat if its ends up wasting more than half
-	 * the pages there.
-	 *
-	 * NOTE: any change to the logic below must also be reported to putpair().
-	 */
-
-	if (
-		key_size <= DBM_PAIRMAX && DBM_PAIRMAX - key_size >= value_size &&
-		(
-			key_size + value_size < DBM_PAIRMAX / 2 ||
-			value_size < DBM_BBLKSIZ / 2
-		)
-	) {
-		/* Will expand both the key and the value in the page */
-		if (needed != NULL)
-			*needed = key_size + value_size;
-		return TRUE;
-	} else {
-		size_t kl;
-		size_t vl;
-
-		/*
-		 * Large keys are sub-optimal because key comparison involves extra
-		 * I/O operations, so it's best to attempt to inline keys as much
-		 * as possible.
-		 */
-
-		vl = bigval_length(value_size);
-
-		if (vl >= DBM_PAIRMAX)		/* Cannot store by indirection anyway */
-			return FALSE;
-
-		if (key_size <= DBM_PAIRMAX && DBM_PAIRMAX - key_size >= vl) {
-			/* Will expand the key but store the value in the .dat file */
-			if (needed != NULL)
-				*needed = key_size + vl;
-			return TRUE;
-		}
-
-		/*
-		 * No choice but to try to store the key via indirection.
-		 */
-
-		kl = bigkey_length(key_size);
-
-		if (kl > DBM_PAIRMAX)
-			return FALSE;
-
-		/*
-		 * When using a big key, small values are stored inline if
-		 * they fit.  Keep this logic consistent with putpair().
-		 */
-
-		if (
-			value_size <= DBM_PAIRMAX / 2 &&
-			value_size <= DBM_PAIRMAX - kl
-		)
-			vl = value_size;
-
-		if (needed != NULL)
-			*needed = kl + vl;
-
-		return DBM_PAIRMAX - kl >= vl;
-	}
-#else	/* !BIGDATA */
-	if (needed != NULL)
-		*needed = key_size + value_size;
-	return key_size <= DBM_PAIRMAX && DBM_PAIRMAX - key_size >= value_size;
-#endif
-}
-
-/**
  * Will a key/value pair of given size fit in the database?
  */
 bool
 sdbm_is_storable(size_t key_size, size_t value_size)
 {
-	return sdbm_storage_needs(key_size, value_size, NULL);
+	return pair_storage_needs(key_size, value_size, NULL, NULL, NULL);
 }
 
 /**
@@ -1395,7 +1302,7 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 		/* Attempting to store `nullitem' is permitted and yields an empty value */
 		val.dptr = "";
 	}
-	if G_UNLIKELY(db == NULL || bad(key) || bad(val)) {
+	if G_UNLIKELY(db == NULL || NULL == key.dptr || NULL == val.dptr) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -1416,7 +1323,7 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 	 * is the pair too big (or too small) for this database ?
 	 */
 
-	if G_UNLIKELY(!sdbm_storage_needs(key.dsize, val.dsize, &need)) {
+	if G_UNLIKELY(!pair_storage_needs(key.dsize, val.dsize, &need, NULL, NULL)) {
 		errno = EINVAL;
 		return -1;
 	}

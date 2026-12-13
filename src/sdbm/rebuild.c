@@ -245,7 +245,6 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 		error = errno;
 		db->flags |= DBM_BROKEN;
 	}
-
 #endif
 
 	sdbm_free_null(&ndb);
@@ -403,14 +402,16 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		db->rebuild_error = 0;
 		if (0 == error)
 			error = stats.error;
-		if (0 == error && (
-			stats.unreadable_pages || stats.malformed_pages ||
-			stats.unreadable_keys || stats.unreadable_values ||
-			reads != db->read_errors || writes != db->write_errors ||
-			removed != db->removed_keys || bad != db->bad_pages ||
-			sdbm_error(db) || sdbm_error(ndb) ||
-			ndb->read_errors || ndb->write_errors || ndb->bad_pages
-		))
+		if (
+			0 == error && (
+				stats.unreadable_pages || stats.malformed_pages ||
+				stats.unreadable_keys || stats.unreadable_values ||
+				reads != db->read_errors || writes != db->write_errors ||
+				removed != db->removed_keys || bad != db->bad_pages ||
+				sdbm_error(db) || sdbm_error(ndb) ||
+				ndb->read_errors || ndb->write_errors || ndb->bad_pages
+			)
+		)
 			error = EIO;
 		if (0 == error && (db->loose_iterators ||
 			(db->flags & (DBM_ITERATING | DBM_KEYCHECK))))
