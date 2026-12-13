@@ -34,7 +34,6 @@
 
 #include "sdbm.h"
 
-#include "lib/atomic.h"
 #include "lib/log.h"
 #include "lib/progname.h"
 #include "lib/rand31.h"
@@ -59,17 +58,20 @@ static bool loose_delete;
 static bool sync_disk;
 static bool async_rebuild, async_rebuild_launched;
 static int async_thread = -1;
+static int async_error;
+static bool async_busy_ok;
 
 #define WR_DELAY	(1 << 0)
 #define WR_VOLATILE	(1 << 1)
 #define WR_EMPTY	(1 << 2)
 #define WR_DELETING	(1 << 3)
+#define WR_LOOSE	(1 << 4)	/* Another iterator may prevent installation */
 
 static void G_NORETURN
 usage(void)
 {
 	fprintf(stderr,
-		"Usage: %s [-abdeiklprstvwyABCDEFKSTUVX] [-R seed] [-c pages]\n"
+		"Usage: %s [-abdeiklprstvwyABCDEFKMSTUVX] [-R seed] [-c pages]\n"
 		"       dbname [count]\n"
 		"  -a : rebuild the database asynchronously whilst testing\n"
 		"  -b : rebuild the database\n"
@@ -94,6 +96,7 @@ usage(void)
 		"  -E : empty existing database on write test\n"
 		"  -F : enable DBM_SYNC (synchronize critical writes to disk)\n"
 		"  -K : use large keys with common head/tail parts\n"
+		"  -M : destructive concurrent rebuild / mutation regression test\n"
 		"  -R : seed for repeatable random key sequence\n"
 		"  -S : shrink database before testing\n"
 		"  -T : make database handle thread-safe\n"
@@ -109,10 +112,47 @@ rebuild_db_async(void *arg)
 {
 	DBM *db = arg;
 
-	if (-1 == sdbm_rebuild_async(db))
-		oops("sdbm_rebuild_async() failed");
+	async_error = -1 == sdbm_rebuild_async(db) ?
+		(errno != 0 ? errno : EIO) : 0;
 
 	return db;
+}
+
+static void
+start_async_rebuild(DBM *db, bool busy_ok)
+{
+	g_assert(-1 == async_thread);
+	printf("Launching asynchronous database rebuild.\n");
+	async_busy_ok = busy_ok;
+	async_error = 0;
+	async_thread = thread_create(rebuild_db_async, sdbm_ref(db),
+		THREAD_F_PANIC, 0);
+}
+
+static void
+finish_async_rebuild(void)
+{
+	void *result;
+	DBM *db;
+
+	if (-1 == async_thread)
+		return;
+
+	printf("Waiting for asynchronous rebuild to finish...\n");
+	if (-1 == thread_join(async_thread, &result))
+		oops("thread_join() failed");
+	async_thread = -1;
+	db = result;
+	if (async_error != 0) {
+		if (EBUSY != async_error || !async_busy_ok) {
+			errno = async_error;
+			oops("sdbm_rebuild_async() failed");
+		}
+		printf("Rebuild cancelled by concurrent maintenance (EBUSY).\n");
+	} else {
+		printf("Done rebuilding SDBM \"%s\"\n", sdbm_name(db));
+	}
+	sdbm_unref(&db);
 }
 
 static DBM *
@@ -120,6 +160,9 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 {
 	DBM *db;
 	int flags = writeable ? (O_CREAT|O_RDWR) : O_RDONLY;
+
+	/* Never open a second handle while the previous test is rebuilding. */
+	finish_async_rebuild();
 
 	if ((shrink || rebuild || async_rebuild) && !writeable)
 		flags = O_RDWR;
@@ -155,13 +198,6 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 	if (shrink)
 		sdbm_shrink(db);
 
-	if (async_rebuild && !async_rebuild_launched) {
-		printf("Launching asynchronous database rebuild.\n");
-		sdbm_ref(db);
-		async_rebuild_launched = TRUE;
-		async_thread = thread_create(rebuild_db_async, db, THREAD_F_PANIC, 0);
-	}
-
 	if (rebuild) {
 		tm_t start, end;
 		printf("Rebuilding database...\n");
@@ -171,6 +207,10 @@ open_db(const char *name, bool writeable, long cache, int wflags)
 		}
 		tm_now_exact(&end);
 		printf("Done in %.3f secs.\n", tm_elapsed_f(&end, &start));
+	}
+	if (async_rebuild && !async_rebuild_launched) {
+		async_rebuild_launched = TRUE;
+		start_async_rebuild(db, booleanize(wflags & WR_LOOSE));
 	}
 	return db;
 }
@@ -226,12 +266,32 @@ fill_key(char *buf, size_t len, long i)
 	}
 	if (large_keys) {
 		size_t off = len - LARGE_KEY_TAIL;
-		memset(&buf[w+offset], 0, len - w);
+		memset(&buf[w+offset], 0, avail - w);
 		g_assert(avail > LARGE_KEY_TAIL + COMMON_HEAD_TAIL);
 		if (common_head_tail)
 			off -= COMMON_HEAD_TAIL;
 		str_bprintf(&buf[off], LARGE_KEY_TAIL, "%016ld", i);
 	}
+}
+
+static datum
+fill_value(datum key, char *buf, size_t len)
+{
+	datum val;
+
+	val.dptr = key.dptr;
+	val.dsize = NORMAL_KEY_LEN;
+	if (large_values) {
+		if (large_keys) {
+			val.dsize = key.dsize;
+		} else {
+			memset(buf, 0, len);
+			memcpy(buf, key.dptr, NORMAL_KEY_LEN);
+			val.dptr = buf;
+			val.dsize = len;
+		}
+	}
+	return val;
 }
 
 static void
@@ -254,7 +314,7 @@ rebuild_db(const char *name, long count, long cache, int wflags, tm_t *done)
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -273,23 +333,28 @@ read_db(const char *name, long count, long cache, int wflags, tm_t *done)
 	key.dptr = buf;
 
 	for (i = 0; i < count; i++) {
-		datum val;
+		datum val, expected;
+		char valbuf[DBM_PBLKSIZ];
 
 		if (progress && 0 == i % 500)
 			show_progress(i, count);
 
 		fill_key(ARYLEN(buf), i);
+		expected = fill_value(key, ARYLEN(valbuf));
 		val = sdbm_fetch(db, key);
 		if (NULL == val.dptr) {
 			if (sdbm_error(db))
 				oops("read error at item #%ld", i);
 			oops("item #%ld not found", i);
 		}
+		if (val.dsize != expected.dsize ||
+			0 != memcmp(val.dptr, expected.dptr, expected.dsize))
+			oops("incorrect value at item #%ld", i);
 	}
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -324,7 +389,7 @@ exist_db(const char *name, long count, long cache, int wflags, tm_t *done)
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -354,19 +419,7 @@ write_db(const char *name, long count, long cache, int wflags, tm_t *done)
 
 		fill_key(ARYLEN(buf), i);
 
-		val.dptr = key.dptr;
-		if (large_values) {
-			if (large_keys) {
-				val.dsize = key.dsize;
-			} else {
-				ZERO(&valbuf);
-				memcpy(valbuf, key.dptr, NORMAL_KEY_LEN);
-				val.dsize = sizeof valbuf;
-				val.dptr = valbuf;
-			}
-		} else {
-			val.dsize = NORMAL_KEY_LEN;
-		}
+		val = fill_value(key, ARYLEN(valbuf));
 
 		if (-1 == sdbm_store(db, key, val, DBM_REPLACE))
 			oops("write error at item #%ld", i);
@@ -374,7 +427,7 @@ write_db(const char *name, long count, long cache, int wflags, tm_t *done)
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -406,7 +459,7 @@ delete_db(const char *name, long count, long cache, int wflags, tm_t *done)
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -447,7 +500,7 @@ iter_db(const char *name, long count, long cache, int safe, tm_t *done)
 
 	show_done(done);
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 struct loose_iterator_args {
@@ -506,9 +559,9 @@ loose_iterator(void *arg)
 }
 
 static void
-loose_db(const char *name, long count, long cache, int safe, tm_t *done)
+loose_db(const char *name, long count, long cache, int wflags, tm_t *done)
 {
-	DBM *db = open_db(name, TRUE, cache, 0);
+	DBM *db = open_db(name, TRUE, cache, wflags | WR_LOOSE);
 	long cpage = 0 == cache ? 64 : cache;
 	int t;
 	struct loose_iterator_args args;
@@ -516,8 +569,6 @@ loose_db(const char *name, long count, long cache, int safe, tm_t *done)
 	char buf[1024];
 	ulong nop = 0;
 	datum key;
-
-	(void) safe;
 
 	printf("Starting loose %siteration test (%ld item%s), "
 		"cache=%ld page%s...\n",
@@ -571,8 +622,8 @@ loose_db(const char *name, long count, long cache, int safe, tm_t *done)
 			sdbm_unlock(db);
 
 		if (progress && 0 == nop % 50) {
-			atomic_mb();
-			show_progress(stats.items, count);
+			printf("%lu concurrent updates\r", nop);
+			fflush(stdout);
 		}
 	}
 
@@ -597,6 +648,14 @@ loose_db(const char *name, long count, long cache, int safe, tm_t *done)
 	SHOW_LONG(big_values);
 	SHOW_LONG(unreadable_keys);
 	SHOW_LONG(unreadable_values);
+	SHOW_LONG(unreadable_pages);
+	SHOW_LONG(malformed_pages);
+	SHOW_LONG(error);
+	if (stats.error || stats.unreadable_pages || stats.malformed_pages ||
+		stats.unreadable_keys || stats.unreadable_values || stats.deletion_errors)
+		oops("loose iteration reported errors");
+	if (all_keys && !loose_delete && (ssize_t) stats.items != sdbm_count(db))
+		oops("ALLKEYS traversal did not visit exactly the expected items");
 
 	if (loose_delete) {
 		SHOW_LONG(kept);
@@ -610,7 +669,7 @@ loose_db(const char *name, long count, long cache, int safe, tm_t *done)
 
 #undef SHOW_LONG
 
-	sdbm_close(db);
+	sdbm_unref(&db);
 }
 
 static void
@@ -628,7 +687,153 @@ count_db(const char *name, long count, long cache, int safe, tm_t *done)
 	printf("...has %ld item%s\n", PLURAL(items));
 
 	show_done(done);
-	sdbm_close(db);
+	sdbm_unref(&db);
+}
+
+/* A value encodes both its key and its version; lengths change on replace. */
+static datum
+mutation_value(char *buf, size_t len, long i, unsigned version)
+{
+	datum val;
+	size_t j;
+
+	val.dptr = buf;
+	switch ((i + version) % 3) {
+	case 0: val.dsize = 0; break;
+	case 1: val.dsize = 32; break;
+	default: val.dsize = len; break;
+	}
+	for (j = 0; j < val.dsize; j++)
+		buf[j] = (char) ((unsigned long) i * 31 + version * 17 + j);
+	return val;
+}
+
+static void
+mutation_store(DBM *db, long i, unsigned version)
+{
+	char kbuf[1024], vbuf[2 * DBM_PBLKSIZ];
+	datum key, val;
+
+	fill_key(ARYLEN(kbuf), i);
+	key.dptr = kbuf;
+	key.dsize = large_keys ? sizeof kbuf : NORMAL_KEY_LEN;
+	val = mutation_value(ARYLEN(vbuf), i, version);
+	if (-1 == sdbm_store(db, key, val, DBM_REPLACE))
+		oops("mutation store failed at #%ld (version %u)", i, version);
+}
+
+static void
+mutation_delete(DBM *db, long i)
+{
+	char kbuf[1024];
+	datum key;
+
+	fill_key(ARYLEN(kbuf), i);
+	key.dptr = kbuf;
+	key.dsize = large_keys ? sizeof kbuf : NORMAL_KEY_LEN;
+	if (-1 == sdbm_delete(db, key))
+		oops("mutation delete failed at #%ld", i);
+}
+
+static void
+mutation_verify(DBM *db, long count, bool cleared)
+{
+	long i, expected_count = 0;
+
+	for (i = 0; i < 2 * count; i++) {
+		char kbuf[1024], vbuf[2 * DBM_PBLKSIZ];
+		datum key, val, expected;
+		bool present;
+		unsigned version;
+
+		fill_key(ARYLEN(kbuf), i);
+		key.dptr = kbuf;
+		key.dsize = large_keys ? sizeof kbuf : NORMAL_KEY_LEN;
+		val = sdbm_fetch(db, key);
+		if (cleared) {
+			present = i < 4;
+			version = 4;
+		} else {
+			present = i >= count || (i % 4 != 2);
+			version = i >= count ? 3 : (i % 4 == 0 ? 2 : 1);
+		}
+		if (!present) {
+			if (val.dptr != NULL || sdbm_error(db))
+				oops("deleted item #%ld still present, or lookup failed", i);
+			continue;
+		}
+		expected_count++;
+		expected = mutation_value(ARYLEN(vbuf), i, version);
+		if (NULL == val.dptr || val.dsize != expected.dsize ||
+			(val.dsize != 0 && 0 != memcmp(val.dptr, expected.dptr, val.dsize)))
+			oops("mutation test: missing or incorrect item #%ld", i);
+	}
+	if (sdbm_count(db) != expected_count || sdbm_error(db))
+		oops("mutation test: incorrect record count");
+}
+
+static void
+mutation_db(const char *name, long count, long cache, int wflags)
+{
+	DBM *db;
+	long i;
+	int flags = O_CREAT | O_TRUNC | O_RDWR | (sync_disk ? DBM_SYNC : 0);
+
+	if (count < 4 || count > LONG_MAX / 2 || cache < 0 || randomize)
+		oops("-M requires a count >= 4 and deterministic keys (no -R)");
+	db = sdbm_open(name, flags, 0777);
+	if (NULL == db)
+		oops("cannot create mutation test database");
+	sdbm_thread_safe(db, TRUE);
+	if ((cache != 0 && -1 == sdbm_set_cache(db, cache)) ||
+		-1 == sdbm_set_wdelay(db, booleanize(wflags & WR_DELAY)))
+		oops("cannot configure mutation test database");
+
+	for (i = 0; i < count; i++)
+		mutation_store(db, i, 0);
+	start_async_rebuild(db, FALSE);
+	for (i = 0; i < count; i++) {
+		if (0 == i % 2) {
+			mutation_delete(db, i);
+			if (0 == i % 4)
+				mutation_store(db, i, 2);
+		} else {
+			mutation_store(db, i, 1);
+		}
+		mutation_store(db, count + i, 3);
+	}
+	finish_async_rebuild();
+	mutation_verify(db, count, FALSE);
+	sdbm_unref(&db);
+
+	db = sdbm_open(name, O_RDWR, 0);
+	if (NULL == db)
+		oops("cannot reopen mutation test database");
+	mutation_verify(db, count, FALSE);
+	sdbm_unref(&db);
+	db = sdbm_open(name, O_RDWR, 0);
+	if (NULL == db)
+		oops("cannot reopen database for cold-cache rebuild");
+	/* Rebuild immediately after open, before anything initializes the LRU. */
+	sdbm_thread_safe(db, TRUE);
+	start_async_rebuild(db, FALSE);
+	finish_async_rebuild();
+	mutation_verify(db, count, FALSE);
+	start_async_rebuild(db, TRUE);
+	if (-1 == sdbm_clear(db))
+		oops("mutation test: cannot clear database");
+	for (i = 0; i < 4; i++)
+		mutation_store(db, i, 4);
+	finish_async_rebuild();
+	mutation_verify(db, count, TRUE);
+	sdbm_unref(&db);
+
+	db = sdbm_open(name, O_RDWR, 0);
+	if (NULL == db)
+		oops("cannot reopen cleared mutation test database");
+	mutation_verify(db, count, TRUE);
+	sdbm_unref(&db);
+	printf("Concurrent rebuild mutation test passed.\n");
 }
 
 static void
@@ -660,13 +865,13 @@ main(int argc, char **argv)
 	extern char *optarg;
 	bool wflag = 0, rflag = 0, iflag = 0, tflag = 0, sflag = 0;
 	bool eflag = 0, dflag = 0, bflag = 0, lflag = 0, xflag = 0;
-	bool stats = 0, count_items = 0;
+	bool stats = 0, count_items = 0, mflag = 0;
 	int wflags = 0;
 	int c;
 	const char *name;
 	long count;
 	long cache = 0;
-	const char options[] = "aAbBc:CdDeEFiklKprR:sStTUvVwxXy";
+	const char options[] = "aAbBc:CdDeEFiklKMprR:sStTUvVwxXy";
 
 	progstart(argc, argv);
 
@@ -719,6 +924,9 @@ main(int argc, char **argv)
 		case 'l':			/* loose iteration (implies -T) */
 			lflag++;
 			thread_safe++;
+			break;
+		case 'M':			/* concurrent rebuild mutation regression */
+			mflag++;
 			break;
 		case 'p':			/* show test progress */
 			progress++;
@@ -775,6 +983,19 @@ main(int argc, char **argv)
 
 	name = argv[optind];
 
+	if (mflag) {
+		/* -M is destructive and does not cooperate with many other flags */
+		if (
+			argc != 2 || wflag || rflag || iflag || lflag || eflag || dflag ||
+			bflag || xflag || count_items || async_rebuild || rebuild || shrink
+		)
+			usage();
+		mutation_db(name, atol(argv[optind + 1]), cache, wflags);
+		if (unlink_db)
+			unlink_database(name);
+		return 0;
+	}
+
 	if (xflag && 1 == argc) {
 		printf("Need explicit count for checking when -x\n");
 		return 1;
@@ -789,7 +1010,7 @@ main(int argc, char **argv)
 		} else {
 			printf("Counting items in \"%s\"...\n", name);
 			count = sdbm_count(db);
-			sdbm_close(db);
+			sdbm_unref(&db);
 			printf("(found %ld item%s)\n", PLURAL(count));
 		}
 	} else {
@@ -803,7 +1024,7 @@ main(int argc, char **argv)
 			return 1;
 		} else {
 			ssize_t items = sdbm_count(db);
-			sdbm_close(db);
+			sdbm_unref(&db);
 			if (items == count)
 				return 0;
 			printf("Found %ld item%s in \"%s\", expected %ld\n",
@@ -852,33 +1073,28 @@ main(int argc, char **argv)
 	if (wflag)
 		timeit(write_db, name, count, cache, tflag, wflags, "write test");
 
-	if (rflag)
-		timeit(read_db, name, count, cache, tflag, 0, "read test");
+	if (rflag) {
+		timeit(read_db, name, count, cache, tflag,
+			wflags & WR_DELAY, "read test");
+	}
 
 	if (iflag)
 		timeit(iter_db, name, count, cache, tflag, sflag, "iteration test");
 
-	if (lflag)
-		timeit(loose_db, name, count, cache, tflag, sflag, "loose test");
+	if (lflag) {
+		timeit(loose_db, name, count, cache, tflag,
+			wflags & WR_DELAY, "loose test");
+	}
 
-	if (eflag)
-		timeit(exist_db, name, count, cache, tflag, 0, "existence test");
+	if (eflag) {
+		timeit(exist_db, name, count, cache, tflag,
+			wflags & WR_DELAY, "existence test");
+	}
 
 	if (dflag)
 		timeit(delete_db, name, count, cache, tflag, wflags, "delete test");
 
-	if (-1 != async_thread) {
-		void *result;
-		DBM *db;
-
-		printf("Waiting for asynchronous rebuild to finish...\n");
-		if (-1 == thread_join(async_thread, &result))
-			oops("thread_join() failed");
-
-		db = result;
-		printf("Done rebuilding SDBM \"%s\"\n", sdbm_name(db));
-		sdbm_unref(&db);
-	}
+	finish_async_rebuild();
 
 	if (unlink_db) {
 		printf("Unlinking database\n");

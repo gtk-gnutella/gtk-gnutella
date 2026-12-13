@@ -485,7 +485,14 @@ success:
 	db->dirname = h_strdup(dirname);
 	db->pagname = h_strdup(pagname);
 	db->openflags = flags;
-	db->openmode = mode;
+
+	/*
+	 * When opening an existing database without O_CREAT, the supplied mode
+	 * is meaningless.  Retain the actual file permissions for subsequent
+	 * creation of the .dat file or temporary files during rebuilding.
+	 */
+
+	db->openmode = (flags & O_CREAT) ? mode : (int) (dstat.st_mode & 0777);
 
 	/*
 	 * We expect a random access pattern on the files.
@@ -702,7 +709,7 @@ sdbm_return_free(struct dbm_returns *r)
 /**
  * Copy a datum into a "dbm_returns" structure, resizing its buffer as needed.
  *
- * When v->dsize is 0, `r' can be NULL since we're not using it!
+ * When v is nullitem, `r' can be NULL since we're not using it!
  *
  * @param v		a pointer to the datum we need to create a copy for
  * @param r		the "struct dbm_returns" keeping track of allocated memory
@@ -748,6 +755,11 @@ sdbm_datum_copy(datum *v, struct dbm_returns *r)
 		 * here then v->dsize = 0 and v->dptr != NULL.
 		 *
 		 * To prevent any dereference of the pointer, we use the VMM trap page.
+		 *
+		 * NB: this is not fully thread-safe, but we don't care as the pointer
+		 * is not meant to be dereferenced. De-referencing NULL will cause a
+		 * memory fault, and vmm_trap_page() returns a singleton, so calling
+		 * it several times is harmless.
 		 */
 
 		if G_UNLIKELY(NULL == zerosized.dptr)
@@ -776,7 +788,7 @@ sdbm_thread_datum_copy(DBM *db, datum *v, struct dbm_returns *dr)
 	sdbm_check(db);
 	g_assert(dr != NULL);
 
-	if (v->dsize != 0) {
+	if (v->dptr != NULL) {
 		uint stid = thread_small_id();
 		g_assert(stid < THREAD_MAX);
 		r = &dr[stid];
@@ -1253,6 +1265,36 @@ error:
 }
 
 /**
+ * Invalidate the current asynchronous rebuild without changing the state
+ * of the authoritative database or errno.
+ */
+void
+sdbm_rebuild_fail(DBM *db, int error)
+{
+	assert_sdbm_locked(db);
+
+	if (db->rdb != NULL && 0 == db->rebuild_error)
+		db->rebuild_error = error != 0 ? error : EIO;
+}
+
+/* Replication is best-effort for the caller, but not for the rebuild. */
+static void
+rebuild_delete(DBM *db, datum key)
+{
+	int saved_errno = errno;
+
+	assert_sdbm_locked(db);
+	if (db->rdb != NULL && 0 == db->rebuild_error) {
+		if (NULL == key.dptr) {
+			sdbm_rebuild_fail(db, EIO);
+		} else if (-1 == sdbm_delete(db->rdb, key) && errno != 0) {
+			sdbm_rebuild_fail(db, errno);
+		}
+	}
+	errno = saved_errno;
+}
+
+/**
  * Delete key from the database.
  *
  * @return -1 on error with errno set, 0 if OK.
@@ -1260,7 +1302,7 @@ error:
 int
 sdbm_delete(DBM *db, datum key)
 {
-	int status = -1;
+	int status = -1, count;
 
 	if G_UNLIKELY(db == NULL || bad(key)) {
 		errno = EINVAL;
@@ -1285,40 +1327,45 @@ sdbm_delete(DBM *db, datum key)
 	SDBM_WARN_ITERATING(db);
 	if G_UNLIKELY(!getpage(db, exhash(key))) {
 		ioerr(db, FALSE);
+		if (0 == errno)
+			errno = EIO;
 		goto done;
 	}
 
+	count = paircount(db->pagbuf);
 	if (!delpair(db, db->pagbuf, key)) {
-		errno = 0;
+		int error = errno;
+
+		/* Big-data reclamation can fail after removing the pair. */
+		if (paircount(db->pagbuf) < count) {
+			db->delta--;
+			if (!flush_pagbuf(db) && 0 == error)
+				error = errno != 0 ? errno : EIO;
+			if (0 == error)
+				error = EIO;
+		}
+		errno = error;
 		goto done;
 	}
 
-	db->delta--;		/* Removing one key/pair */
+	db->delta--;
 
-	/*
-	 * If concurrently rebuilding, make sure we replicate the deletion
-	 * to the database being rebuilt.  We may not have the key there yet
-	 * though, so we do not choke on errors.
-	 *
-	 * Ignore the returned value of sdbm_delete() since, on I/O errors,
-	 * the replicated database will be flagged.
-	 */
+	if G_UNLIKELY(!flush_pagbuf(db)) {
+		if (0 == errno)
+			errno = EIO;
+		goto done;
+	}
 
 	if G_UNLIKELY(db->rdb != NULL)
-		(void) sdbm_delete(db->rdb, key);
-
-	/*
-	 * update the page file
-	 */
-
-	if G_UNLIKELY(!flush_pagbuf(db))
-		goto done;
+		rebuild_delete(db, key);
 
 	status = 0;
 
 	/* FALL THROUGH */
 
 done:
+	if (-1 == status && errno != 0)
+		sdbm_rebuild_fail(db, errno);
 	sdbm_return(db, status);
 }
 
@@ -1377,6 +1424,8 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 	hash = exhash(key);
 	if G_UNLIKELY(!getpage(db, hash)) {
 		ioerr(db, FALSE);
+		if (0 == errno)
+			errno = EIO;
 		return -1;
 	}
 
@@ -1390,6 +1439,7 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 		int idx;
 		bool big;
 		bool found;
+		ulong errors = db->read_errors + db->write_errors;
 
 		/*
 		 * If key exists and the data is replaceable in situ, do it.
@@ -1398,6 +1448,10 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 		 */
 
 		found = infopair(db, db->pagbuf, key, &valsize, &idx, &big);
+		if (errors != db->read_errors + db->write_errors) {
+			errno = EIO;
+			return -1;
+		}
 
 		if (existed != NULL)
 			*existed = found;
@@ -1410,16 +1464,40 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 					return -1;
 				goto inserted;
 			} else {
-				if G_UNLIKELY(!delipair(db, db->pagbuf, idx, TRUE))
+				int count = paircount(db->pagbuf);
+				bool deleted = delipair(db, db->pagbuf, idx, TRUE);
+
+				if (paircount(db->pagbuf) < count) {
+					db->delta--;  /* Removed one key/pair for now */
+					/* Keep the deletion dirty even if insertion later fails. */
+					if (!deleted || errors != db->read_errors + db->write_errors) {
+						int error = errno != 0 ? errno : EIO;
+						(void) flush_pagbuf(db);
+						errno = error;
+						return -1;
+					}
+				}
+				if (!deleted) {
+					if (0 == errno)
+						errno = EIO;
 					return -1;
-				db->delta--;		/* Removed one key/pair for now */
+				}
 			}
 		}
 	}
 #ifdef SEEDUPS
-	else if G_UNLIKELY(duppair(db, db->pagbuf, key)) {
-		errno = EEXIST;
-		return 1;
+	else {
+		ulong errors = db->read_errors + db->write_errors;
+		bool duplicate = duppair(db, db->pagbuf, key);
+
+		if (errors != db->read_errors + db->write_errors) {
+			errno = EIO;
+			return -1;
+		}
+		if (duplicate) {
+			errno = EEXIST;
+			return 1;
+		}
 	}
 #endif
 
@@ -1440,25 +1518,15 @@ storepair(DBM *db, datum key, datum val, int flags, bool *existed)
 	 * In any case, we continue to mark the page as dirty if we did a split.
 	 */
 
-	if G_UNLIKELY(!putpair(db, db->pagbuf, key, val))
+	if G_UNLIKELY(!putpair(db, db->pagbuf, key, val)) {
 		result = -1;
-
-	db->delta++;		/* Added one key/pair */
+		if (0 == errno)
+			errno = EIO;
+	} else {
+		db->delta++;		/* Added one key/pair */
+	}
 
 inserted:
-	/*
-	 * If concurrently rebuilding, make sure we replicate the insertion
-	 * to the database being rebuilt.  We need to force DBM_REPLACE because
-	 * we do not know whether the key already exists in the copy and the
-	 * rebuilt database needs to hold the freshest copy of the data.
-	 *
-	 * We do not need to check for the returned value of storepair() since
-	 * ioerr() will be called on db->rdb on I/O errors.
-	 */
-
-	if G_UNLIKELY(db->rdb != NULL)
-		(void) storepair(db->rdb, key, val, DBM_REPLACE, NULL);
-
 	/*
 	 * After a split, we force a physical flush of the page even if they
 	 * have requested deferred writes, to ensure consistency of the database.
@@ -1472,6 +1540,24 @@ inserted:
 	if G_UNLIKELY(!flush_pagbuf(db))
 		return -1;
 #endif
+
+	/*
+	 * Only replicate a successful operation on the authoritative DB.
+	 */
+
+	if (0 == result && db->rdb != NULL && 0 == db->rebuild_error) {
+		int saved_errno = errno;
+
+		/*
+		 * We need to force DBM_REPLACE because we do not know whether
+		 * the key already exists in the copy and the rebuilt database
+		 * needs to hold the freshest copy of the data.
+		 */
+
+		if (-1 == storepair(db->rdb, key, val, DBM_REPLACE, NULL))
+			sdbm_rebuild_fail(db, errno);
+		errno = saved_errno;
+	}
 
 	return result;		/* 0 means success */
 }
@@ -1495,6 +1581,11 @@ sdbm_store(DBM *db, datum key, datum val, int flags)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, flags, NULL);
+	if (-1 == r) {
+		if (0 == errno)
+			errno = EIO;
+		sdbm_rebuild_fail(db, errno);
+	}
 
 	sdbm_return(db, r);
 }
@@ -1519,6 +1610,11 @@ sdbm_replace(DBM *db, datum key, datum val, bool *existed)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, DBM_REPLACE, existed);
+	if (-1 == r) {
+		if (0 == errno)
+			errno = EIO;
+		sdbm_rebuild_fail(db, errno);
+	}
 
 	sdbm_return(db, r);
 }
@@ -2060,6 +2156,8 @@ sdbm_firstkey_safe(DBM *db)
 		sdbm_check(db);
 
 		sdbm_synchronize(db);
+		/* Safe iteration can repair data without replicating the repairs. */
+		sdbm_rebuild_fail(db, EBUSY);
 		db->flags |= DBM_KEYCHECK;
 
 		/*
@@ -2467,27 +2565,31 @@ sdbm_deletekey(DBM *db)
 	if G_UNLIKELY(0 == db->keyptr)
 		goto no_entry;
 
-	/*
-	 * If concurrently rebuilding, make sure we replicate the deletion
-	 * to the database being rebuilt.  We may not have the key there yet
-	 * though, so we do not choke on errors.
-	 *
-	 * We ignore errors from sdbm_delete() since I/O errors will be flagged
-	 * on the db->rdb descriptor by the operation but this has no impact
-	 * on the current db itself.
-	 */
-
-	if G_UNLIKELY(db->rdb != NULL) {
-		datum key = getnkey(db, db->pagbuf, db->keyptr);
-		(void) sdbm_delete(db->rdb, key);
-	}
+	/* Copy to the replica before the page-local key storage is destroyed. */
+	if (db->rdb != NULL && 0 == db->rebuild_error)
+		rebuild_delete(db, getnkey(db, db->pagbuf, db->keyptr));
 
 	/*
 	 * Delete key number ``db->keyptr'' on the current page.
 	 */
 
-	if G_UNLIKELY(!delnpair(db, db->pagbuf, db->keyptr))
-		goto done;
+	{
+		int count = paircount(db->pagbuf);
+		ulong errors = db->read_errors + db->write_errors;
+
+		if (!delnpair(db, db->pagbuf, db->keyptr) ||
+			errors != db->read_errors + db->write_errors) {
+			int error = errno != 0 ? errno : EIO;
+
+			if (paircount(db->pagbuf) < count) {
+				db->keyptr--;
+				db->delta--;
+				(void) flush_pagbuf(db);
+			}
+			errno = error;
+			goto done;
+		}
+	}
 
 	db->keyptr--;
 	db->delta--;		/* Removing one key/pair */
@@ -2504,6 +2606,8 @@ sdbm_deletekey(DBM *db)
 	/* FALL THROUGH */
 
 done:
+	if (-1 == status)
+		sdbm_rebuild_fail(db, errno);
 	return status;
 
 no_entry:
@@ -3025,6 +3129,7 @@ done:
 	sdbm_return(db, status);
 
 error:
+	sdbm_rebuild_fail(db, errno);
 	status = FALSE;
 	goto done;
 }
@@ -3061,6 +3166,11 @@ sdbm_rename_files(DBM *db,
 
 	if G_UNLIKELY(db->flags & DBM_BROKEN) {
 		errno = ESTALE;
+		goto error;
+	}
+
+	if (db->rdb != NULL) {
+		errno = EBUSY;
 		goto error;
 	}
 
@@ -3306,15 +3416,16 @@ sdbm_clear(DBM *db)
 		errno = ESTALE;
 		goto error;
 	}
-	if G_UNLIKELY(db->rdb != NULL)
-		sdbm_clear(db->rdb);		/* Also clear rebuilt DB */
-	db->delta = 0;
+	/* Clearing invalidates the traversal cursor; retain the original only. */
+	sdbm_rebuild_fail(db, EBUSY);
 	if G_UNLIKELY(-1 == ftruncate(db->pagf, 0))
 		goto error;
+	db->delta = 0;
 	db->pagbno = -1;
 	db->pagtail = 0L;
 #ifdef LRU
 	lru_discard(db, 0);
+	db->pagbuf = NULL;
 #endif
 	if G_UNLIKELY(-1 == ftruncate(db->dirf, 0))
 		goto error;
@@ -3486,8 +3597,13 @@ sdbm_set_volatile(DBM *db, bool yes)
 	 * The rebuilt database is protected by the lock on the original one.
 	 */
 
-	if (0 == result && db->rdb != NULL)
-		result = sdbm_set_volatile(db->rdb, yes);
+	if (db->rdb != NULL && 0 == db->rebuild_error) {
+		int saved_errno = errno;
+
+		if (result != 0 || -1 == sdbm_set_volatile(db->rdb, yes))
+			sdbm_rebuild_fail(db, errno);
+		errno = saved_errno;
+	}
 #else
 	(void) yes;
 	result = 0;

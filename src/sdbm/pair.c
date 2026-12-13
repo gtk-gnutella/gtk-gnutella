@@ -856,15 +856,30 @@ delpair(DBM *db, char *pag, datum key)
 {
 	int n;
 	int i;
+	ulong errors = db->read_errors + db->write_errors;
 	unsigned short *ino = INO(pag);
 
+	errno = 0;
 	if ((n = ino[0]) == 0)
 		return FALSE;
 
-	if ((i = seepair(db, pag, n, key.dptr, key.dsize)) == 0)
+	i = seepair(db, pag, n, key.dptr, key.dsize);
+	if (errors != db->read_errors + db->write_errors) {
+		errno = EIO;
 		return FALSE;
+	}
+	if (0 == i) {
+		errno = 0;
+		return FALSE;
+	}
 
-	return delipair(db, pag, i, TRUE);
+	if (!delipair(db, pag, i, TRUE) ||
+		errors != db->read_errors + db->write_errors) {
+		if (0 == errno)
+			errno = EIO;
+		return FALSE;
+	}
+	return TRUE;
 }
 
 /*

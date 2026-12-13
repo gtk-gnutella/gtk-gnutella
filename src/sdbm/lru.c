@@ -633,7 +633,8 @@ setwdelay(DBM *db, bool on)
 	 */
 
 	if (cache->write_deferred) {
-		flush_dirtypag(db);
+		if (-1 == flush_dirtypag(db))
+			return -1;
 		cache->write_deferred = FALSE;
 	} else {
 		cache->write_deferred = TRUE;
@@ -744,6 +745,10 @@ lru_wire(DBM *db, long num, ulong *mstamp)
 
 	sdbm_lru_cpage_check(cp);
 
+	/* Refresh before taking a wiring reference, which may fail. */
+	if (!allocated && cp->invalid && !lru_wired_refresh(db, cp->page))
+		return NULL;
+
 	if (cp->wired) {
 		cp->wirecnt++;
 	} else {
@@ -763,11 +768,6 @@ lru_wire(DBM *db, long num, ulong *mstamp)
 		}
 		cp->numpag = num;
 		hevset_insert(cache->pagnum, cp);
-	} else if (cp->invalid) {
-		if (!readpag(db, cp->page, num))
-			return NULL;
-		cp->invalid = FALSE;
-		ATOMIC_INC(&cp->mstamp);
 	}
 
 	g_assert(cp->wired);
@@ -1209,8 +1209,10 @@ lru_discard(DBM *db, long bno)
 		lru_discard_wired_page(cp, bno);
 	}
 
-	if (db->pagbno >= bno)
+	if (db->pagbno >= bno) {
 		db->pagbno = -1;		/* We discarded that old page */
+		db->pagbuf = NULL;
+	}
 }
 
 /**
@@ -1331,6 +1333,7 @@ readbuf(DBM *db, long num, bool *loaded)
 				ATOMIC_INC(&cp->mstamp);	/* Content may have changed */
 				cp->invalid = FALSE;		/* Was just refreshed from disk */
 				cp->dirty = FALSE;
+				cached = TRUE;		/* Already loaded, not a second disk read */
 				cache->rmisses++;
 			} else {
 				cache->rhits++;

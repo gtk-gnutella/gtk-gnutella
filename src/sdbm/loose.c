@@ -158,6 +158,7 @@ loose_process(struct loose_vars *v,
 	cur_cnt = readpairv(v->db, pag, pv, cnt, TRUE);
 
 	if (cur_cnt != cnt) {
+		v->stats->malformed_pages++;
 		/* Malformed page, should never happen */
 		s_warning("%s(): sdbm \"%s\": skipping malformed page #%ld",
 				G_STRFUNC, sdbm_name(v->db), num);
@@ -343,7 +344,12 @@ restart:
 				/* Locked callbacks must not mutate the database themselves */
 				s_warning("%s(): sdbm \"%s\": page #%ld changed during traversal",
 					G_STRFUNC, sdbm_name(v->db), num);
-				/* Continue anyway */
+				if (v->allkeys) {
+					/* Cannot guarantee completeness after a locked mutation. */
+					if (0 == v->stats->error)
+						v->stats->error = EBUSY;
+					break;
+				}
 			}
 
 			/* Include the current key even when its vector entry was removed */
@@ -357,8 +363,17 @@ restart:
 			}
 
 			/* Reload page before using it again */
-			if (!lru_wired_refresh(v->db, pag))
-				break;
+			{
+				ulong bad_pages = v->db->bad_pages;
+
+				if (!lru_wired_refresh(v->db, pag)) {
+					if (bad_pages != v->db->bad_pages)
+						v->stats->malformed_pages++;
+					else
+						v->stats->unreadable_pages++;
+					break;
+				}
+			}
 
 			/*
 			 * We need to refresh the page, but we limit ourselves to the
@@ -366,7 +381,15 @@ restart:
 			 * processing.  It's a loose iteration anyway.
 			 */
 
+			if G_UNLIKELY(!sdbm_chkpage(pag)) {
+				v->stats->malformed_pages++;
+				break;
+			}
 			cur_cnt = readpairv(v->db, pag, pv, cnt, TRUE);
+			if (cur_cnt != MIN(cnt, paircount(pag))) {
+				v->stats->malformed_pages++;
+				break;
+			}
 			cur_mstamp = lru_wired_mstamp(v->db, pag);
 
 			if (1 == restarted)
@@ -401,7 +424,7 @@ loose_pagtail(const DBM *db)
 	pagtail = lseek(db->pagf, 0L, SEEK_END);
 
 	if (pagtail < 0)
-		return 0;				/* Cannot lseek(), act as if file was empty */
+		return -1;				/* Cannot determine end of database */
 
 	lrutail = lru_tail_offset(db);
 
@@ -418,6 +441,7 @@ static bool
 loose_is_before_end(const DBM *db, long b, fileoffset_t *pagtail)
 {
 	fileoffset_t off = OFF_PAG(b);
+	fileoffset_t tail;
 
 	/*
 	 * Re-update pagtail in case it changed (increased) since last time.
@@ -434,7 +458,8 @@ loose_is_before_end(const DBM *db, long b, fileoffset_t *pagtail)
 	if (off < *pagtail)
 		return TRUE;
 
-	return off < (*pagtail = loose_pagtail(db));	/* Updates pagtail */
+	tail = *pagtail = loose_pagtail(db);
+	return tail >= 0 && off < tail;
 }
 
 /**
@@ -474,10 +499,6 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 		"%s(): unsupported flags given: 0x%x (only supports 0x%x)",
 		G_STRFUNC, flags, supported);
 
-	g_assert_log(db->cache != NULL,
-		"%s(): LRU cache is disabled for SDBM \"%s\" but needed for traversal",
-		G_STRFUNC, sdbm_name(db));
-
 	if G_UNLIKELY(sdbm_is_locked(db)) {
 		s_carp("%s(): SDBM \"%s\" is already locked, why loosely iterating?",
 			G_STRFUNC, sdbm_name(db));
@@ -506,9 +527,14 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 	sdbm_synchronize(db);
 
 	if (db->flags & DBM_BROKEN) {
-		errno = ESTALE;
+		stats->error = ESTALE;
 		goto done;
 	}
+
+	if G_UNLIKELY(NULL == db->cache)
+		lru_init(db);
+
+	db->loose_iterators++;
 
 	/*
 	 * Start at page 0, skipping any page we can't read.
@@ -517,16 +543,22 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 	tm_now_exact(&last_check);
 	pagtail = loose_pagtail(db);
 
-	for (b = 0; loose_is_before_end(db, b, &pagtail); b++) {
+	for (b = 0; pagtail >= 0 && loose_is_before_end(db, b, &pagtail); b++) {
 		ulong mstamp;
+		ulong bad_pages = db->bad_pages;
 		const char *pag = lru_wire(db, b, &mstamp);
 
 		if G_LIKELY(pag != NULL) {
-			int cnt = paircount(pag);
+			int cnt;
 			tm_t now;
 			time_delta_t elapsed;
 
 			stats->pages++;
+			if G_UNLIKELY(!sdbm_chkpage(pag)) {
+				stats->malformed_pages++;
+				goto unwire;
+			}
+			cnt = paircount(pag);
 
 			if G_LIKELY(0 == cnt) {
 				stats->empty++;
@@ -604,8 +636,20 @@ loose_iterate(DBM *db, struct loose_type *type, void *arg, int flags,
 			 */
 
 			lru_unwire(db, pag);
+		} else if (bad_pages != db->bad_pages) {
+			stats->malformed_pages++;
+		} else {
+			stats->unreadable_pages++;
 		}
+		if (stats->error != 0)
+			break;
 	}
+
+	if (pagtail < 0 && 0 == stats->error)
+		stats->error = errno != 0 ? errno : EIO;
+
+	g_assert(db->loose_iterators > 0);
+	db->loose_iterators--;
 
 done:
 	sdbm_unsynchronize(db);
@@ -613,6 +657,9 @@ done:
 	hset_free_null(&v.seen);
 	sdbm_return_free(&v.key);
 	sdbm_return_free(&v.value);
+
+	if (stats->error != 0)
+		errno = stats->error;
 
 	return n;
 }

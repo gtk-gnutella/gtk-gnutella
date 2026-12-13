@@ -442,10 +442,16 @@ instead: concurrent usage from other threads is possible during that
 asynchronous rebuild.
 The temporary database is rebuilt without
 .B DBM_SYNC
-and, unless volatile, all its open files are synchronized to the storage
-device before replacing the original files, regardless of the original
+and all its open files are synchronized to the storage device before
+replacing the original files only if the original database has
 .B DBM_SYNC
-setting.  That setting is restored on the rebuilt database.
+set.  The synchronization policy of the original handle is unchanged.
+Asynchronous rebuilding refuses to install an incomplete copy, including
+when a foreground mutation cannot be replicated.  The original database
+remains authoritative.  Clearing or starting safe iteration cancels an
+ongoing asynchronous rebuild; renaming is refused whilst rebuilding.
+Synchronous rebuilding retains its existing safe-iteration salvage policy.
+Installation of either kind of rebuild is not an atomic multi-file operation.
 .SH ITERATING
 It is possible to use high-level iterators on the database to process all the
 items (key / value pairs) via a common routine.  That processing callback
@@ -610,10 +616,16 @@ wrong reasons.
 By passing the
 .B \s-1DBM_F_ALLKEYS\s0
 flag to the loosely iterating routines, the database is locked as pages are
-processed, meaning all the keys are guaranteed to be traversed and all
-deletions will succeed.  However, callbacks are invoked with
-the database locked and that reduces opportunities for more concurrency.
-The lock is yield back after each processed page.
+processed, meaning keys continuously present during traversal will not
+be missed due to normal page splits, provided no I/O or corruption errors
+occur.  Callbacks are invoked with the database locked and must not mutate
+that database directly; use the removing iterator to request deletion.
+Clearing the database during traversal invalidates the completeness guarantee.
+The lock is yielded after each processed non-empty page.  A rebuild will
+not install a new page layout while another loose iteration is active.
+The statistics-collecting variants report unreadable keys, values and pages,
+malformed pages, and traversal-level failures separately from the count
+of items processed.
 .SH PAGE CACHING
 This
 .B sdbm
@@ -739,9 +751,10 @@ routine is called from within an iteration loop, it will fail and set
 .B errno
 to
 .BR \s-1EBUSY\s0 .
-That same error is also returned when
-.BR sdbm_rebuild_async (\|)
-is called whilst another asynchronous rebuilding is in progress.
+That same error is also returned when either rebuild routine is called
+whilst another asynchronous rebuild is in progress, or when an asynchronous
+rebuild cannot be installed because a loose or strict iterator is still active.
+A synchronous rebuild is refused while a loose iterator is active.
 .LP
 Conversely, if
 .BR sdbm_nextkey (\|) ,

@@ -19,8 +19,8 @@ rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 ./dbt -l $T $DB $SMALL
 ./dbt -b $T $DB 1
 ./dbt -ar $T $DB
-./dbt -Aar $T $DB
-./dbt -lar $T $DB
+./dbt -Al $T $DB
+./dbt -al $T $DB
 ./dbt -is $T $DB
 ./dbt -x $DB $SMALL
 
@@ -31,8 +31,8 @@ rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 ./dbt -l -D $T $DB $SMALL
 ./dbt -b -D $T $DB 1
 ./dbt -ar -D $T $DB
-./dbt -Aar -D $T $DB
-./dbt -lar -D $T $DB
+./dbt -Al -D $T $DB
+./dbt -al -D $T $DB
 ./dbt -is $T $DB
 ./dbt -x $DB $SMALL
 
@@ -43,19 +43,19 @@ rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 ./dbt -l -D $T $DB $LARGE
 ./dbt -b -D $T $DB 1
 ./dbt -ar -D $T $DB
-./dbt -Aar -D $T $DB
-./dbt -lar -D $T $DB
+./dbt -Al -D $T $DB
+./dbt -Aal -D $T $DB
 ./dbt -is $T $DB
 ./dbt -x $DB $LARGE
 
 ./dbt -Ewkv -D $T $DB $MEDIUM
-./dbt -rk -D $T $DB $MEDIUM
+./dbt -rkv -D $T $DB $MEDIUM
 ./dbt -ek -D $T $DB $MEDIUM
 ./dbt -i -D $T $DB $MEDIUM
-./dbt -l -D $T $DB $MEDIUM
+./dbt -lk -D $T $DB $MEDIUM
 ./dbt -b -D $T $DB 1
-./dbt -ark -D $T $DB
-./dbt -lark -D $T $DB
+./dbt -arkv -D $T $DB
+./dbt -alk -D $T $DB
 ./dbt -is $T $DB
 ./dbt -x $DB $MEDIUM
 
@@ -63,13 +63,20 @@ rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 # Use a small count to limit the cost of the synchronized case.
 for sync in '' -F; do
     ./dbt $sync -Ewkv -D $T $DB 128
-    ./dbt $sync -rk $T $DB 128
+    ./dbt $sync -rkv $T $DB 128
     ./dbt $sync -b $T $DB 1
-    ./dbt $sync -ark $T $DB 128
+    ./dbt $sync -arkv $T $DB 128
     ./dbt $sync -x $DB 128
     ./dbt $sync -dk -D $T $DB 128
     ./dbt $sync -x $DB 0
+    ./dbt $sync -b $T $DB 1
+    test ! -e $DB.dat
 done
+
+# Exercise concurrent mutations and clear, comparing all values after reopen.
+./dbt -M -c 1 -D $DB $SMALL
+./dbt -Mk -c 2 $DB $SMALL
+./dbt -MF -c 2 -D $DB 128
 
 # DBM_SYNC must be ignored for a volatile database.
 ./dbt -F -VEwkv -D $T $DB 128

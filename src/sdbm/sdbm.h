@@ -152,6 +152,9 @@ struct sdbm_loose_stats {
 	/* Unreadable (big) keys and values are silently skipped during traversals */
 	size_t unreadable_keys;
 	size_t unreadable_values;
+	size_t unreadable_pages;	/* Pages skipped on I/O failure */
+	size_t malformed_pages;	/* Pages skipped on structural failure */
+	int error;				/* First traversal-level failure, or zero */
 };
 
 size_t sdbm_loose_foreach(DBM *, int, sdbm_cb_t, void *);

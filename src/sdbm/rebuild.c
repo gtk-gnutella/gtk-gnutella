@@ -52,7 +52,8 @@ sdbm_can_rebuild(const DBM *db, bool async)
 		errno = EIO;		/* Already got an error reported */
 		return FALSE;
 	}
-	if (!async && (db->flags & DBM_ITERATING)) {
+	if ((db->flags & (DBM_ITERATING | DBM_KEYCHECK)) ||
+		(!async && db->loose_iterators != 0)) {
 		errno = EBUSY;		/* Already iterating */
 		return FALSE;
 	}
@@ -88,7 +89,7 @@ sdbm_attr_propagate(DBM *ndb, const DBM *db)
 	 * replication of data to that new database.
 	 */
 
-	ndb->name = h_strconcat(db->name, " (rebuilding)", NULL_PTR);
+	ndb->name = h_strconcat(sdbm_name(db), " (rebuilding)", NULL_PTR);
 
 	cache = sdbm_get_cache(db);
 
@@ -163,6 +164,7 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 #ifdef LRU
 	lru_close(ndb);				/* We only keep the current LRU cache */
 	lru_discard(db, 0);			/* All pages invalid since DB was rebuilt */
+	db->pagbuf = NULL;
 	db->dirbuf_dirty = FALSE;
 #endif
 	db->pagbno = -1;						/* Restarting, no cached data */
@@ -210,6 +212,15 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 			sdbm_name(db), ndb->datname, db->datname);
 		db->flags |= DBM_BROKEN;
 	}
+	if (!dat_opened && db->datname != NULL && !(db->flags & DBM_BROKEN)) {
+		/* The new database has no .dat file, even if the old one did. */
+		if (-1 == unlink(db->datname) && ENOENT != errno) {
+			error = errno;
+			s_critical("sdbm: \"%s\": cannot remove obsolete \"%s\": %m",
+				sdbm_name(db), db->datname);
+			db->flags |= DBM_BROKEN;
+		}
+	}
 	HFREE_NULL(ndb->datname);
 #endif
 
@@ -239,6 +250,9 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 
 	sdbm_free_null(&ndb);
 
+	if (!(db->flags & DBM_BROKEN))
+		db->openflags &= ~(O_TRUNC | O_EXCL);
+
 	if (db->flags & DBM_BROKEN)
 		s_warning("sdbm: \"%s\" is now broken", sdbm_name(db));
 
@@ -263,7 +277,7 @@ rebuild_copy(const datum key, const datum value, void *arg)
 	 * database is thread-safe and locked each time.
 	 */
 
-	if G_UNLIKELY(sdbm_error(db->rdb))
+	if G_UNLIKELY(db->rebuild_error != 0 || sdbm_error(db->rdb))
 		return;		/* Some I/O error already occurred */
 
 	/*
@@ -277,12 +291,11 @@ rebuild_copy(const datum key, const datum value, void *arg)
 	 * data is already up-to-date if it exists for a key.  Hence we use
 	 * the DBM_INSERT flag to avoid replacing existing data.
 	 *
-	 * We do not need to check for the returned value of sdbm_store(). If it
-	 * returns -1 due to an I/O error, db->rdb will have been flagged
-	 * appropriately already by the processing code through an ioerr() call.
+	 * A failed insertion need not set an I/O error (e.g. split exhaustion).
 	 */
 
-	(void) sdbm_store(db->rdb, key, value, DBM_INSERT);
+	if (-1 == sdbm_store(db->rdb, key, value, DBM_INSERT))
+		sdbm_rebuild_fail(db, errno);
 }
 
 /**
@@ -341,7 +354,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		O_WRONLY | O_CREAT | O_EXCL, db->openmode);
 
 	if (NULL == ndb) {
-		error = errno;
+		error = errno != 0 ? errno : EIO;
 		goto error;
 	}
 
@@ -361,7 +374,12 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	 */
 
 	if (async) {
+		struct sdbm_loose_stats stats;
+		ulong reads = db->read_errors, writes = db->write_errors;
+		ulong removed = db->removed_keys, bad = db->bad_pages;
+
 		g_assert(NULL == db->rdb);
+		db->rebuild_error = 0;
 		db->rdb = ndb;		/* Where all write / delete are now duplicated */
 
 		/*
@@ -371,7 +389,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		 */
 
 		sdbm_unsynchronize(db);
-		sdbm_loose_foreach(db, DBM_F_ALLKEYS, rebuild_copy, db);
+		sdbm_loose_foreach_stats(db, DBM_F_ALLKEYS, rebuild_copy, db, &stats);
 		sdbm_synchronize(db);
 
 		db->rdb = NULL;		/* We're done copying, database locked again */
@@ -381,10 +399,24 @@ sdbm_rebuild_internal(DBM *db, bool async)
 		 * want to keep the rebuilt database.
 		 */
 
-		if G_UNLIKELY(sdbm_error(ndb)) {
+		error = db->rebuild_error;
+		db->rebuild_error = 0;
+		if (0 == error)
+			error = stats.error;
+		if (0 == error && (
+			stats.unreadable_pages || stats.malformed_pages ||
+			stats.unreadable_keys || stats.unreadable_values ||
+			reads != db->read_errors || writes != db->write_errors ||
+			removed != db->removed_keys || bad != db->bad_pages ||
+			sdbm_error(db) || sdbm_error(ndb) ||
+			ndb->read_errors || ndb->write_errors || ndb->bad_pages
+		))
 			error = EIO;
+		if (0 == error && (db->loose_iterators ||
+			(db->flags & (DBM_ITERATING | DBM_KEYCHECK))))
+			error = EBUSY;
+		if (error != 0)
 			goto error;
-		}
 
 		goto rebuilt;		/* Avoid indenting following code in an else {} */
 	}
@@ -418,7 +450,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 				continue;
 			}
 			/* Other errors are fatal */
-			error = errno;
+			error = errno != 0 ? errno : EIO;
 			sdbm_endkey(db);		/* Finish iteration */
 			break;
 		}

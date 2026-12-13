@@ -34,6 +34,8 @@ struct DBM {
 	int refcnt;			/* reference count */
 #endif
 	struct DBM *rdb;	/* if non-NULL, concurrent DB rebuild in progress */
+	int rebuild_error;	/* First failure invalidating concurrent rebuild */
+	unsigned loose_iterators;	/* Active loose traversals */
 	fileoffset_t pagtail;	/* end of page file descriptor, for iterating */
 	long maxbno;		/* size of dirfile in bits */
 	long curbit;		/* current bit number */
@@ -47,7 +49,7 @@ struct DBM {
 	int flags;			/* status/error and DBM_SYNC flags */
 	int keyptr;			/* current key in page for nextkey */
 	int openflags;		/* open() flags used for sdbm_open() */
-	int openmode;		/* open() mode used for sdbm_open() */
+	int openmode;		/* File creation mode for database files */
 	ulong pagfetch;		/* stats: amount of page fetch calls */
 	ulong pagread;		/* stats: amount of page read requests */
 	ulong pagbno_hit;	/* stats: amount of read avoided on pagbno */
@@ -176,6 +178,7 @@ ioerr(DBM *db, bool on_write)
  * Internal routines, not meant to be user-visible.
  */
 
+void sdbm_rebuild_fail(DBM *db, int error);
 void sdbm_return_free(struct dbm_returns *r);
 datum *sdbm_datum_copy(datum *v, struct dbm_returns *r);
 
