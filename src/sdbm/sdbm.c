@@ -141,14 +141,29 @@ sdbm_storage_needs(size_t key_size, size_t value_size, size_t *needed)
 		}
 
 		/*
-		 * No choice but to try to store the key via indirection as well.
+		 * No choice but to try to store the key via indirection.
 		 */
 
 		kl = bigkey_length(key_size);
 
+		if (kl > DBM_PAIRMAX)
+			return FALSE;
+
+		/*
+		 * When using a big key, small values are stored inline if
+		 * they fit.  Keep this logic consistent with putpair().
+		 */
+
+		if (
+			value_size <= DBM_PAIRMAX / 2 &&
+			value_size <= DBM_PAIRMAX - kl
+		)
+			vl = value_size;
+
 		if (needed != NULL)
 			*needed = kl + vl;
-		return kl <= DBM_PAIRMAX && DBM_PAIRMAX - kl >= vl;
+
+		return DBM_PAIRMAX - kl >= vl;
 	}
 #else	/* !BIGDATA */
 	if (needed != NULL)
