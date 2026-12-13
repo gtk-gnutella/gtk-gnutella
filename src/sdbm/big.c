@@ -629,8 +629,10 @@ big_block_is_allocated(DBM *db, size_t bno)
 
 /**
  * Free a block from file.
+ *
+ * @return TRUE on success, FALSE on error with errno set.
  */
-static void
+static bool
 big_ffree(DBM *db, size_t bno)
 {
 	DBMBIG *dbg = db->big;
@@ -642,7 +644,9 @@ big_ffree(DBM *db, size_t bno)
 	if (-1 == dbg->fd && -1 == big_open(db)) {
 		s_warning("sdbm: \"%s\": cannot free block #%ld",
 			sdbm_name(db), (long) bno);
-		return;
+		if (0 == errno)
+			errno = EIO;
+		return FALSE;
 	}
 
 	/*
@@ -654,7 +658,8 @@ big_ffree(DBM *db, size_t bno)
 	if (!size_is_positive(bno) || 0 == (bno & (BIG_BITCOUNT - 1))) {
 		s_carp("sdbm: \"%s\": attempt to free invalid block #%ld",
 			sdbm_name(db), (long) bno);
-		return;
+		errno = EFAULT;
+		return FALSE;
 	}
 
 	g_assert(size_is_positive(bno));	/* Can never free block 0 (bitmap!) */
@@ -672,11 +677,15 @@ big_ffree(DBM *db, size_t bno)
 		s_carp("sdbm: \"%s\": "
 			"freed block #%ld falls within invalid bitmap #%ld (max %ld)",
 			sdbm_name(db), (long) bno, bmap, dbg->bitmaps - 1);
-		return;
+		errno = EFAULT;
+		return FALSE;
 	}
 
-	if (!fetch_bitbuf(db, bmap))
-		return;
+	if (!fetch_bitbuf(db, bmap)) {
+		if (0 == errno)
+			errno = EIO;
+		return FALSE;
+	}
 
 	/*
 	 * Again, freeing a block that is already marked as being freed is
@@ -687,11 +696,13 @@ big_ffree(DBM *db, size_t bno)
 	if (!bit_field_get(dbg->bitbuf, i)) {
 		s_carp("sdbm: \"%s\": freed block #%ld was already marked as free",
 			sdbm_name(db), (long) bno);
-		return;
+		errno = EIO;
+		return FALSE;
 	}
 
 	bit_field_clear(dbg->bitbuf, i);
 	dbg->bitbuf_dirty = TRUE;
+	return TRUE;
 }
 
 /**
@@ -1215,17 +1226,20 @@ big_replace(DBM *db, char *bval, const char *data, size_t len)
  * @param db		the sdbm database
  * @param bvec		vector where allocated block numbers are stored
  * @param bcnt		amount of blocks in vector to free
+ *
+ * @return TRUE on success, FALSE with errno set otherwise.
  */
-static void
+static bool
 big_file_free(DBM *db, const void *bvec, int bcnt)
 {
 	size_t bno;
 	const void *q;
-	int n;
+	int n, error = 0;
 
 	for (q = bvec, n = bcnt; n > 0; n--) {
 		bno = peek_be32(q);
-		big_ffree(db, bno);
+		if (!big_ffree(db, bno))
+			error = errno != 0 ? errno : EIO;
 		q = const_ptr_add_offset(q, sizeof(uint32));
 	}
 
@@ -1234,8 +1248,15 @@ big_file_free(DBM *db, const void *bvec, int bcnt)
 	 * blocks are reusable even if we crash later.
 	 */
 
-	if (!db->is_volatile)
-		big_sync(db);
+	if (!db->is_volatile && !big_sync(db))
+		error = errno != 0 ? errno : EIO;
+
+	if (error != 0) {
+		errno = error;
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 /**
@@ -1279,9 +1300,8 @@ retry:
 
 	first = big_falloc_seq(db, bmap, bcnt);
 	if (first != 0) {
-		while (bcnt-- > 0) {
+		for (q = bvec, n = bcnt; n > 0; n--)
 			bvec = poke_be32(bvec, first++);
-		}
 		goto success;
 	}
 
@@ -1310,7 +1330,8 @@ retry:
 
 	for (q = bvec, n = bcnt - n; n > 0; n--) {
 		first = peek_be32(q);
-		big_ffree(db, first);
+		if (!big_ffree(db, first))
+			return FALSE;
 		q = ptr_add_offset(q, sizeof(uint32));
 	}
 
@@ -1347,12 +1368,16 @@ success:
 	 */
 
 	if (!db->is_volatile && dbg->bitbuf_dirty && !flush_bitbuf(db)) {
+		int error = errno != 0 ? errno : EIO;
+
 		/* Cannot flush -> cannot allocate the blocks: free them */
 		for (q = bvec, n = bcnt; n > 0; n--) {
 			first = peek_be32(q);
-			big_ffree(db, first);
+			/* Ignore errors here, we're already under an error condition */
+			(void) big_ffree(db, first);
 			q = ptr_add_offset(q, sizeof(uint32));
 		}
+		errno = error;
 		return FALSE;
 	}
 
@@ -1460,11 +1485,11 @@ bigkey_free(DBM *db, const char *bkey, size_t blen)
 	if (bigkey_length(len) != blen) {
 		s_critical("sdbm: \"%s\": %s(): bad key length %zu in .pag #%ld",
 			sdbm_name(db), G_STRFUNC, len, db->pagbno);
+		errno = EFAULT;		/* Data corruption detected */
 		return FALSE;
 	}
 
-	big_file_free(db, bigkey_blocks(bkey), bigblocks(len));
-	return TRUE;
+	return big_file_free(db, bigkey_blocks(bkey), bigblocks(len));
 }
 
 /**
@@ -1484,11 +1509,11 @@ bigval_free(DBM *db, const char *bval, size_t blen)
 	if (bigval_length(len) != blen) {
 		s_critical("sdbm: \"%s\": %s(): bad key length %zu in .pag #%ld",
 			sdbm_name(db), G_STRFUNC, len, db->pagbno);
+		errno = EFAULT;		/* Data corruption detected */
 		return FALSE;
 	}
 
-	big_file_free(db, bigval_blocks(bval), bigblocks(len));
-	return TRUE;
+	return big_file_free(db, bigval_blocks(bval), bigblocks(len));
 }
 
 /**
@@ -1736,7 +1761,9 @@ bigkey_put(DBM *db, char *bkey, size_t blen, const char *key, size_t klen)
 	 */
 
 	if (0 != big_store(db, bigkey_blocks(bkey), key, klen)) {
-		big_file_free(db, bigkey_blocks(bkey), bigblocks(klen));
+		int error = errno != 0 ? errno : EIO;
+		(void) big_file_free(db, bigkey_blocks(bkey), bigblocks(klen));
+		errno = error;
 		return FALSE;
 	}
 
@@ -1776,7 +1803,9 @@ bigval_put(DBM *db, char *bval, size_t blen, const char *val, size_t vlen)
 	 */
 
 	if (0 != big_store(db, bigval_blocks(bval), val, vlen)) {
-		big_file_free(db, bigval_blocks(bval), bigblocks(vlen));
+		int error = errno != 0 ? errno : EIO;
+		(void) big_file_free(db, bigval_blocks(bval), bigblocks(vlen));
+		errno = error;
 		return FALSE;
 	}
 
@@ -1799,7 +1828,7 @@ big_datfno(DBM *db)
 /**
  * Synchronize the .dat file, if opened.
  *
- * @return TRUE if OK, FALSE on error
+ * @return TRUE if OK, FALSE on error with errno set.
  */
 bool
 big_sync(DBM *db)
