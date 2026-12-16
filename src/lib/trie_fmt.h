@@ -35,6 +35,13 @@
 #ifndef _trie_fmt_h_
 #define _trie_fmt_h_
 
+/*
+ * Avoid any symbol conflict with any other "trie" library.
+ */
+
+#define trie_fmt		lib__trie_fmt
+#define trie_fmt_values	lib__trie_fmt_values
+
 #include "trie.h"
 #include "ostream.h"
 

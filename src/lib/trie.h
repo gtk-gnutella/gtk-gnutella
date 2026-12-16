@@ -34,6 +34,50 @@
 #ifndef _trie_h_
 #define _trie_h_
 
+/*
+ * Avoid any symbol conflict with any other "trie" library.
+ */
+
+#define trie_node_child				lib__trie_node_child
+#define trie_node_parent			lib__trie_node_parent
+#define trie_node_sibling			lib__trie_node_sibling
+#define trie_node_is_root			lib__trie_node_is_root
+#define trie_node_is_leaf			lib__trie_node_is_leaf
+#define trie_node_is_match			lib__trie_node_is_match
+#define trie_node_is_shared			lib__trie_node_is_shared
+#define trie_node_is_collapsed		lib__trie_node_is_collapsed
+#define trie_node_has_value			lib__trie_node_has_value
+#define trie_node_value				lib__trie_node_value
+#define trie_node_set_value			lib__trie_node_set_value
+#define trie_node_arc				lib__trie_node_arc
+#define trie_node_radix				lib__trie_node_radix
+#define trie_node_child_count		lib__trie_node_child_count
+#define trie_node_children			lib__trie_node_children
+#define trie_node					lib__trie_node
+#define trie_create					lib__trie_create
+#define trie_insert					lib__trie_insert
+#define trie_insert_value			lib__trie_insert_value
+#define trie_contains				lib__trie_contains
+#define trie_lookup					lib__trie_lookup
+#define trie_lookup_extended		lib__trie_lookup_extended
+#define trie_remove					lib__trie_remove
+#define trie_count					lib__trie_count
+#define trie_node_count				lib__trie_node_count
+#define trie_depth					lib__trie_depth
+#define trie_root					lib__trie_root
+#define trie_clear					lib__trie_clear
+#define trie_free					lib__trie_free
+#define trie_free_null				lib__trie_free_null
+#define trie_discard_values			lib__trie_discard_values
+#define trie_compact				lib__trie_compact
+#define trie_collapse				lib__trie_collapse
+#define trie_foreach				lib__trie_foreach
+#define trie_foreach_remove			lib__trie_foreach_remove
+#define trie_foreach_value			lib__trie_foreach_value
+#define trie_foreach_value_remove	lib__trie_foreach_value_remove
+#define trie_traverse				lib__trie_traverse
+#define trie						lib__trie
+
 struct trie;
 typedef struct trie trie_t;
 
