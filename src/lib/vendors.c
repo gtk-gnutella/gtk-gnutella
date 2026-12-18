@@ -102,6 +102,7 @@ static const struct vendor {
     { T_MXIE, "mxie" },
     { T_NAPS, "NapShare" },
     { T_NGET, "Gnuget" },
+    { T_NIUM, "Gnutonium" },
     { T_NOOG, "Noogtella" },
     { T_NOVA, "NovaP2P" },
     { T_OCFG, "OpenCola" },
