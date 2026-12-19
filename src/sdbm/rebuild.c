@@ -542,7 +542,11 @@ sdbm_rebuild_async(DBM *db)
 	 * or they forgot to create a separate thread.
 	 */
 
-	sdbm_warn_if_not_separate(db, G_STRFUNC);
+	if (!sdbm_warn_if_not_separate(db, G_STRFUNC)) {
+		s_warning("%s(): operation refused on SDBM \"%s\": %m",
+			G_STRFUNC, sdbm_name(db));
+		return -1;
+	}
 
 	return sdbm_rebuild_internal(db, TRUE);
 }

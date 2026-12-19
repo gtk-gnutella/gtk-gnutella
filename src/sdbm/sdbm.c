@@ -3619,27 +3619,39 @@ sdbm_datfno(DBM *db)
  *
  * @param db		the database we want to check
  * @param caller	calling routine, for logging
+ *
+ * @return TRUE if all is OK, FALSE if a troublesome condition was logged
+ * with errno set.
  */
-void
+bool
 sdbm_warn_if_not_separate(const DBM *db, const char *caller)
 {
+	bool ok = TRUE;
+
 	sdbm_check(db);
 
 	if G_UNLIKELY(!sdbm_is_thread_safe(db)) {
 		s_carp("%s(): processing thread-unsafe SDBM \"%s\"",
 			caller, sdbm_name(db));
-		return;
+		errno = EACCES;
+		return FALSE;
 	}
 
 	if G_UNLIKELY(1 == sdbm_refcnt(db)) {
 		s_carp("%s(): processing a single-referenced SDBM \"%s\"",
 			caller, sdbm_name(db));
+		ok = FALSE;
+		errno = ENOLCK;
 	}
 
 	if G_UNLIKELY(sdbm_is_locked(db)) {
 		s_carp("%s(): processing already locked SDBM \"%s\" (depth=%zu)",
 			caller, sdbm_name(db), qlock_depth(db->lock));
+		ok = FALSE;
+		errno = EBUSY;
 	}
+
+	return ok;
 }
 
 /* vi: set ts=4 sw=4 cindent: */

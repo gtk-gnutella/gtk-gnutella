@@ -127,7 +127,7 @@ int sdbm_refcnt(const DBM *db);
  * These are not documented.
  */
 bool sdbm_chkpage(const char *);
-void sdbm_warn_if_not_separate(const DBM *db, const char *caller);
+bool sdbm_warn_if_not_separate(const DBM *db, const char *caller);
 
 /*
  * Offline recovery into a separate database (never modifies the source).
