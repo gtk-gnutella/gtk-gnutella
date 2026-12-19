@@ -453,7 +453,7 @@ nothing:
  * are no longer used.
  *
  * @param db	the database
- * @param ext	the temporary extension appeded to .dir, .pag and .dat files
+ * @param ext	the temporary extension appended to .dir, .pag and .dat files
  */
 void
 tmp_add(const DBM *db, const char *ext)
@@ -467,7 +467,7 @@ tmp_add(const DBM *db, const char *ext)
  * This is called when the process is done with the temporary file.
  *
  * @param db	the database
- * @param ext	the temporary extension appeded to .dir, .pag and .dat files
+ * @param ext	the temporary extension appended to .dir, .pag and .dat files
  */
 void
 tmp_remove(const DBM *db, const char *ext)
