@@ -1111,6 +1111,9 @@ src/sdbm/dbu.c
 src/sdbm/fsck.c
 src/sdbm/fsck-test.c
 src/sdbm/hash.c
+src/sdbm/install.c
+src/sdbm/install.h
+src/sdbm/install-test.c
 src/sdbm/Jmakefile
 src/sdbm/loose.c
 src/sdbm/lru.c

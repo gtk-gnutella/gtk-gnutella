@@ -48,6 +48,7 @@
 extern void oops(char *fmt, ...) G_PRINTF(1, 2);
 extern void dbt_fsck_report(const char *, const char *, int flags);
 extern void dbt_fsck_test(const char *);
+extern void dbt_install_test(const char *, unsigned, unsigned, bool);
 
 static bool progress;
 static bool shrink, rebuild, thread_safe;
@@ -76,6 +77,7 @@ usage(void)
 		"Usage: %s [-abdeiklprstvwyABCDEFKMSTUVX] [-R seed] [-c pages]\n"
 		"       dbname [count]\n"
 		"       (or use -q source destination / -Q prefix)\n"
+		"       (or use -J prefix variant step [verify])\n"
 		"  -a : rebuild the database asynchronously whilst testing\n"
 		"  -b : rebuild the database\n"
 		"  -c : set LRU cache size\n"
@@ -102,6 +104,7 @@ usage(void)
 		"  -K : use large keys with common head/tail parts\n"
 		"  -M : destructive concurrent rebuild / mutation regression test\n"
 		"  -Q : deterministic recovery regression test: dbt -Q prefix\n"
+		"  -J : stage or verify an interrupted rebuild installation\n"
 		"  -R : seed for repeatable random key sequence\n"
 		"  -S : shrink database before testing\n"
 		"  -T : make database handle thread-safe\n"
@@ -893,13 +896,13 @@ main(int argc, char **argv)
 	bool wflag = 0, rflag = 0, iflag = 0, tflag = 0, sflag = 0;
 	bool eflag = 0, dflag = 0, bflag = 0, lflag = 0, xflag = 0;
 	bool stats = 0, count_items = 0, mflag = 0;
-	bool qflag = 0, Qflag = 0;
+	bool qflag = 0, Qflag = 0, Jflag = 0;
 	int wflags = 0;
 	int c;
 	const char *name;
 	long count;
 	long cache = 0;
-	const char options[] = "aAbBc:CdDeEFiklKMpqQrR:sStTUvVwxXy";
+	const char options[] = "aAbBc:CdDeEFiJklKMpqQrR:sStTUvVwxXy";
 
 	progstart(argc, argv);
 
@@ -962,6 +965,9 @@ main(int argc, char **argv)
 		case 'Q':
 			Qflag = TRUE;
 			break;
+		case 'J':
+			Jflag = TRUE;
+			break;
 		case 'p':			/* show test progress */
 			progress++;
 			break;
@@ -1017,18 +1023,29 @@ main(int argc, char **argv)
 
 	name = argv[optind];
 
-	if (qflag || Qflag) {
-		if (qflag == Qflag || argc != (qflag ? 2 : 1) ||
+	if (qflag || Qflag || Jflag) {
+		if (qflag + Qflag + Jflag != 1 ||
 			wflag || rflag || iflag || lflag || eflag || dflag || mflag ||
 			bflag || xflag || count_items || async_rebuild || rebuild || shrink ||
 			wflags || thread_safe || unlink_db || large_keys ||
 			large_values || randomize || cache || tflag || progress || stats ||
 			all_keys || loose_delete)
 			usage();
-		if (qflag)
+		if (Jflag) {
+			if ((argc != 3 && argc != 4) || sync_disk ||
+				(argc == 4 && 0 != strcmp(argv[optind + 3], "verify")))
+				usage();
+			dbt_install_test(name, atoi(argv[optind + 1]),
+				atoi(argv[optind + 2]), 4 == argc);
+		} else if (qflag) {
+			if (argc != 2)
+				usage();
 			dbt_fsck_report(name, argv[optind + 1], sync_disk ? DBM_SYNC : 0);
-		else
+		} else {
+			if (argc != 1)
+				usage();
 			dbt_fsck_test(name);
+		}
 		return 0;
 	}
 

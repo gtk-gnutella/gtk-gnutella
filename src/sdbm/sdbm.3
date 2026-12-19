@@ -747,6 +747,43 @@ set to
 .BR \s-1ESTALE\s0 .
 At this point, the database handle should be closed.
 .LP
+Rebuild installation is restartable after process termination.
+Once the rebuilt files have been flushed, a journal
+(the complete page filename followed by
+.BR .rebuild )
+is published before any of the original files are replaced.
+The journal is removed only when all replacement operations, including
+removal of an obsolete
+.B .dat
+file, are complete.
+A subsequent
+.BR sdbm_open (\|)
+or
+.BR sdbm_prep (\|)
+finishes any published installation before opening or truncating any
+database component or cleaning abandoned temporary files.
+If recovery fails, the open fails and the journal and remaining files
+must be preserved for retry.
+Even a read-only open may need permission to read the journal and modify
+the containing directories; exclusive creation refuses a pending rebuild
+without changing it.  Renaming another database onto those names likewise
+fails with
+.B EBUSY .
+A failed live installation also preserves the files when the broken
+handle is closed or unlinked, including for volatile databases.
+.LP
+The caller must ensure exclusive ownership of the database files and
+their names throughout rebuilding and recovery, and use the same
+filenames when reopening with
+.BR sdbm_prep (\|).
+This protocol protects against process termination, not a system crash
+or power failure: even with
+.B DBM_SYNC
+there are no directory synchronization barriers.
+It does not protect ordinary update operations against interruption.
+Older SDBM versions do not understand the installation journal and must
+not open a database with a pending rebuild.
+.LP
 If the
 .BR sdbm_rebuild (\|)
 routine is called from within an iteration loop, it will fail and set
@@ -789,10 +826,15 @@ The caller must ensure exclusive access to both file sets throughout recovery;
 in particular, no live database handle may have unflushed pages.  Recovery
 never writes, creates, truncates or unlinks any source file.  The source .pag
 must exist; a missing .dir or .dat does not prevent recovery of
-readable pairs.  The destination's .pag, .dir, .dat and .tmp names must
+readable pairs.  If a published rebuild journal exists for the source,
+recovery fails with
+.B EBUSY
+without scanning: first complete the interrupted rebuild by opening the
+database normally.
+The destination's .pag, .dir, .dat, .tmp and .pag.rebuild names must
 not exist, and new files are created with mode 0600, subject to umask.
 The output does not replace the input and there is no automatic file
-installation or restart protocol.
+installation or restart protocol for the offline recovery output.
 .LP
 Recovery scans every physical page, including pages unreachable through
 the directory.  It skips unreadable or structurally malformed pages

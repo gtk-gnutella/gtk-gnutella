@@ -54,8 +54,8 @@ SED = $sed
 # Automatically generated parameters -- do not edit
 
 USRINC = $usrinc
-OBJECTS =   \$(OBJ)  \$(DBA_OBJ)  \$(DBU_OBJ)  \$(DBE_OBJ)  \$(DBT_OBJ)
 COMMON_LIBS =  $libs
+OBJECTS =   \$(OBJ)  \$(DBA_OBJ)  \$(DBU_OBJ)  \$(DBE_OBJ)  \$(DBT_OBJ)
 SOURCES =   \$(SRC)  \$(DBA_SRC)  \$(DBU_SRC)  \$(DBE_SRC)  \$(DBT_SRC)
 GLIB_LDFLAGS =  $glibldflags
 GLIB_CFLAGS =  $glibcflags
@@ -88,6 +88,7 @@ SRC = \
 	chkpage.c \
 	fsck.c \
 	hash.c \
+	install.c \
 	loose.c \
 	lru.c \
 	pair.c \
@@ -100,6 +101,7 @@ OBJ = \
 	chkpage.o \
 	fsck.o \
 	hash.o \
+	install.o \
 	loose.o \
 	lru.o \
 	pair.o \
@@ -155,6 +157,7 @@ DBE_SRC = \
 DBT_SRC = \
 	dbt.c \
 	fsck-test.c \
+	install-test.c \
 	util.c
 
 DBA_OBJ = \
@@ -172,6 +175,7 @@ DBE_OBJ = \
 DBT_OBJ = \
 	dbt.o \
 	fsck-test.o \
+	install-test.o \
 	util.o
 
 LDFLAGS =
@@ -239,7 +243,7 @@ dbt:  $(DBT_OBJ)
 sdbm-test: dbt
 
 test: sdbm-test
-	time ./sdbm-test
+	./sdbm-test
 
 ########################################################################
 # Common rules for all Makefiles -- do not edit

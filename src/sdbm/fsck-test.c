@@ -8,6 +8,7 @@
 #include "sdbm.h"
 #include "tune.h"
 #include "pair.h"
+#include "install.h"
 #ifdef BIGDATA
 #include "big.h"
 #include "lib/bit_field.h"
@@ -787,7 +788,10 @@ fsck_collision_test(const char *source, const char *dest)
 	struct fsck_fixture f;
 	struct sdbm_fsck_stats st, expect;
 	const char marker[] = "must not be touched";
-	const char * const ext[] = { DBM_PAGFEXT, DBM_DIRFEXT, DBM_DATFEXT, ".tmp" };
+	const char * const ext[] = {
+		DBM_PAGFEXT, DBM_DIRFEXT, DBM_DATFEXT, ".tmp",
+		DBM_PAGFEXT INSTALL_SUFFIX
+	};
 	unsigned i, j;
 
 	fsck_fixture_init(&f);
@@ -801,12 +805,12 @@ fsck_collision_test(const char *source, const char *dest)
 		oops("fsck accepted source as destination");
 	fsck_expect_stats("source collision", &st, &expect);
 	fsck_fixture_unchanged(&f, source);
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < N_ITEMS(ext); i++) {
 		fsck_test_write(dest, ext[i], marker, sizeof marker);
 		if (-1 != sdbm_fsck(source, dest, 0, &st) || EEXIST != errno)
 			oops("fsck accepted existing destination %s", ext[i]);
 		fsck_expect_stats(ext[i], &st, &expect);
-		for (j = 0; j < 4; j++)
+		for (j = 0; j < N_ITEMS(ext); j++)
 			fsck_test_file(dest, ext[j], marker, sizeof marker, i == j);
 		fsck_fixture_unchanged(&f, source);
 		fsck_test_remove(dest, ext[i]);

@@ -19,6 +19,7 @@
 #include "big.h"
 #include "lru.h"
 #include "tmp.h"
+#include "install.h"
 
 #include "lib/fd.h"
 #include "lib/file.h"
@@ -132,15 +133,16 @@ sdbm_rebuild_sync(DBM *ndb)
  * discard the new one.
  *
  * @param db		the descriptor we want to keep
- * @param ndb		the descritor of the new database to merge back into `db'
+ * @param ndb		the descriptor of the new database to merge back into `db'
+ * @param ext		temporary extension used for the rebuilt files
  *
  * @return 0 if OK, the errno value otherwise.
  */
 static int
-sdbm_replace_descriptor(DBM *db, DBM *ndb)
+sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 {
 	int error = 0, openflags;
-	bool dat_opened;
+	bool dat_opened = FALSE;
 
 	assert_sdbm_locked(db);
 	g_assert(1 == ndb->refcnt);
@@ -153,6 +155,25 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 		sdbm_unlink(ndb);
 		return error;
 	}
+
+	/*
+	 * Publishing the installation journal is the commit point.  Until
+	 * then, the current descriptor and original files remain usable.
+	 * Afterwards, never discard the rebuilt files on failure.
+	 */
+
+#ifdef BIGDATA
+	dat_opened = ndb->big != NULL && -1 != big_datfno(ndb);
+#endif
+	if (
+		-1 == install_prepare(db->dirname, db->pagname, db->datname,
+			ext, dat_opened, 0 != (db->flags & DBM_SYNC))
+	) {
+		error = errno != 0 ? errno : EIO;
+		sdbm_unlink(ndb);
+		return error;
+	}
+	db->rebuild_installing = TRUE;
 
 	g_assert(NULL == ndb->rdb);
 	db->rdb = NULL;
@@ -182,45 +203,28 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb)
 	fd_forget_and_close(&db->pagf);
 
 #ifdef BIGDATA
-	dat_opened = big_close(ndb);
+	big_close(ndb);
 	big_close(db);
 #endif
 
 	/* Clear the O_TRUNC, O_EXCL and O_CREAT flags. */
 	openflags = db->openflags & ~(O_TRUNC | O_EXCL | O_CREAT);
 
-	if (-1 == rename(ndb->dirname, db->dirname)) {
-		error = errno;
-		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
-			sdbm_name(db), ndb->dirname, db->dirname);
+	if (-1 == install_finish(db->dirname, db->pagname, db->datname, NULL)) {
+		error = errno != 0 ? errno : EIO;
 		db->flags |= DBM_BROKEN;
+	} else {
+		db->rebuild_installing = FALSE;
 	}
+
+	/*
+	 * Whether installation completed or not, we only free the descriptor
+	 * and its names.  Any remaining files belong to the published journal.
+	 */
+
 	HFREE_NULL(ndb->dirname);
-
-	if (-1 == rename(ndb->pagname, db->pagname)) {
-		error = errno;
-		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
-			sdbm_name(db), ndb->pagname, db->pagname);
-		db->flags |= DBM_BROKEN;
-	}
 	HFREE_NULL(ndb->pagname);
-
 #ifdef BIGDATA
-	if (dat_opened && -1 == rename(ndb->datname, db->datname)) {
-		error = errno;
-		s_critical("sdbm: \"%s\": cannot rename \"%s\" as \"%s\": %m",
-			sdbm_name(db), ndb->datname, db->datname);
-		db->flags |= DBM_BROKEN;
-	}
-	if (!dat_opened && db->datname != NULL && !(db->flags & DBM_BROKEN)) {
-		/* The new database has no .dat file, even if the old one did. */
-		if (-1 == unlink(db->datname) && ENOENT != errno) {
-			error = errno;
-			s_critical("sdbm: \"%s\": cannot remove obsolete \"%s\": %m",
-				sdbm_name(db), db->datname);
-			db->flags |= DBM_BROKEN;
-		}
-	}
 	HFREE_NULL(ndb->datname);
 #endif
 
@@ -310,7 +314,7 @@ static int
 sdbm_rebuild_internal(DBM *db, bool async)
 {
 	DBM *ndb;
-	char ext[11];
+	char ext[INSTALL_EXT_SIZE];
 	char *dirname, *pagname, *datname;
 	int error = 0, result;
 	datum key;
@@ -465,7 +469,7 @@ sdbm_rebuild_internal(DBM *db, bool async)
 	 */
 
 rebuilt:
-	error = sdbm_replace_descriptor(db, ndb);
+	error = sdbm_replace_descriptor(db, ndb, ext);
 	ndb = NULL;
 
 	/* FALL THROUGH */
@@ -475,11 +479,16 @@ error:
 	HFREE_NULL(pagname);
 	HFREE_NULL(datname);
 
-	tmp_remove(db, ext);
+	/*
+	 * A committed but incomplete installation still needs these files.
+	 * Recovery on the next open must precede temporary file cleanup.
+	 */
 
-	if (ndb != NULL) {
+	if (ndb != NULL)
 		sdbm_unlink(ndb);
-	}
+
+	if (!db->rebuild_installing)
+		tmp_remove(db, ext);
 
 	if (0 != error) {
 		errno = error;

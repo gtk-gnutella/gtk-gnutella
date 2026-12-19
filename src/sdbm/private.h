@@ -72,6 +72,7 @@ struct DBM {
 #ifdef BIGDATA
 	ulong bad_bigkeys;	/* stats: number of bad big keys we could not hash */
 #endif
+	uint8 rebuild_installing;	/* Committed rebuild still needs installation */
 #if defined(LRU) || defined(BIGDATA)
 	uint8 is_volatile;	/* whether consistency of database matters */
 #endif

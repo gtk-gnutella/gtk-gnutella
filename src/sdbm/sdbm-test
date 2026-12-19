@@ -9,10 +9,11 @@ T=-t
 
 set -ex
 
-rm -f $DB.dir $DB.pag $DB.dat
+rm -f $DB.dir $DB.pag $DB.dat $DB.tmp
 rm -f $DB.dir.* $DB.pag.* $DB.dat.*
 for fixture in "$DB.fsck-input" "$DB.fsck-output"; do
-    rm -f "$fixture.dir" "$fixture.pag" "$fixture.dat" "$fixture.tmp"
+    rm -f "$fixture.dir" "$fixture.pag" "$fixture.dat" "$fixture.tmp" \
+          "$fixture.pag.rebuild"
 done
 
 ./dbt -w $T $DB $SMALL
@@ -81,8 +82,16 @@ done
 ./dbt -Mk -c 2 $DB $SMALL
 ./dbt -MF -c 2 -D $DB 128
 
-# Deterministic corruption recovery, independent of the mutation tests.
-./dbt -Q $DB
+# Exercise all interruption points with a dead originating process.
+# Variants: neither .dat, old .dat only, new .dat only, both, no big data.
+rmdir "$DB.install.dir" 2>/dev/null || :
+rm -f "$DB.install".*
+for variant in 0 1 2 3 4; do
+    for step in 0 1 2 3 4 5; do
+        ./dbt -J "$DB.install" "$variant" "$step"
+        ./dbt -J "$DB.install" "$variant" "$step" verify
+    done
+done
 
 # DBM_SYNC must be ignored for a volatile database.
 ./dbt -F -VEwkv -D $T $DB 128

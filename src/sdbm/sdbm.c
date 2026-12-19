@@ -15,6 +15,7 @@
 #include "lru.h"
 #include "big.h"
 #include "tmp.h"
+#include "install.h"
 #include "private.h"
 
 #include "lib/atomic.h"
@@ -269,6 +270,21 @@ sdbm_prep(const char *dirname, const char *pagname,
 {
 	DBM *db;
 	filestat_t dstat;
+	char ext[INSTALL_EXT_SIZE];
+	int recovered;
+
+	/*
+	 * Finish any committed rebuild before opening, creating or truncating
+	 * any component, and in particular before tmp_clean() can unlink files
+	 * left by the former process.
+	 */
+
+#ifndef BIGDATA
+	datname = NULL;
+#endif
+	recovered = install_recover(dirname, pagname, datname, flags, ext);
+	if (-1 == recovered)
+		return NULL;
 
 	if (
 		(db = sdbm_alloc()) == NULL ||
@@ -412,6 +428,8 @@ success:
 	 * Cleanup database by removing temporary files left over during rebuilds.
 	 */
 
+	if (recovered)
+		tmp_remove(db, ext);	/* The original PID may have been reused */
 	tmp_clean(db);
 
 	return db;
@@ -967,6 +985,18 @@ sdbm_close_internal(DBM *db, bool clearfiles, bool destroy)
 		log_sdbmstats(db);
 	}
 	log_sdbm_warnings(db);
+
+	/*
+	 * A failed rebuild installation has handed ownership of these files
+	 * to the journal.  Even unlinking a broken or volatile handle must
+	 * not destroy files that are needed to complete the installation.
+	 */
+
+	if (clearfiles && db->rebuild_installing) {
+		s_warning("sdbm: \"%s\": preserving files for unfinished rebuild",
+			sdbm_name(db));
+		clearfiles = FALSE;
+	}
 
 	if (clearfiles) {
 		sdbm_unlink_file(db, db->dirname);
@@ -3058,7 +3088,7 @@ int
 sdbm_rename_files(DBM *db,
 	const char *dirname, const char *pagname, const char *datname)
 {
-	int openflags, error = 0, status;
+	int openflags, error = 0, status, pending;
 	bool dat_opened, dat_reopened;
 
 	if G_UNLIKELY(db == NULL) {
@@ -3085,6 +3115,18 @@ sdbm_rename_files(DBM *db,
 		goto error;
 	}
 #endif
+
+	/*
+	 * The target names may belong to a committed but interrupted rebuild.
+	 * Do not overwrite any such component.
+	 */
+
+	pending = install_pending(pagname);
+	if (pending != 0) {
+		if (pending > 0)
+			errno = EBUSY;
+		goto error;
+	}
 
 	/*
 	 * Clear the O_TRUNC, O_EXCL and O_CREAT flags.

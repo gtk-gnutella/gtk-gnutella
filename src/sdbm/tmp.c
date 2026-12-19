@@ -17,6 +17,7 @@
 #include "tune.h"
 #include "private.h"
 #include "tmp.h"
+#include "install.h"
 
 #include "lib/compat_misc.h"
 #include "lib/eslist.h"
@@ -113,13 +114,16 @@ tmp_unlink_file(const DBM *db, const char *file)
 static void
 tmp_unlink_ext(const DBM *db, const char *ext)
 {
-	char *dirname, *pagname, *datname;
+	char *dirname, *pagname, *datname, *journal;
 
 	dirname = h_strconcat(db->dirname, ext, NULL_PTR);
 	pagname = h_strconcat(db->pagname, ext, NULL_PTR);
 	datname =
 		NULL == db->datname ? NULL : h_strconcat(db->datname, ext, NULL_PTR);
 
+	/* An unpublished installation journal uses the same temporary suffix. */
+	journal = h_strconcat(pagname, INSTALL_SUFFIX, NULL_PTR);
+	tmp_unlink_file(db, journal);
 	tmp_unlink_file(db, dirname);
 	tmp_unlink_file(db, pagname);
 	if (datname != NULL)
@@ -128,6 +132,7 @@ tmp_unlink_ext(const DBM *db, const char *ext)
 	HFREE_NULL(dirname);
 	HFREE_NULL(pagname);
 	HFREE_NULL(datname);
+	HFREE_NULL(journal);
 }
 
 /**

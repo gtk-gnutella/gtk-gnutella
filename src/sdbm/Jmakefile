@@ -28,6 +28,7 @@ SRC = \
 	chkpage.c \
 	fsck.c \
 	hash.c \
+	install.c \
 	loose.c \
 	lru.c \
 	pair.c \
@@ -67,6 +68,7 @@ DBE_SRC = \
 DBT_SRC = \
 	dbt.c \
 	fsck-test.c \
+	install-test.c \
 	util.c
 
 DBA_OBJ = \
@@ -111,4 +113,4 @@ NormalProgramTarget(dbt, $(DBT_SRC), $(DBT_OBJ))
 sdbm-test: dbt
 
 test: sdbm-test
-	time ./sdbm-test
+	./sdbm-test

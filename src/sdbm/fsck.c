@@ -10,6 +10,7 @@
 #include "sdbm.h"
 #include "tune.h"
 #include "pair.h"
+#include "install.h"
 #ifdef BIGDATA
 #include "big.h"
 #include "lib/bit_field.h"
@@ -145,6 +146,24 @@ fsck_source_open(struct fsck_source *s, const char *name,
 	ZERO(stats);
 	s->pagf = s->dirf = s->datf = -1;
 	s->stats = stats;
+
+	/*
+	 * Do not interpret a partly installed generation as corruption.
+	 * The source is read-only here: the caller must reopen it normally
+	 * to finish a committed rebuild before asking for offline salvage.
+	 */
+
+	{
+		char *pagname = h_strconcat(name, DBM_PAGFEXT, NULL_PTR);
+		int pending = install_pending(pagname);
+		int error = errno;
+
+		hfree(pagname);
+		if (pending != 0) {
+			errno = pending > 0 ? EBUSY : error;
+			return -1;
+		}
+	}
 
 	if (
 		-1 == fsck_open_file(name, DBM_PAGFEXT, &s->pagf, &s->pagsize,
@@ -686,6 +705,22 @@ sdbm_fsck(const char *source, const char *dest, int flags,
 	}
 	if (-1 == fsck_source_open(&input, source, stats))
 		goto done;
+
+	/*
+	 * A published installation journal reserves the destination namespace,
+	 * even if all of its ordinary components happen to be absent.
+	 */
+	{
+		char *pagname = h_strconcat(dest, DBM_PAGFEXT, NULL_PTR);
+		int pending = install_pending(pagname);
+
+		error = errno;
+		hfree(pagname);
+		if (pending != 0) {
+			errno = pending > 0 ? EEXIST : error;
+			goto done;
+		}
+	}
 
 	/*
 	 * Reserve every name with O_EXCL, including the lazy .dat and .tmp.
