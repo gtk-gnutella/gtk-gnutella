@@ -57,12 +57,12 @@ YACC = $yacc
 # Automatically generated parameters -- do not edit
 
 USRINC = $usrinc
-GLIB_CFLAGS =  $glibcflags
-SOURCES =  \$(LSRC)  filelock-test.c  float-test.c  ftw-test.c  launch-test.c  pattern-test.c  random-test.c  re-test.c  sort-test.c  spopen-test.c  stack-test.c  stat-test.c  thread-test.c  trie-test.c
-DBUS_CFLAGS =  $dbuscflags
-COMMON_LIBS =  $libs
 GLIB_LDFLAGS =  $glibldflags
+COMMON_LIBS =  $libs
 OBJECTS =  \$(LOBJ)  filelock-test.o  float-test.o  ftw-test.o  launch-test.o  pattern-test.o  random-test.o  re-test.o  sort-test.o  spopen-test.o  stack-test.o  stat-test.o  thread-test.o  trie-test.o
+SOURCES =  \$(LSRC)  filelock-test.c  float-test.c  ftw-test.c  launch-test.c  pattern-test.c  random-test.c  re-test.c  sort-test.c  spopen-test.c  stack-test.c  stat-test.c  thread-test.c  trie-test.c
+GLIB_CFLAGS =  $glibcflags
+DBUS_CFLAGS =  $dbuscflags
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care

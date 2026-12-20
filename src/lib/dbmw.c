@@ -4026,7 +4026,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	size_t pruned;
 	int sync_flags = DBMW_SYNC_CACHE;
 	func_ptr_t cb = removing ?
-		(func_ptr_t) ctx->u.cbr : (func_ptr_t) ctx->u.cb;
+		func_cast(func_ptr_t, ctx->u.cbr) : func_cast(func_ptr_t, ctx->u.cb);
 
 	dbmw_check(dw);
 
