@@ -3533,11 +3533,29 @@ mingw_fix_statbuf(HANDLE h,
 	if (FILE_TYPE_DISK != type)
 		return TRUE;
 
+	/*
+	 * The CRT inode number is not meaningful.  Only advertise an inode
+	 * when we could obtain it from the underlying file handle.
+	 */
+
+	buf->st_ino = 0;
 	ok = 0 != GetFileInformationByHandle(h, &fi);
 
 	if (ok) {
 		buf->st_dev = (uint) fi.dwVolumeSerialNumber;
 		buf->st_ino = UINT64_VALUE(fi.nFileIndexHigh, fi.nFileIndexLow);
+
+		/*
+		 * The pathname-based CRT stat() can report a stale size whilst
+		 * a file is still open for writing.  Use the size of the actual
+		 * file, consistently with the identity obtained from its handle.
+		 * Leave the CRT convention for directory sizes unchanged.
+		 */
+
+		if (S_ISREG(buf->st_mode)) {
+			buf->st_size = (fileoffset_t)
+				UINT64_VALUE(fi.nFileSizeHigh, fi.nFileSizeLow);
+		}
 
 		/*
 		 * This computation sometimes yields the wrong results: for a file
@@ -3706,6 +3724,16 @@ mingw_fix_stat(const wchar_t *pathname,
 		 */
 
 		s_warning("%s(): got Windows error code %d", G_STRFUNC, error);
+
+		/*
+		 * We could not open a handle, but the CRT stat() succeeded:
+		 * still initialize the caller's buffer, without a file identity.
+		 */
+
+		mingw_copy_stat_struct(nbuf, buf);
+		buf->st_ino = 0;
+		buf->st_mode &= ~0x3f;
+
 		return 1;	/* Don't let the stat() call fail, but complain loudly */
 	}
 
