@@ -2667,6 +2667,8 @@ dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
 	entry = map_lookup(dw->values, key);
 
 found:
+	/* At this point we only hold the DBMW read lock on the cache */
+
 	if (entry != NULL) {
 		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
 			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s%s",
@@ -2838,6 +2840,8 @@ found:
 
 	if (entry != NULL) {
 		AU64_INC(&dw->spurious_access);
+		DBMW_DOWNGRADE_LOCK(dw);
+		wlock = FALSE;
 		goto found;
 	}
 
@@ -3111,6 +3115,8 @@ dbmw_exists_internal(dbmw_t *dw, const void *key, uint flags)
 	entry = map_lookup(dw->values, key);
 
 found:
+	/* At this point, we only hold a read lock on the cache */
+
 	if (entry != NULL) {
 		bool present;
 
@@ -3161,6 +3167,8 @@ found:
 
 	if (entry != NULL) {
 		AU64_INC(&dw->spurious_access);
+		DBMW_DOWNGRADE_LOCK(dw);
+		wlock = FALSE;
 		goto found;
 	}
 
