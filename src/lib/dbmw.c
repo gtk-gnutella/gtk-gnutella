@@ -2221,6 +2221,9 @@ dbmw_is_thread_value(const dbmw_t *dw, void *value)
 
 		dbmw_threaded_check(dmt);
 
+		if (NULL == dmt->ret)
+			return FALSE;			/* Thread-private value array not allocated */
+
 		r = &dmt->ret[stid];
 		return NULL == r ? FALSE : value == r->data;
 	}
