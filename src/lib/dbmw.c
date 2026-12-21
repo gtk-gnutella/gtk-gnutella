@@ -1302,6 +1302,8 @@ dbmw_free_cached(struct cached *c)
 	if (NULL == ct) {
 		WFREE(c);
 	} else {
+		g_assert(!dbmw_entry_is_busy(c));
+		usrlock_destroy_null(&ct->ulock);
 		WFREE(ct);
 	}
 }
