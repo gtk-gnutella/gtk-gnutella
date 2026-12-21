@@ -430,7 +430,7 @@ jq_notify_done(void *data, void *user_data)
 	jq_job_free(jj);
 
 	if (closed)
-		jq_unref(&jq);		/* Last job finished */
+		jq_free(jq);		/* Last job finished */
 }
 
 /**
@@ -551,20 +551,15 @@ jq_close(void)
 		jqueue_check(job_queue);
 
 		JQUEUE_LOCK(job_queue);
-
 		g_assert(1 == job_queue->jq_refcnt);	/* Internal object */
-
-		job_queue->jq_closed = TRUE;
 		cnt = hevset_count(job_queue->jq_jobs);
-
 		JQUEUE_UNLOCK(job_queue);
 
 		if (cnt != 0) {
 			s_warning("%s(): still has %zu pending job%s in main job queue",
 				G_STRFUNC, cnt, plural(cnt));
-		} else {
-			jq_unref(&job_queue);	/* Will free since we're the last ref */
 		}
+		jq_unref(&job_queue);	/* Will free unless jobs are still pending */
 	}
 }
 
