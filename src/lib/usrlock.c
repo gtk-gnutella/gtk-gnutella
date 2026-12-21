@@ -72,6 +72,7 @@
 
 #include "usrlock.h"
 
+#include "atomic.h"
 #include "hset.h"
 #include "htable.h"
 #include "once.h"
@@ -92,6 +93,7 @@ enum usrlock_magic { USRLOCK_MAGIC = 0x1010db8d };
  */
 struct usrlock {
 	enum usrlock_magic magic;	/**< Magic number */
+	int waiters;				/**< Registered threads waiting for this lock */
 	time_t ltime;				/**< Lock time */
 	qlock_t lock;				/**< The lock itself */
 };
@@ -113,7 +115,7 @@ struct usrlock_track {
 	uint stid;						/**< Thread ID to which this belongs */
 	hset_t *owned;					/**< Owned locks */
 	/* Next 3 fields always handled from a "waiting" critical section */
-	const usrlock_t *waiting;		/**< Lock we're waiting for, or NULL */
+	usrlock_t *waiting;				/**< Lock we're waiting for, or NULL */
 	const char *file;				/**< File where we're waiting from */
 	unsigned line;					/**< Line where we're waiting from */
 };
@@ -204,6 +206,17 @@ usrlock_is_held(const usrlock_t *u)
 	usrlock_check(u);
 
 	return qlock_is_held(&u->lock);
+}
+
+/**
+ * @return whether the user lock is busy: held or being waited for.
+ */
+bool
+usrlock_is_busy(const usrlock_t *u)
+{
+	usrlock_check(u);
+
+	return atomic_int_get(&u->waiters) != 0 || qlock_is_held(&u->lock);
 }
 
 /**
@@ -484,7 +497,7 @@ usrlock_would_deadlock(const usrlock_t *u)
 
 	USRLOCK_THREADS_LOCK;
 
-	ut->waiting = u;		/* We're going to wait for that lock */
+	ut->waiting = deconstify_pointer(u);	/* Going to wait for that lock */
 
 	for (i = 0; i < N_ITEMS(usrlock_threads); i++) {
 		struct usrlock_track *ust = usrlock_threads[i];
@@ -732,7 +745,7 @@ usrlock_track_get(void)
  * Record that we are waiting for a lock.
  */
 static void
-usrlock_waiting_insert(const usrlock_t *u, const char *file, unsigned line)
+usrlock_waiting_insert(usrlock_t *u, const char *file, unsigned line)
 {
 	struct usrlock_track *ust;
 
@@ -750,6 +763,7 @@ usrlock_waiting_insert(const usrlock_t *u, const char *file, unsigned line)
 	g_assert(NULL == ust->waiting);
 
 	ust->waiting = u;
+	atomic_int_inc(&u->waiters);
 	ust->file = file;
 	ust->line = line;
 }
@@ -760,6 +774,14 @@ usrlock_waiting_insert(const usrlock_t *u, const char *file, unsigned line)
 static void
 usrlock_waiting_remove(struct usrlock_track *ust)
 {
+	usrlock_t *u = ust->waiting;
+	uint waiters;
+
+	usrlock_check(u);
+
+	waiters = atomic_int_dec(&u->waiters);
+	g_assert(waiters > 0);
+
 	USRLOCK_WAITING_LOCK;
 
 	g_assert(usrlock_waiting != 0);

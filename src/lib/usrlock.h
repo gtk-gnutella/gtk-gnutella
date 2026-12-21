@@ -89,6 +89,7 @@ void usrlock_wait(void);
 
 bool usrlock_is_owned(const usrlock_t *u);
 bool usrlock_is_held(const usrlock_t *u);
+bool usrlock_is_busy(const usrlock_t *u);
 size_t usrlock_depth(const usrlock_t *u);
 time_t usrlock_locktime(const usrlock_t *u);
 unsigned usrlock_owner(const usrlock_t *u);

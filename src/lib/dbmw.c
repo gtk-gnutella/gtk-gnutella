@@ -983,10 +983,32 @@ dbmw_entry_is_user_locked(const struct cached *c)
 {
 	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
 
-	if (ct != NULL && ct->ulock != NULL)
-		return usrlock_is_held(ct->ulock);
+    return ct != NULL && ct->ulock != NULL &&
+        usrlock_is_held(ct->ulock);
+}
 
-	return FALSE;
+/**
+ * Check whether cached entry is owned by this thread from userland.
+ */
+static bool
+dbmw_entry_is_user_owned(const struct cached *c)
+{
+    struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+    return ct != NULL && ct->ulock != NULL &&
+        usrlock_is_owned(ct->ulock);
+}
+
+/**
+ * Check whether cached entry is either locked or currently waiting for a lock.
+ */
+static bool
+dbmw_entry_is_busy(const struct cached *c)
+{
+    struct cached_threaded *ct = dbmw_cast_to_cached_threaded(c);
+
+    return ct != NULL && ct->ulock != NULL &&
+        usrlock_is_busy(ct->ulock);
 }
 
 /**
@@ -1124,9 +1146,11 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value)
 	 */
 
 	if (ct != NULL) {
-		if (ct->ulock != NULL && usrlock_is_held(ct->ulock))
-			return EBUSY;		/* Cannot flush, item is being modified */
 		CACHED_LOCK(ct);
+		if (ct->ulock != NULL && usrlock_is_busy(ct->ulock)) {
+			CACHED_UNLOCK(ct);
+			return EBUSY;		/* Cannot flush, item is being modified */
+		}
 	}
 
 	/*
@@ -1559,7 +1583,7 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 				 * the entry is disposed of.
 				 */
 
-				if (!dbmw_entry_is_user_locked(c))
+				if (!dbmw_entry_is_busy(c))
 					(void) dbmw_remove_entry(dw, head, TRUE, TRUE);
 
 				head = next;
@@ -1575,7 +1599,7 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 				c = map_lookup(dw->values, head);
 				g_assert(c != NULL);
 
-				if (!dbmw_entry_is_user_locked(c)) {
+				if (!dbmw_entry_is_busy(c)) {
 					entry = dbmw_remove_entry(dw, head, filled != NULL, TRUE);
 					g_assert(entry == c || filled != NULL);
 					goto allocated;
@@ -1839,7 +1863,7 @@ cache_free_removable(void *key, void *value, void *data)
 	dbmw_check(dw);
 	g_assert(!entry->len == !entry->data);
 
-	if (!entry->removable)
+	if (!entry->removable || dbmw_entry_is_busy(entry))
 		return FALSE;
 
 	dbmw_free_value(dw, entry, TRUE);
@@ -2306,8 +2330,8 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 
 	entry = map_lookup(dw->values, key);
 
-	g_assert_log(NULL == entry || !dbmw_entry_is_user_locked(entry),
-		"%s(): DBMW \"%s\" given a user-locked record",
+	g_assert_log(NULL == entry || !dbmw_entry_is_busy(entry),
+		"%s(): DBMW \"%s\" given a user-lockable record",
 		G_STRFUNC, dw->name);
 
 	/*
@@ -2387,8 +2411,8 @@ dbmw_write_internal(dbmw_t *dw,
 		 * was locked, now we ensure it belongs to the calling thread..
 		 */
 
-		g_assert_log(0 == (flags & DBMW_WRITE_F_MT) ||
-			(ct != NULL && usrlock_is_owned(ct->ulock)),
+		g_assert_log(
+			0 == (flags & DBMW_WRITE_F_MT) || dbmw_entry_is_user_owned(entry),
 			"%s(): thread must own the lock to call dbmw_write_%s(), "
 			"owner is %s, current thread is %s",
 			G_STRFUNC, (flags & DBMW_WRITE_F_LOCKED) ? "locked" : "unlock",
@@ -3317,8 +3341,8 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 		 * was locked, now we ensure it belongs to the calling thread..
 		 */
 
-		g_assert_log(0 == (flags & DBMW_DELETE_F_UNLOCK) ||
-			(ct != NULL && usrlock_is_owned(ct->ulock)),
+		g_assert_log(
+			0 == (flags & DBMW_DELETE_F_UNLOCK) || dbmw_entry_is_user_owned(entry),
 			"%s(): thread must own the lock to call dbmw_delete_unlock(), "
 			"owner is %s, current thread is %s",
 			G_STRFUNC, thread_id_name(usrlock_owner(ct->ulock)), thread_name());
@@ -3853,9 +3877,7 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		 */
 
 		if G_UNLIKELY(dw->mt != NULL && dbmw_entry_is_user_locked(entry)) {
-			struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
-
-			if (!usrlock_is_owned(ct->ulock)) {
+			if (!dbmw_entry_is_user_owned(entry)) {
 				entry->skipped = TRUE;
 				status = FALSE;			/* Do not delete, if removing */
 				goto unlock;
@@ -3947,9 +3969,7 @@ dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		 */
 
 		if G_UNLIKELY(dw->mt != NULL && dbmw_entry_is_user_locked(entry)) {
-			struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
-
-			if (!usrlock_is_owned(ct->ulock)) {
+			if (!dbmw_entry_is_user_owned(entry)) {
 				status = FALSE;			/* Do not delete, if removing */
 				goto unlock;
 			}
