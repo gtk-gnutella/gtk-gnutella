@@ -440,6 +440,10 @@ DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
  * A dirty item (new or modified) has dirty=TRUE, absent=FALSE.
  * An item that does not exist has dirty=FALSE, absent=TRUE.
  * A deleted item has dirty=TRUE, absent=TRUE.
+ *
+ * An entry can be present and its value still unloaded (when only an existence
+ * check on the key was performed, for instance).  Such an entry is clean,
+ * has no data and no valid CRC.  A loaded value can also have zero length.
  */
 struct cached {
 	void *data;				/**< Value data */
@@ -447,6 +451,7 @@ struct cached {
 	/* Next uint32 is a bit field */
 	uint32 dirty:1;			/**< Whether entry is dirty */
 	uint32 absent:1;		/**< Whether entry is absent from database */
+	uint32 unloaded:1;		/**< Whether value is still unloaded in cache */
 	uint32 traversed:1;		/**< Whether entry was traversed by iteration */
 	uint32 skipped:1;		/**< Whether entry was skipped by iteration */
 	uint32 removable:1;		/**< Entry must be removed after iteration? */
@@ -1047,6 +1052,7 @@ dbmw_serialize(const dbmw_t *dw, pmsg_t *mb, const struct cached *entry,
 	dbmw_check(dw);
 	assert_dbmw_is_locked(dw);
 	g_assert(entry != NULL);
+	g_assert(!entry->unloaded);
 	g_assert(dptr != NULL);
 
 	/*
@@ -1445,7 +1451,7 @@ dbmw_verify_crc32_entry(const dbmw_t *dw,
 		if (!locked)
 			CACHED_LOCK(ct);
 
-		if G_UNLIKELY(entry->absent) {
+		if G_UNLIKELY(entry->absent || entry->unloaded) {
 			if (!locked)
 				CACHED_UNLOCK(ct);
 			return;
@@ -1487,6 +1493,9 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 	g_assert(!hash_list_contains(dw->keys, key));
 	g_assert(!map_contains(dw->values, key));
 	g_assert(!filled || (!filled->len == !filled->data));
+	g_assert(!filled || !filled->unloaded ||
+		(!filled->absent && !filled->dirty && NULL == filled->data &&
+			0 != dw->value_size));
 
 	saved_key = wcopy(key, dbmw_keylen(dw, key));
 
@@ -1606,7 +1615,7 @@ allocated:
 	 * unwanted concurrent tampering of the cached data.
 	 */
 
-	if (filled != NULL && !filled->absent && filled->mt)
+	if (filled != NULL && !filled->absent && !filled->unloaded && filled->mt)
 		dbmw_update_crc32_entry(dw, entry);
 
 	/*
@@ -1622,13 +1631,15 @@ allocated:
 }
 
 /**
- * Fill cache entry structure with value data, marking it dirty and present.
+ * Record a deferred write or deletion.  A zero-length value is distinct
+ * from a deletion and also needs a valid CRC when thread-safe.
  */
 static void
 dbmw_fill_entry(const dbmw_t *dw,
-	struct cached *entry, void *value, size_t length)
+	struct cached *entry, void *value, size_t length, bool absent)
 {
 	dbmw_assert_is_locked(dw);
+	g_assert(!absent || (NULL == value && 0 == length));
 
 	/*
 	 * For memory compaction reasons, the "len" field of a cached
@@ -1671,7 +1682,8 @@ dbmw_fill_entry(const dbmw_t *dw,
 	 */
 
 	entry->dirty = TRUE;
-	entry->absent = FALSE;
+	entry->absent = absent;
+	entry->unloaded = FALSE;
 
 	g_assert(!entry->len == !entry->data);
 
@@ -1681,7 +1693,7 @@ dbmw_fill_entry(const dbmw_t *dw,
 	 * unwanted concurrent tampering of the cached data.
 	 */
 
-	if (entry->data != NULL)
+	if (!absent && (entry->data != NULL || NULL == dw->pack))
 		dbmw_update_crc32_entry(dw, entry);
 }
 
@@ -1767,6 +1779,10 @@ cache_finish_traversal(void *key, void *value, void *data)
 		fctx->locked++;
 		return;
 	}
+
+	/* Only the DBMAP pass can supply a value for an unloaded entry. */
+	if (entry->unloaded)
+		return;
 
 	/*
 	 * We should not be traversing a clean entry at this stage: if the entry
@@ -2225,7 +2241,7 @@ dbmw_is_thread_value(const dbmw_t *dw, void *value)
 			return FALSE;			/* Thread-private value array not allocated */
 
 		r = &dmt->ret[stid];
-		return NULL == r ? FALSE : value == r->data;
+		return value != NULL && value == r->data;
 	}
 
 	return FALSE;
@@ -2411,7 +2427,7 @@ dbmw_write_internal(dbmw_t *dw,
 			}
 		}
 
-		dbmw_fill_entry(dw, entry, value, length);
+		dbmw_fill_entry(dw, entry, value, length, FALSE);
 		hash_list_moveto_tail(dw->keys, key);
 
 		if (flags & DBMW_WRITE_F_UNLOCK)
@@ -2424,7 +2440,7 @@ dbmw_write_internal(dbmw_t *dw,
 		}
 
 		entry = dbmw_allocate_entry(dw, key, NULL);
-		dbmw_fill_entry(dw, entry, value, length);
+		dbmw_fill_entry(dw, entry, value, length, FALSE);
 
 		DBMW_LOCK(dw);
 		dw->count_needs_sync = TRUE;	/* Does not know whether key exists */
@@ -2655,10 +2671,11 @@ dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
 static void *
 dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
 {
-	struct cached *entry;
+	struct cached *entry, *pending = NULL;
 	dbmap_datum_t dval;
 	struct cached_threaded *ct;
-	void *result;
+	void *result, *data;
+	size_t len;
 	bool ok, wlock = FALSE;
 
 	AU64_INC(&dw->r_access);
@@ -2678,10 +2695,23 @@ found:
 				(flags & DBMW_READ_F_LOCK) ? " (will lock)" : "");
 		}
 
-		/* Note -- it's OK to lock an absent entry */
+		/*
+		 * Pin an unloaded entry whilst fetching its value without the
+		 * cache lock.  Waiting for the user lock can drop the cache lock,
+		 * so check again afterwards.  The previous owner may have loaded,
+		 * overwritten or deleted the value.
+		 */
 
-		if (flags & DBMW_READ_F_LOCK)
-			dbmw_entry_lock(dw, entry, wlock);
+		if ((flags & DBMW_READ_F_LOCK) || (entry->mt && entry->unloaded)) {
+			dbmw_entry_lock(dw, entry, FALSE);
+			if (!entry->unloaded && !(flags & DBMW_READ_F_LOCK))
+				dbmw_entry_unlock(dw, entry);
+		}
+
+		if (entry->unloaded) {
+			pending = entry;
+			goto fetch;
+		}
 
 		ct = dbmw_cast_to_cached_threaded(entry);
 
@@ -2760,6 +2790,12 @@ found:
 
 		dbmw_entry_lock(dw, entry, FALSE);
 
+		/* The previous owner may have deleted the value whilst we waited. */
+		if (entry->absent) {
+			dbmw_entry_unlock(dw, entry);
+			goto null;
+		}
+
 		DBMW_LOCK(dw);
 
 		{
@@ -2805,12 +2841,7 @@ found:
 		}
 	}
 
-	/*
-	 * Not cached, must read from DB.
-	 */
-
-	g_assert(NULL == entry);	/* Not found in cache */
-
+fetch:
 	DBMW_READ_UNLOCK(dw);
 
 	/*
@@ -2827,10 +2858,9 @@ found:
 	/*
 	 * Now that we have accessed the DBMAP layer, we can write-lock the cache.
 	 *
-	 * However, since we accessed the DBMAP layer without any locks, we need
-	 * to check whether we have a cached entry present once we own the lock.
-	 * And if we do, we did a spurious DBMAP access since we're going to use
-	 * the cached value.
+	 * On a miss, another thread may have installed an entry, possibly
+	 * unloaded.  Go through the normal locking path in that case.
+	 * A pinned entry, on the other hand, must be filled in place.
 	 */
 
 	DBMW_WRITE_LOCK(dw);
@@ -2838,7 +2868,10 @@ found:
 	wlock = TRUE;
 	entry = map_lookup(dw->values, key);
 
-	if (entry != NULL) {
+	if (pending != NULL) {
+		g_assert(entry == pending);
+		g_assert(entry->unloaded && !entry->absent && !entry->dirty);
+	} else if (entry != NULL) {
 		AU64_INC(&dw->spurious_access);
 		DBMW_DOWNGRADE_LOCK(dw);
 		wlock = FALSE;
@@ -2855,7 +2888,10 @@ found:
 		 * cache entry.
 		 */
 
-		if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
+		if (pending != NULL) {
+			entry->unloaded = FALSE;
+			entry->absent = TRUE;
+		} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
 			entry = dbmw_alloc_cached(dw->mt != NULL);
 			entry->absent = TRUE;
 			(void) dbmw_allocate_entry(dw, key, entry);
@@ -2878,63 +2914,44 @@ found:
 	}
 
 	/*
-	 * Value was found, allocate a cache entry object for it.
-	 */
-
-	entry = dbmw_alloc_cached(dw->mt != NULL);
-
-	/*
-	 * Lock the entry immediately if asked to read-lock the value.  Since the
-	 * cached entry was freshly allocated, there will be no contention on
-	 * the user lock!
-	 */
-
-	if (flags & DBMW_READ_F_LOCK)
-		dbmw_entry_lock(dw, entry, TRUE);
-
-	/*
-	 * Deserialize data if needed.
+	 * Decode before publishing anything.  On failure an existing entry
+	 * stays unloaded and the next read can try again.
 	 */
 
 	if (dw->unpack != NULL) {
-		/*
-		 * Allocate cache entry arena to hold the deserialized version.
-		 */
+		len = dw->value_size;
+		data = walloc(len);
 
-		entry->data = walloc(dw->value_size);
-		entry->len = dw->value_size;
-
-		if (!dbmw_deserialize(dw, dval.data, dval.len, entry->data)) {
+		if (!dbmw_deserialize(dw, dval.data, dval.len, data)) {
 			/* Not calling value free routine on deserialization failures */
-			wfree(entry->data, dw->value_size);
-			dbmw_free_cached(entry);
+			wfree(data, len);
 			goto null;
 		}
-
-		if (lenptr != NULL)
-			*lenptr = dw->value_size;
 	} else {
 		g_assert(dw->value_size >= dval.len);
-
-		if (dval.len) {
-			entry->len = dval.len;
-			entry->data = wcopy(dval.data, dval.len);
-		} else {
-			entry->data = NULL;
-			entry->len = 0;
-		}
-
-		if (lenptr != NULL)
-			*lenptr = dval.len;
+		len = dval.len;
+		data = len ? wcopy(dval.data, len) : NULL;
 	}
 
-	g_assert((entry->len != 0) == (entry->data != NULL));
+	g_assert((len != 0) == (data != NULL));
+	g_assert(len <= MAX_INT_VAL(uint32));
 
-	/*
-	 * Insert into cache.
-	 */
+	if (NULL == entry)
+		entry = dbmw_alloc_cached(dw->mt != NULL);
 
-	(void) dbmw_allocate_entry(dw, key, entry);
+	entry->data = data;
+	entry->len = len;
+	if (lenptr != NULL)
+		*lenptr = len;
+
+	if (pending != NULL) {
+		entry->unloaded = FALSE;
+		dbmw_update_crc32_entry(dw, entry);
+	} else {
+		if (flags & DBMW_READ_F_LOCK)
+			dbmw_entry_lock(dw, entry, TRUE);
+		(void) dbmw_allocate_entry(dw, key, entry);
+	}
 
 	if (dbg_ds_debugging(dw->dbg, 4, DBG_DSF_CACHING)) {
 		dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s%s",
@@ -2957,17 +2974,21 @@ found:
 		result = entry->data;
 	}
 
-	DBMW_WRITE_UNLOCK(dw);
-
-	return result;
+	goto done;
 
 null:
-	if (lenptr != 0)
+	result = NULL;
+	if (lenptr != NULL)
 		*lenptr = 0;
+
+done:
+	/* Retain exactly one additional lock for dbmw_read_lock(). */
+	if (pending != NULL && pending->mt && !(flags & DBMW_READ_F_LOCK))
+		dbmw_entry_unlock(dw, pending);
 
 	DBMW_RW_UNLOCK(dw, wlock);
 
-	return NULL;
+	return result;
 }
 
 /**
@@ -3185,12 +3206,14 @@ found:
 	 * possible to record an absent cache entry.
 	 *
 	 * Finally, if the entry must be locked, we need to create the cached
-	 * entry regardless of the value length.
+	 * entry regardless of the value length.  For a present key with a
+	 * possible value we defer fetching it until the first read.
 	 */
 
 	if (0 == dw->value_size || !ret || (flags & DBMW_EXISTS_F_LOCK)) {
 		entry = dbmw_alloc_cached(dw->mt != NULL);
 		entry->absent = !ret;
+		entry->unloaded = ret && 0 != dw->value_size;
 
 		if (flags & DBMW_EXISTS_F_LOCK)
 			dbmw_entry_lock(dw, entry, TRUE);
@@ -3332,8 +3355,7 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 
 			DBMW_UNLOCK(dw);
 
-			dbmw_fill_entry(dw, entry, NULL, 0);
-			entry->absent = TRUE;
+			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
 		}
 		hash_list_moveto_tail(dw->keys, key);
 
@@ -3751,6 +3773,51 @@ dbmw_foreach_uncached(bool removing, void *key, dbmap_datum_t *d, void *arg)
 }
 
 /**
+ * An unloaded entry supplies the locking and traversal state only.
+ * Use the value supplied by DBMAP without populating the cache.
+ */
+static bool
+dbmw_foreach_cached(bool removing, void *key, dbmap_datum_t *d,
+	struct foreach_ctx *ctx, const struct cached *entry)
+{
+	g_assert(!entry->absent);
+
+	if (entry->unloaded)
+		return dbmw_foreach_uncached(removing, key, d, ctx);
+
+	if (removing)
+		return (*ctx->u.cbr)(key, entry->data, entry->len, ctx->arg);
+
+	(*ctx->u.cb)(key, entry->data, entry->len, ctx->arg);
+	return FALSE;
+}
+
+/**
+ * DBMAP will remove the key itself.  Change a presence-only entry into
+ * a clean negative entry now, before another reader can pin it for a load.
+ * The caller holds a read lock on entry and on return.
+ */
+static bool
+dbmw_remove_unloaded(dbmw_t *dw, struct cached *entry)
+{
+	bool remove;
+
+	g_assert(entry->unloaded && !entry->dirty && !entry->absent);
+
+	if (!DBMW_UPGRADE_LOCK_TRY(dw))
+		return FALSE;
+
+	remove = !dbmw_entry_is_user_locked(entry);
+	if (remove) {
+		entry->unloaded = FALSE;
+		entry->absent = TRUE;
+	}
+
+	DBMW_DOWNGRADE_LOCK(dw);
+	return remove;
+}
+
+/**
  * Common code for dbmw_foreach_trampoline() and
  * dbmw_foreach_remove_trampoline().
  */
@@ -3827,14 +3894,11 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 			goto unlock;
 		}
 
-		if (removing) {
-			status = (*ctx->u.cbr)(key, entry->data, entry->len, ctx->arg);
-			if (status)
-				entry->removable = TRUE;	/* Discard it after traversal */
-		} else {
-			(*ctx->u.cb)(key, entry->data, entry->len, ctx->arg);
-			status = FALSE;
-		}
+		status = dbmw_foreach_cached(removing, key, d, ctx, entry);
+		if (status && entry->unloaded)
+			status = dbmw_remove_unloaded(dw, entry);
+		else if (status)
+			entry->removable = TRUE;	/* Discard it after traversal */
 	} else {
 		DBMW_READ_UNLOCK(dw);
 		return dbmw_foreach_uncached(removing, key, d, arg);
@@ -3914,13 +3978,13 @@ dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 			goto unlock;
 		}
 
-		if (removing) {
-			status = (*ctx->u.cbr)(key, entry->data, entry->len, ctx->arg);
-			if G_UNLIKELY(locked)
-				status = FALSE;		/* Cannot remove locked entry */
-		} else {
-			(*ctx->u.cb)(key, entry->data, entry->len, ctx->arg);
-			status = FALSE;
+		status = dbmw_foreach_cached(removing, key, d, ctx, entry);
+		if G_UNLIKELY(locked)
+			status = FALSE;		/* Cannot remove locked entry */
+
+		if (status && entry->unloaded) {
+			status = dbmw_remove_unloaded(dw, entry);
+			goto unlock;
 		}
 
 		/*
@@ -3954,8 +4018,7 @@ dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 
 			DBMW_UNLOCK(dw);
 
-			dbmw_fill_entry(dw, entry, NULL, 0);
-			entry->absent = TRUE;
+			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
 
 			DBMW_WRITE_UNLOCK(dw);
 			return TRUE;				/* Physically remove entry */
