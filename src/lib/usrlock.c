@@ -1047,7 +1047,7 @@ usrlock_ungrab_from(usrlock_t *u, const char *file, unsigned line)
  * @return TRUE if we can destroy the lock.
  */
 static bool
-usrlock_detroyable(const usrlock_t *u, bool panic)
+usrlock_destroyable(const usrlock_t *u, bool panic)
 {
 	struct usrlock_track *ust = usrlock_track_get();
 	unsigned stid = thread_small_id();
@@ -1078,7 +1078,7 @@ usrlock_detroyable(const usrlock_t *u, bool panic)
 
 		if G_UNLIKELY(hset_contains(ut->owned, u)) {
 			if (!panic)
-				return FALSE;
+				goto busy;
 			s_error("%s(): %s %p is owned by %s%s",
 				G_STRFUNC, usrlock_type(u), u, thread_id_name(i),
 				qlock_origin(&u->lock));
@@ -1086,7 +1086,7 @@ usrlock_detroyable(const usrlock_t *u, bool panic)
 
 		if G_UNLIKELY(ut->waiting == u) {
 			if (!panic)
-				return FALSE;
+				goto busy;
 			s_error("%s(): %s %p is being waited for by %s%s",
 				G_STRFUNC, usrlock_type(u), u, thread_id_name(i),
 				qlock_origin(&u->lock));
@@ -1094,8 +1094,11 @@ usrlock_detroyable(const usrlock_t *u, bool panic)
 	}
 
 	USRLOCK_THREADS_UNLOCK;
-
 	return TRUE;
+
+busy:
+	USRLOCK_THREADS_UNLOCK;
+	return FALSE;
 }
 
 /**
@@ -1116,7 +1119,7 @@ usrlock_free_null_internal(usrlock_t **u_ptr, bool panic)
 
 		USRLOCK_WAITING_LOCK;
 
-		if (!usrlock_detroyable(u, panic)) {
+		if (!usrlock_destroyable(u, panic)) {
 			USRLOCK_WAITING_UNLOCK;
 			return FALSE;
 		}
