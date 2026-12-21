@@ -3989,14 +3989,12 @@ dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		}
 
 		/*
-		 * If entry was already marked as deleted in the cache, do nothing.
-		 * Contrary to dbmw_foreach_common(), it is not a problem since we
-		 * are iterating without the DBMW object being locked, so anything
-		 * can have happened since we started.
+		 * A deferred deletion is already accounted for by DBMW.
+		 * Leave it to the normal flush path.
 		 */
 
 		if (entry->absent) {
-			status = !locked;	/* Key was already deleted, info is cached */
+			status = FALSE;
 			goto unlock;
 		}
 
@@ -4004,46 +4002,32 @@ dbmw_loose_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 		if G_UNLIKELY(locked)
 			status = FALSE;		/* Cannot remove locked entry */
 
-		if (status && entry->unloaded) {
-			status = dbmw_remove_unloaded(dw, entry);
-			goto unlock;
-		}
-
-		/*
-		 * If we have to remove the entry (necessarily not user-locked),
-		 * we need to upgrade the read-lock atomically to a write lock.
-		 * If we can't upgrade atomically, it means another thread could
-		 * get in and modify the cached entry, or even user-lock it.
-		 */
-
 		if G_UNLIKELY(status) {
 			if (!DBMW_UPGRADE_LOCK_TRY(dw)) {
-				status = FALSE;		/* Cannot remove the entry */
+				status = FALSE;
 				goto unlock;
 			}
 
 			/*
-			 * We have the write-lock on the cache, we can mark the
-			 * entry absent in the cache.  We'll also return TRUE
-			 * from this routine to let the underlying DBMAP remove
-			 * the entry physically.
+			 * Another reader may have locked the entry during the
+			 * callback.  Preserve any write pending since the initial
+			 * sync, as a loose deletion can be refused by SDBM.
 			 */
 
-			g_assert(!entry->absent);	/* As determined above */
+			if (dbmw_entry_is_busy(entry) || entry->dirty) {
+				DBMW_WRITE_UNLOCK(dw);
+				return FALSE;
+			}
 
-			DBMW_LOCK(dw);
+			/*
+			 * TRUE requests deletion by DBMAP.  Discard the cached
+			 * copy, loaded or not, so the next lookup sees the outcome.
+			 * There is no deferred deletion to charge to dw->cached.
+			 */
 
-			if (entry->dirty)
-				dw->count_needs_sync = TRUE;	/* Deferred delete */
-			else
-				dw->cached--;					/* One less entry in DB */
-
-			DBMW_UNLOCK(dw);
-
-			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
-
+			(void) dbmw_remove_entry(dw, key, TRUE, FALSE);
 			DBMW_WRITE_UNLOCK(dw);
-			return TRUE;				/* Physically remove entry */
+			return TRUE;
 		}
 	} else {
 		DBMW_READ_UNLOCK(dw);
