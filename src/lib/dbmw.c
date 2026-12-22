@@ -2386,12 +2386,14 @@ dbmw_is_thread_value(const dbmw_t *dw, void *value)
 }
 
 /**
- * Write data to disk immediately.  If supplied, entry will be discarded
- * by the caller after the write.
+ * Write data to disk immediately.  On failure, an existing cache entry
+ * takes ownership of the new value for a later flush.
+ *
+ * @return TRUE on success, in which case the caller discards the entry.
  */
-static void
+static bool
 dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
-	const struct cached *entry)
+	struct cached *entry)
 {
 	struct cached tmp;
 	int error;
@@ -2407,8 +2409,20 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
 
 	error = dbmw_write_back(dw, key, &tmp, DBMW_WB_IMMEDIATE);
 
-	if G_UNLIKELY(error != 0)
+	if G_UNLIKELY(error != 0) {
+		if (entry != NULL) {
+			/*
+			 * The new value supersedes even a pending deletion.  Keep it
+			 * dirty, including when it was modified in place.
+			 */
+
+			dbmw_fill_entry(dw, entry, value, length, FALSE);
+			hash_list_moveto_tail(dw->keys, key);
+			dbmw_flush_error(dw, error, FALSE, G_STRFUNC);
+			return FALSE;
+		}
 		dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
+	}
 
 	/*
 	 * When writing back the pointer returned by dbmw_read(), the cache
@@ -2416,7 +2430,7 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
 	 */
 
 	if (entry != NULL && value == entry->data)
-		return;
+		return TRUE;
 
 	/*
 	 * This is a new value not referenced by the cache, hence it needs to
@@ -2425,12 +2439,17 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
 
 	if (length && dw->valfree != NULL)
 		(*dw->valfree)(value, length);
+
+	return 0 == error;
 }
 
 /**
- * Write value to the database file immediately, without caching for write-back
- * nor for future reading.  If defined, the registered value cleanup callback
- * is invoked before returning.
+ * Write immediately without creating a cache entry.  On success any
+ * existing entry is discarded.  On failure an existing entry retains the
+ * new value for retry and its cleanup is deferred until replacement or
+ * removal.  Otherwise the value cleanup callback runs before returning.
+ *
+ * No user lock may be held or pending on this key, even by the caller.
  *
  * @param dw		the DBM wrapper
  * @param key		the key (constant-width, determined at open time)
@@ -2454,9 +2473,28 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 
 	entry = map_lookup(dw->values, key);
 
-	g_assert_log(NULL == entry || !dbmw_entry_is_busy(entry),
-		"%s(): DBMW \"%s\" given a user-lockable record",
-		G_STRFUNC, dw->name);
+	if G_UNLIKELY(entry != NULL && dbmw_entry_is_busy(entry)) {
+		const struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+		size_t n = dbmw_keylen(dw, key);
+		unsigned owner = usrlock_owner(ct->ulock);
+
+		/*
+		 * Despite the entry appearing busy, "owner" may end-up being
+		 * THREAD_INVALID if there is no lock granted yet (i.e. there is a
+		 * thread that started to request the lock but it was not granted
+		 * to it yet).
+		 */
+
+		s_error("%s(): DBMW \"%s\" write to busy key=%s (%zu bytes) "
+			"by %s, entry=%p usrlock=%p owner=%s caller depth=%zu "
+			"dirty=%u absent=%u unloaded=%u old length=%zu new length=%zu",
+			G_STRFUNC, dw->name, data_hex_str(key, n), n,
+			thread_name(), entry, ct->ulock,
+			owner != THREAD_INVALID ? thread_id_name(owner) : "none (pending)",
+			usrlock_depth(ct->ulock), (unsigned) entry->dirty,
+			(unsigned) entry->absent, (unsigned) entry->unloaded,
+			(size_t) entry->len, length);
+	}
 
 	/*
 	 * The data allocation model of DBMW allows one to issue a dbmw_read(),
@@ -2466,10 +2504,7 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 	 * Therefore, we must remove the cached entry only after flushing its value.
 	 */
 
-	dbmw_write_immediately(dw, key, value, length, entry);
-
-	/* Discard any cached data */
-	if (entry != NULL)
+	if (dbmw_write_immediately(dw, key, value, length, entry) && entry != NULL)
 		(void) dbmw_remove_entry(dw, key, TRUE, FALSE);
 
 	DBMW_WRITE_UNLOCK(dw);
@@ -2597,7 +2632,7 @@ dbmw_write_internal(dbmw_t *dw,
 				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 		}
 
-		dbmw_write_immediately(dw, key, value, length, NULL);
+		(void) dbmw_write_immediately(dw, key, value, length, NULL);
 	}
 }
 
