@@ -4528,8 +4528,27 @@ dbmw_free_all_keys(const dbmw_t *dw, pslist_t *keys)
 }
 
 /**
+ * An export reads DBMAP directly.  A successful sync can still have
+ * skipped dirty entries whose user locks were busy.
+ */
+static bool
+dbmw_flush_for_export(dbmw_t *dw)
+{
+	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
+		return FALSE;
+
+	if (0 != dbmw_dirty_count(dw)) {
+		errno = EBUSY;
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/**
  * Store DBMW map to disk in an SDBM database, at the specified base.
  * Two files are created (using suffixes .pag and .dir).
+ * Callers requiring a consistent snapshot must exclude concurrent updates.
  *
  * @param dw		the DBMW map to store
  * @param base		base path for the persistent database
@@ -4542,13 +4561,58 @@ dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 {
 	dbmw_check(dw);
 
-	dbmw_sync(dw, DBMW_SYNC_CACHE);
+	if (!dbmw_flush_for_export(dw))
+		return FALSE;
+
 	return dbmap_store(dw->dm, base, inplace);
+}
+
+/**
+ * Check every destination entry before freeing any of them.  Even a
+ * clean entry can have a user lock or a thread waiting to acquire it.
+ * The cache write lock covers both the check and the invalidation.
+ */
+static bool
+dbmw_prepare_copy_target(dbmw_t *dw)
+{
+	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
+		return FALSE;
+
+	DBMW_WRITE_LOCK(dw);
+
+	if (0 != dw->ndirty)
+		goto busy;
+
+	if (dw->mt != NULL) {
+		void *key;
+
+		for (key = hash_list_head(dw->keys); key != NULL;
+				key = hash_list_next(dw->keys, key)) {
+			const struct cached *entry = map_lookup(dw->values, key);
+
+			g_assert(entry != NULL);
+			if (dbmw_entry_is_busy(entry))
+				goto busy;
+		}
+	}
+
+	dbmw_clear_cache(dw);
+	DBMW_WRITE_UNLOCK(dw);
+	return TRUE;
+
+busy:
+	DBMW_WRITE_UNLOCK(dw);
+	errno = EBUSY;
+	return FALSE;
 }
 
 /**
  * Copy all the data from one DBMW map to another, replacing values if the
  * destination is not empty and already holds some data.
+ *
+ * Callers must exclude concurrent updates to the source and concurrent
+ * access to the destination throughout the copy.  The DBMAP operation
+ * runs without holding either cache lock.
  *
  * @return TRUE on success.
  */
@@ -4558,9 +4622,8 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 	dbmw_check(from);
 	dbmw_check(to);
 
-	dbmw_sync(from, DBMW_SYNC_CACHE);
-	dbmw_sync(to, DBMW_SYNC_CACHE);
-	dbmw_clear_cache(to);
+	if (!dbmw_flush_for_export(from) || !dbmw_prepare_copy_target(to))
+		return FALSE;
 
 	/*
 	 * Since ``from'' was sync'ed and the cache from ``to'' was cleared,
