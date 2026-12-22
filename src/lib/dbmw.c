@@ -246,6 +246,7 @@ struct dbmw {
 	size_t value_size;			/**< Maximum size of values (structure) */
 	size_t value_data_size;		/**< Maximum size of values (serialized form) */
 	size_t max_cached;			/**< Max amount of items to cache */
+	size_t ndirty;				/**< Number of dirty cache entries */
 	ssize_t cached;				/**< Known net change to the DBMAP count */
 	size_t unknown;				/**< Dirty keys of unknown DBMAP presence */
 	uint64 count_gen;			/**< Detect changes during a count */
@@ -630,6 +631,13 @@ dbmw_account(dbmw_t *dw, const struct cached *entry, int direction)
 
 	if (!entry->dirty)
 		return;
+
+	if (direction > 0) {
+		dw->ndirty++;
+	} else {
+		g_assert(dw->ndirty != 0);
+		dw->ndirty--;
+	}
 
 	if (DBMW_KEY_UNKNOWN == entry->presence) {
 		if (direction > 0) {
@@ -1629,6 +1637,60 @@ dbmw_verify_crc32_entry(const dbmw_t *dw,
 }
 
 /**
+ * Make room for one more key with the cache write-locked.
+ *
+ * Prefer clean entries in LRU order, including negative and unloaded
+ * entries.  Only flush dirty entries when no eligible clean entry remains.
+ * In particular, avoid scanning the whole list for each insertion when
+ * every entry is dirty.
+ *
+ * The cache can exceed its limit when all entries are busy.  Reclaim any
+ * excess on the next allocation, as far as the user locks permit.
+ *
+ * @return the last victim for reuse if requested and available, else NULL.
+ */
+static struct cached *
+dbmw_make_room(dbmw_t *dw, bool reuse)
+{
+	size_t count = hash_list_length(dw->keys);
+	unsigned pass;
+
+	dbmw_assert_is_locked(dw);
+	g_assert(dw->max_cached != 0);
+	g_assert(count >= dw->max_cached);
+	g_assert(dw->ndirty <= count);
+
+	for (pass = 0; pass < 2; pass++) {
+		void *key, *next;
+
+		if (0 == pass && dw->ndirty == count)
+			continue;
+		if (1 == pass && 0 == dw->ndirty)
+			break;
+
+		for (key = hash_list_head(dw->keys); key != NULL; key = next) {
+			struct cached *c = map_lookup(dw->values, key);
+
+			g_assert(c != NULL);
+			next = hash_list_next(dw->keys, key);
+
+			if (0 == pass && c->dirty)
+				continue;
+			if (dbmw_entry_is_busy(c))
+				continue;
+
+			if (count == dw->max_cached)
+				return dbmw_remove_entry(dw, key, !reuse, TRUE);
+
+			(void) dbmw_remove_entry(dw, key, TRUE, TRUE);
+			count--;
+		}
+	}
+
+	return NULL;
+}
+
+/**
  * Allocate a new entry in the cache to hold the deserialized value.
  *
  * @param dw		the DBM wrapper
@@ -1660,117 +1722,16 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 
 	saved_key = wcopy(key, dbmw_keylen(dw, key));
 
-	/*
-	 * If we have less keys cached than our maximum, add it.
-	 * Otherwise evict the least recently used key, at the head.
-	 */
-
-	if (hash_list_length(dw->keys) < dw->max_cached) {
-		if (NULL == filled)
-			entry = dbmw_alloc_cached(dw->mt != NULL);
-	} else {
-		void *head;
-
-		/*
-		 * The amount of cached keys can be greater than the maximum when
-		 * the DBMW layer is configured for thread-safety: see comment below.
-		 */
-
-		g_assert(hash_list_length(dw->keys) >= dw->max_cached);
-
-		head = hash_list_head(dw->keys);
-
-		/*
-		 * Be careful and skip any locked record from the cache: these are
-		 * supposedly being modified by a concurrent thread, having been
-		 * obtained through a dbmw_read_lock().
-		 *
-		 * Since we need to allocate a cached entry here, this means we can
-		 * possibly exceed at some point the dw->max_cached configuration,
-		 * in case all the threads have locked multiple entries in the cache
-		 * and we have a cache size smaller than the amount of threads.
-		 */
-
-		if (dw->mt != NULL) {
-			struct cached *c;
-			void *next;
-
-			/*
-			 * Purge entries that exceed the configured max.
-			 */
-
-			while (
-				hash_list_length(dw->keys) > dw->max_cached &&
-				head != NULL
-			) {
-				/*
-				 * Since we iterate on the list and can remove entries below,
-				 * we need to fetch the next entry first.  The cache is locked
-				 * so we have exclusive access to the lists of keys and values.
-				 */
-
-				next = hash_list_next(dw->keys, head);
-
-				c = map_lookup(dw->values, head);
-				g_assert(c != NULL);
-
-				/*
-				 * We can only reclaim a plain cached entry, or one that we
-				 * can successfully lock.  The lock will be reclaimed when
-				 * the entry is disposed of.
-				 */
-
-				if (!dbmw_entry_is_busy(c))
-					(void) dbmw_remove_entry(dw, head, TRUE, TRUE);
-
-				head = next;
-			}
-
-			/*
-			 * Now select the entry to replace.
-			 */
-
-			while (head != NULL) {
-				next = hash_list_next(dw->keys, head);
-
-				c = map_lookup(dw->values, head);
-				g_assert(c != NULL);
-
-				if (!dbmw_entry_is_busy(c)) {
-					entry = dbmw_remove_entry(dw, head, filled != NULL, TRUE);
-					g_assert(entry == c || filled != NULL);
-					goto allocated;
-				}
-
-				head = next;
-			}
-
-			/*
-			 * If we come here, we could not find any unlocked entry in the
-			 * cache to reuse.  We have to allocate a new entry, regardless
-			 * of the configured maximum for the cache.
-			 */
-
-			if (NULL == filled)
-				entry = dbmw_alloc_cached(TRUE);
-		} else {
-			/*
-			 * The DBMW layer is not configured for thread-safety and is
-			 * therefore guaranteed to always be accessed from the same thread.
-			 */
-
-			entry = dbmw_remove_entry(dw, head, filled != NULL, TRUE);
-		}
-	}
-
-allocated:
-
-	g_assert(filled != NULL || entry != NULL);
+	if (hash_list_length(dw->keys) >= dw->max_cached)
+		entry = dbmw_make_room(dw, NULL == filled);
 
 	if (filled != NULL) {
 		entry = filled;
 		entry->presence = entry->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
 	} else {
+		if (NULL == entry)
+			entry = dbmw_alloc_cached(dw->mt != NULL);
+
 		/* A recycled slot has no prior knowledge about its new key. */
 		entry->dirty = FALSE;
 		entry->presence = DBMW_KEY_UNKNOWN;
@@ -3642,6 +3603,7 @@ dbmw_clear_cache(dbmw_t *dw)
 
 	hash_list_clear(dw->keys);
 	map_foreach_remove(dw->values, dbmw_free_cached_kv, dw);
+	dw->ndirty = 0;
 	dw->cached = 0;
 	dw->unknown = 0;
 	dw->count_gen++;
