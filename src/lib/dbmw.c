@@ -2386,10 +2386,12 @@ dbmw_is_thread_value(const dbmw_t *dw, void *value)
 }
 
 /**
- * Write data to disk immediately.
+ * Write data to disk immediately.  If supplied, entry will be discarded
+ * by the caller after the write.
  */
 static void
-dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
+dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
+	const struct cached *entry)
 {
 	struct cached tmp;
 	int error;
@@ -2409,8 +2411,16 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
 		dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
 
 	/*
-	 * Free any dynamically allocated memory in the value, through
-	 * registered value cleanup callback.
+	 * When writing back the pointer returned by dbmw_read(), the cache
+	 * still owns the value.  Removing the entry will invoke valfree().
+	 */
+
+	if (entry != NULL && value == entry->data)
+		return;
+
+	/*
+	 * This is a new value not referenced by the cache, hence it needs to
+	 * be freed through the registered value cleanup callback.
 	 */
 
 	if (length && dw->valfree != NULL)
@@ -2456,7 +2466,7 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 	 * Therefore, we must remove the cached entry only after flushing its value.
 	 */
 
-	dbmw_write_immediately(dw, key, value, length);
+	dbmw_write_immediately(dw, key, value, length, entry);
 
 	/* Discard any cached data */
 	if (entry != NULL)
@@ -2587,7 +2597,7 @@ dbmw_write_internal(dbmw_t *dw,
 				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 		}
 
-		dbmw_write_immediately(dw, key, value, length);
+		dbmw_write_immediately(dw, key, value, length, NULL);
 	}
 }
 
