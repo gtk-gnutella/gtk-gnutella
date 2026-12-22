@@ -114,6 +114,31 @@
  * it and then modifying it in-place).  This is only done when the DBMW layer
  * was flagged for thread-safety.
  *
+ * DEFERRED WRITES
+ *
+ * DBMW may defer writes and deletions.  Several changes to the same key
+ * can therefore result in a single update to the underlying DBMAP.
+ *
+ *     dbmw_lost_writes()    -- cumulative number of discarded failed writes
+ *     dbmw_dirty_count()    -- number of keys awaiting write-back
+ *
+ * Both include deletions.  A failed flush leaves the key dirty if DBMW
+ * can retry it.  Only when the update is abandoned is it counted as lost.
+ * Reading either counter leaves it unchanged.
+ *
+ * To check a batch of updates, save dbmw_lost_writes(dw) before starting.
+ * After releasing all user locks, call
+ *
+ *     dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_SYNC_MAP)
+ *
+ * Check for a non-negative result, an unchanged loss count and a zero
+ * dirty count.  A successful sync can skip busy entries, and a previous
+ * eviction may already have lost an update.
+ *
+ * These are separate observations covering the entire DBMW object.
+ * Quiesce other writers to check a particular batch.  The counters cannot
+ * certify that a specific value reached stable storage.
+ *
  * DEADLOCK PREVENTION
  *
  * With the introduction of loose iterators, which will concurrently run
@@ -239,7 +264,7 @@ struct dbmw {
 	AU64(w_access);				/**< Number of write accesses */
 	AU64(r_hits);				/**< Number of read cache hits */
 	AU64(w_hits);				/**< Number of write cache hits */
-	AU64(lost_flush);			/**< Lost values due to errors during flushes */
+	AU64(lost_flush);			/**< Failed writes and deletions discarded */
 	AU64(spurious_access);		/**< Spurious DBMAP accesses */
 	size_t key_size;			/**< Size of keys (constant or maximum) */
 	dbmap_keylen_t key_len;		/**< Optional, computes actual key length */
@@ -570,6 +595,39 @@ dbmw_has_ioerr(const dbmw_t *dw)
 	dbmw_check(dw);
 
 	return dw->ioerr;
+}
+
+/**
+ * @return the cumulative number of failed updates discarded since creation.
+ * A later successful operation does not reset this counter.
+ */
+uint64
+dbmw_lost_writes(const dbmw_t *dw)
+{
+	dbmw_check(dw);
+
+	return AU64_VALUE(&dw->lost_flush);
+}
+
+/**
+ * @return the number of dirty cache entries, including pending deletions
+ * and busy entries.  No attempt is made to flush them.
+ */
+size_t
+dbmw_dirty_count(const dbmw_t *dw)
+{
+	size_t count;
+
+	dbmw_check(dw);
+
+	/* A concurrent sync can change ndirty under the cache read lock. */
+	DBMW_READ_LOCK(dw);
+	DBMW_LOCK(dw);
+	count = dw->ndirty;
+	DBMW_UNLOCK(dw);
+	DBMW_READ_UNLOCK(dw);
+
+	return count;
 }
 
 /**
@@ -3483,13 +3541,17 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 		}
 
 		dw->ioerr = FALSE;
-		dbmap_remove(dw->dm, key);
-
-		if (dbmap_has_ioerr(dw->dm)) {
-			dw->ioerr = TRUE;
-			dw->error = errno;
-			s_warning("DBMW \"%s\" I/O error whilst deleting key: %s",
-				dw->name, dbmap_strerror(dw->dm));
+		if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
+			/* No entry to retry.  Do not cache the key as absent. */
+			if (dbmap_has_ioerr(dw->dm)) {
+				dw->ioerr = TRUE;
+				dw->error = errno;
+			}
+			AU64_INC(&dw->lost_flush);
+			s_warning("DBMW \"%s\" %serror whilst deleting key: %s",
+				dw->name, dw->ioerr ? "I/O " : "", dbmap_strerror(dw->dm));
+			DBMW_WRITE_UNLOCK(dw);
+			return;
 		}
 
 		/*
@@ -3680,6 +3742,8 @@ dbmw_threaded_destroy_null(const dbmw_t *dw, struct dbmw_threaded **dmt_ptr)
 void
 dbmw_destroy(dbmw_t *dw, bool close_map)
 {
+	uint64 lost;
+
 	dbmw_check(dw);
 
 	if (dw->mt != NULL) {
@@ -3740,12 +3804,6 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 
 	DBMW_WRITE_LOCK(dw);
 
-	if (0 != AU64_VALUE(&dw->lost_flush)) {
-		s_warning("DBMW \"%s\" lost %s value%s during cache flushes",
-			dw->name, uint64_to_string(AU64_VALUE(&dw->lost_flush)),
-			plural(AU64_VALUE(&dw->lost_flush)));
-	}
-
 	if (0 != AU64_VALUE(&dw->spurious_access)) {
 		s_message("DBMW \"%s\" had %s spurious back-end access%s",
 			dw->name, uint64_to_string(AU64_VALUE(&dw->spurious_access)),
@@ -3757,8 +3815,17 @@ dbmw_destroy(dbmw_t *dw, bool close_map)
 	 * the cache as the data is going to be gone soon anyway.
 	 */
 
+	lost = dbmw_lost_writes(dw);
 	if (!close_map || !dw->is_volatile) {
-		dbmw_sync(dw, DBMW_SYNC_CACHE);
+		(void) dbmw_sync(dw, DBMW_SYNC_CACHE);
+
+		/* No further retry is possible once we clear the cache. */
+		lost += dw->ndirty;
+	}
+
+	if (0 != lost) {
+		s_warning("DBMW \"%s\" lost %s update%s",
+			dw->name, uint64_to_string(lost), plural(lost));
 	}
 
 	dbmw_clear_cache(dw);
