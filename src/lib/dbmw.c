@@ -246,7 +246,9 @@ struct dbmw {
 	size_t value_size;			/**< Maximum size of values (structure) */
 	size_t value_data_size;		/**< Maximum size of values (serialized form) */
 	size_t max_cached;			/**< Max amount of items to cache */
-	ssize_t cached;				/**< Cached entries not present in dbmap */
+	ssize_t cached;				/**< Known net change to the DBMAP count */
+	size_t unknown;				/**< Dirty keys of unknown DBMAP presence */
+	uint64 count_gen;			/**< Detect changes during a count */
 	dbmw_serialize_t pack;		/**< Serialization routine for values */
 	dbmw_deserialize_t unpack;	/**< Deserialization routine for values */
 	dbmw_free_t valfree;		/**< Free routine for deserialized values */
@@ -255,7 +257,6 @@ struct dbmw {
 	struct dbmw_threaded *mt;	/**< Multi-threaded extension */
 	int error;					/**< Last errno value */
 	unsigned ioerr:1;			/**< Had I/O error */
-	unsigned count_needs_sync:1;/**< Whether we need to sync to get count */
 	unsigned is_volatile:1;		/**< Whether database dies when map dies */
 	unsigned iterating:1;		/**< Whithin strict iteration */
 };
@@ -427,6 +428,13 @@ DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
 	}													\
 } G_STMT_END
 
+/* Presence in DBMAP, independent of the logical state in the cache. */
+enum dbmw_presence {
+	DBMW_KEY_UNKNOWN,			/* Deferred write on a cache miss */
+	DBMW_KEY_MISSING,
+	DBMW_KEY_PRESENT
+};
+
 /**
  * A cached entry (deserialized value). 
  *
@@ -450,7 +458,8 @@ struct cached {
 	uint32 len;				/**< Length of data */
 	/* Next uint32 is a bit field */
 	uint32 dirty:1;			/**< Whether entry is dirty */
-	uint32 absent:1;		/**< Whether entry is absent from database */
+	uint32 absent:1;		/**< Whether key is logically absent */
+	uint32 presence:2;		/**< enum dbmw_presence in the underlying map */
 	uint32 unloaded:1;		/**< Whether value is still unloaded in cache */
 	uint32 traversed:1;		/**< Whether entry was traversed by iteration */
 	uint32 skipped:1;		/**< Whether entry was skipped by iteration */
@@ -607,30 +616,148 @@ dbmw_name(const dbmw_t *dw)
 }
 
 /**
- * @return amount of items held.
+ * Add or withdraw a dirty entry's contribution.  A creation counts as +1,
+ * a deletion as -1 and a replacement as 0.  An uncached write need not
+ * probe DBMAP: defer that work until a count is actually requested.
+ *
+ * Requires the cache write lock, or the cache read lock and DBMW mutex
+ * during write-back.  No DBMAP access here.
+ */
+static void
+dbmw_account(dbmw_t *dw, const struct cached *entry, int direction)
+{
+	g_assert(1 == direction || -1 == direction);
+
+	if (!entry->dirty)
+		return;
+
+	if (DBMW_KEY_UNKNOWN == entry->presence) {
+		if (direction > 0) {
+			dw->unknown++;
+		} else {
+			g_assert(dw->unknown != 0);
+			dw->unknown--;
+		}
+	} else {
+		int delta = !entry->absent - (DBMW_KEY_PRESENT == entry->presence);
+
+		if (0 == delta)
+			return;
+		dw->cached += direction * delta;
+	}
+	dw->count_gen++;
+}
+
+struct dbmw_count_key {
+	void *key;
+	bool present;
+};
+
+struct dbmw_count_ctx {
+	dbmw_t *dw;
+	struct dbmw_count_key *keys;
+	size_t n;
+};
+
+static void
+dbmw_count_collect(void *key, void *value, void *data)
+{
+	const struct cached *entry = value;
+	struct dbmw_count_ctx *ctx = data;
+
+	if (entry->dirty && DBMW_KEY_UNKNOWN == entry->presence) {
+		g_assert(ctx->n < ctx->dw->unknown);
+		ctx->keys[ctx->n++].key = wcopy(key, dbmw_keylen(ctx->dw, key));
+	}
+}
+
+/**
+ * Count logical keys without flushing values or waiting for their user locks.
+ * Copy only unresolved keys, since the cache can change during DBMAP calls.
+ * Retry if a flush or edit changed the adjustment in the meantime.
+ * On I/O error, dbmw_has_ioerr() is set and the result includes only
+ * known adjustments.  Unresolved keys will be probed again next time.
  */
 size_t
 dbmw_count(dbmw_t *dw)
 {
-	size_t count;
+	struct dbmw_count_ctx ctx;
+	size_t count, i;
+	ssize_t delta;
+	bool retry;
 
 	dbmw_check(dw);
 
-	DBMW_READ_LOCK(dw);
+	do {
+		uint64 gen;
+		bool publish;
+		int error = 0;
 
-	/*
-	 * Must write pending new items first and delete removed items to allow
-	 * proper count in the underlying map.
-	 */
+		ZERO(&ctx);
+		ctx.dw = dw;
+		DBMW_READ_LOCK(dw);
+		DBMW_LOCK(dw);
+		gen = dw->count_gen;
+		if (dw->unknown != 0) {
+			WALLOC0_ARRAY(ctx.keys, dw->unknown);
+			map_foreach(dw->values, dbmw_count_collect, &ctx);
+			g_assert(ctx.n == dw->unknown);
+		}
+		DBMW_UNLOCK(dw);
+		DBMW_READ_UNLOCK(dw);
 
-	if (dw->count_needs_sync)
-		dbmw_sync(dw, DBMW_SYNC_CACHE);
+		for (i = 0; i < ctx.n; i++) {
+			ctx.keys[i].present =
+				booleanize(dbmap_contains(dw->dm, ctx.keys[i].key));
+			if G_UNLIKELY(dbmap_has_ioerr(dw->dm)) {
+				error = errno ? errno : EIO;
+				break;
+			}
+		}
+		count = dbmap_count(dw->dm);
 
-	count = dbmap_count(dw->dm) + dw->cached;
+		/* If the upgrade fails, use the result just for this call. */
+		DBMW_READ_LOCK(dw);
+		publish = ctx.n != 0 && !error && DBMW_UPGRADE_LOCK_TRY(dw);
+		DBMW_LOCK(dw);
+		retry = gen != dw->count_gen;
+		delta = dw->cached;
+		if (!retry && !error) {
+			if (ctx.n != 0)
+				dw->ioerr = FALSE;
+			for (i = 0; i < ctx.n; i++) {
+				struct dbmw_count_key *k = &ctx.keys[i];
+				struct cached *entry = map_lookup(dw->values, k->key);
 
-	DBMW_READ_UNLOCK(dw);
+				g_assert(entry != NULL && entry->dirty);
+				g_assert(DBMW_KEY_UNKNOWN == entry->presence);
+				delta += !entry->absent - k->present;
+				if (publish) {
+					dbmw_account(dw, entry, -1);
+					entry->presence = k->present ?
+						DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
+					dbmw_account(dw, entry, +1);
+				}
+			}
+		} else if (!retry) {
+			/* No error return in this API.  Keep unknown keys for retry. */
+			dw->ioerr = TRUE;
+			dw->error = error;
+		}
+		DBMW_UNLOCK(dw);
+		DBMW_RW_UNLOCK(dw, publish);
 
-	return count;
+		for (i = 0; i < ctx.n; i++) {
+			void *key = ctx.keys[i].key;
+			wfree(key, dbmw_keylen(dw, key));
+		}
+		if (ctx.keys != NULL)
+			WFREE_ARRAY_NULL(ctx.keys, ctx.n);
+	} while (retry);
+
+	if (delta < 0)
+		return count >= (size_t) -delta ? count - (size_t) -delta : 0;
+	return count + (size_t) delta;
 }
 
 /**
@@ -1109,30 +1236,27 @@ dbmw_serialize(const dbmw_t *dw, pmsg_t *mb, const struct cached *entry,
 	return TRUE;
 }
 
+enum dbmw_writeback {
+	DBMW_WB_IMMEDIATE,		/* Temporary, never counted in the cache */
+	DBMW_WB_CACHED,			/* Eviction or full sync */
+	DBMW_WB_DELETED			/* Sync pending deletions only */
+};
+
 /**
  * Write back cached value to disk.
  *
  * @return 0 on success, an error code otherwise: EIO on I/O error, EBUSY if
- * the entry is locked and cannot be flushed, ERANGE on serialization error,
+ * the entry was skipped, ERANGE on serialization error,
  * EFAULT on other errors from the DBMAP layer, ESTALE for corrupted data.
  */
 static int
-dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value)
+dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
+	enum dbmw_writeback mode)
 {
 	dbmap_datum_t dval;
 	int status = 0;
 	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(value);
 	bool ok;
-
-	/*
-	 * This routine does not require that the cache be write-locked.
-	 *
-	 * If the DBMW layer runs in multi-threaded mode, the flushed entry will
-	 * be an extended cached_threaded version which will be locked before
-	 * being flushed and having its dirty flag modified.
-	 */
-
-	g_soft_assert(value->dirty);
 
 	/*
 	 * Need to lock the cache entry if it's a thread-protected one since
@@ -1145,12 +1269,18 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value)
 	 * it could result in flushing inconsistent entries.
 	 */
 
-	if (ct != NULL) {
+	if (ct != NULL)
 		CACHED_LOCK(ct);
-		if (ct->ulock != NULL && usrlock_is_busy(ct->ulock)) {
+
+	/* Concurrent syncs share the cache read lock.  Test dirty here. */
+	if (
+		!value->dirty ||
+		(DBMW_WB_DELETED == mode && !value->absent) ||
+		dbmw_entry_is_busy(value)
+	) {
+		if (ct != NULL)
 			CACHED_UNLOCK(ct);
-			return EBUSY;		/* Cannot flush, item is being modified */
-		}
+		return EBUSY;
 	}
 
 	/*
@@ -1217,7 +1347,10 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value)
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
 
 	if (ok) {
-		/* Note: record is still locked, if multi-treaded */
+		/* Retire this adjustment only after the DBMAP operation succeeds. */
+		if (mode != DBMW_WB_IMMEDIATE)
+			dbmw_account(dw, value, -1);
+		value->presence = value->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
 		value->dirty = FALSE;
 	} else if (dbmap_has_ioerr(dw->dm)) {
 		dw->ioerr = TRUE;
@@ -1364,7 +1497,7 @@ dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 	 */
 
 	g_assert(old != NULL);
-	g_assert(!dbmw_entry_is_user_locked(old));
+	g_assert(!dbmw_entry_is_busy(old));
 
 	if (dbg_ds_debugging(dw->dbg, 3, DBG_DSF_CACHING)) {
 		dbg_ds_log(dw->dbg, dw, "%s: %s key=%s (%s)",
@@ -1374,12 +1507,14 @@ dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 	}
 
 	if (old->dirty && flush) {
-		int error = dbmw_write_back(dw, key, old);
+		int error = dbmw_write_back(dw, key, old, DBMW_WB_CACHED);
 
 		if G_UNLIKELY(error != 0)
 			dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
 	}
 
+	/* Discard any remaining adjustment, including a failed eviction flush. */
+	dbmw_account(dw, old, -1);
 	hash_list_remove(dw->keys, key);
 	map_remove(dw->values, key);
 	wfree(old_key, dbmw_keylen(dw, old_key));
@@ -1632,8 +1767,14 @@ allocated:
 
 	g_assert(filled != NULL || entry != NULL);
 
-	if (filled != NULL)
+	if (filled != NULL) {
 		entry = filled;
+		entry->presence = entry->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
+	} else {
+		/* A recycled slot has no prior knowledge about its new key. */
+		entry->dirty = FALSE;
+		entry->presence = DBMW_KEY_UNKNOWN;
+	}
 
 	/*
 	 * If we are running multi-threaded, the cached entry is flagged as
@@ -1661,7 +1802,7 @@ allocated:
  * from a deletion and also needs a valid CRC when thread-safe.
  */
 static void
-dbmw_fill_entry(const dbmw_t *dw,
+dbmw_fill_entry(dbmw_t *dw,
 	struct cached *entry, void *value, size_t length, bool absent)
 {
 	dbmw_assert_is_locked(dw);
@@ -1707,9 +1848,11 @@ dbmw_fill_entry(const dbmw_t *dw,
 	 * the given entry.
 	 */
 
+	dbmw_account(dw, entry, -1);
 	entry->dirty = TRUE;
 	entry->absent = absent;
 	entry->unloaded = FALSE;
+	dbmw_account(dw, entry, +1);
 
 	g_assert(!entry->len == !entry->data);
 
@@ -1830,14 +1973,8 @@ cache_finish_traversal(void *key, void *value, void *data)
 	d.len = entry->len;
 
 	/*
-	 * We ignore the returned value because to-be-removed data (when traversing
-	 * for removal) will be marked as "removable": we can't delete them yet as
-	 * we are traversing the cache structure already.
-	 *
-	 * For values we're keeping, we increment the cached count: these are keys
-	 * present in the cache but not in the underlying database because they
-	 * have not been flushed yet.  Knowing this count allows us to compute an
-	 * accurate item count without flushing.
+	 * Mark removals for the next pass.  The counts here are traversal
+	 * statistics only.  Withdraw an entry's adjustment when discarding it.
 	 */
 
 	if (fctx->removing) {
@@ -1868,6 +2005,7 @@ cache_free_removable(void *key, void *value, void *data)
 	if (!entry->removable || dbmw_entry_is_busy(entry))
 		return FALSE;
 
+	dbmw_account(dw, entry, -1);
 	dbmw_free_value(dw, entry, TRUE);
 	hash_list_remove(dw->keys, key);
 	wfree(key, dbmw_keylen(dw, key));
@@ -1893,27 +2031,16 @@ static void
 dbmw_flush_dirty(void *key, void *value, void *data)
 {
 	struct flush_context *ctx = data;
-	struct cached *entry = value;
+	int error;
 
-	if (entry->dirty) {
-		int error;
+	error = dbmw_write_back(ctx->dw, key, value,
+		ctx->deleted_only ? DBMW_WB_DELETED : DBMW_WB_CACHED);
 
-		if (!entry->absent && ctx->deleted_only)
-			return;
-
-		/*
-		 * Skip busy entries, since they are in the process of being possibly
-		 * modified by a concurrent thread.
-		 */
-
-		error = dbmw_write_back(ctx->dw, key, entry);
-
-		if G_LIKELY(0 == error) {
-			ctx->amount++;
-		} else if (error != EBUSY) {
-			ctx->error = TRUE;
-			dbmw_flush_error(ctx->dw, error, FALSE, G_STRFUNC);
-		}
+	if (0 == error) {
+		ctx->amount++;
+	} else if (error != EBUSY) {
+		ctx->error = TRUE;
+		dbmw_flush_error(ctx->dw, error, FALSE, G_STRFUNC);
 	}
 }
 
@@ -1967,21 +2094,6 @@ dbmw_sync(dbmw_t *dw, int which)
 
 		map_foreach(dw->values, dbmw_flush_dirty, &ctx);
 
-		DBMW_LOCK(dw);
-
-		if (!ctx.error && !ctx.deleted_only)
-			dw->count_needs_sync = FALSE;
-
-		/*
-		 * We can safely reset the amount of cached entries to 0, regardless
-		 * of whether we only sync'ed deleted entries: that value is rather
-		 * meaningless when ``count_needs_sync'' is TRUE anyway since we will
-		 * come here first, and we'll then reset it to zero.
-		 */
-
-		dw->cached = 0;		/* No more dirty values */
-
-		DBMW_UNLOCK(dw);
 		DBMW_READ_UNLOCK(dw);
 
 		amount += ctx.amount;
@@ -2291,7 +2403,7 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length)
 	tmp.dirty = TRUE;
 	tmp.absent = FALSE;
 
-	error = dbmw_write_back(dw, key, &tmp);
+	error = dbmw_write_back(dw, key, &tmp, DBMW_WB_IMMEDIATE);
 
 	if G_UNLIKELY(error != 0)
 		dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
@@ -2431,10 +2543,6 @@ dbmw_write_internal(dbmw_t *dw,
 			AU64_INC(&dw->w_hits);
 
 		if (entry->absent) {
-			DBMW_LOCK(dw);
-			dw->cached++;			/* Key exists now, in unflushed status */
-			DBMW_UNLOCK(dw);
-
 			/*
 			 * We need an extended cached entry if we are configured for
 			 * thread-safety.  Up to now, we were caching a missing key, hence
@@ -2467,11 +2575,6 @@ dbmw_write_internal(dbmw_t *dw,
 
 		entry = dbmw_allocate_entry(dw, key, NULL);
 		dbmw_fill_entry(dw, entry, value, length, FALSE);
-
-		DBMW_LOCK(dw);
-		dw->count_needs_sync = TRUE;	/* Does not know whether key exists */
-		DBMW_UNLOCK(dw);
-
 	} else {
 		immediate = TRUE;
 	}
@@ -2917,6 +3020,7 @@ fetch:
 		if (pending != NULL) {
 			entry->unloaded = FALSE;
 			entry->absent = TRUE;
+			entry->presence = DBMW_KEY_MISSING;
 		} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
 			entry = dbmw_alloc_cached(dw->mt != NULL);
 			entry->absent = TRUE;
@@ -3359,30 +3463,8 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 		if (entry->dirty)
 			AU64_INC(&dw->w_hits);
 
-		if (!entry->absent) {
-			/*
-			 * Entry was present but is now deleted.
-			 *
-			 * If it was clean, then it was flushed to the database and we now
-			 * know that there is one less entry in the database than there is
-			 * physically present in the map.
-			 *
-			 * If it was dirty, then we do not know whether it exists in the
-			 * database or not, and therefore we cannot adjust the amount
-			 * of cached entries down.
-			 */
-
-			DBMW_LOCK(dw);
-
-			if (entry->dirty)
-				dw->count_needs_sync = TRUE;	/* Deferred delete */
-			else
-				dw->cached--;					/* One less entry in database */
-
-			DBMW_UNLOCK(dw);
-
+		if (!entry->absent)
 			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
-		}
 		hash_list_moveto_tail(dw->keys, key);
 
 		if (flags & DBMW_DELETE_F_UNLOCK)
@@ -3515,6 +3597,9 @@ dbmw_clear_cache(dbmw_t *dw)
 
 	hash_list_clear(dw->keys);
 	map_foreach_remove(dw->values, dbmw_free_cached_kv, dw);
+	dw->cached = 0;
+	dw->unknown = 0;
+	dw->count_gen++;
 
 	DBMW_WRITE_UNLOCK(dw);
 }
@@ -3538,8 +3623,6 @@ dbmw_clear(dbmw_t *dw)
 
 	DBMW_LOCK(dw);
 	dw->ioerr = FALSE;
-	dw->count_needs_sync = FALSE;
-	dw->cached = 0;
 	DBMW_UNLOCK(dw);
 
 	DBMW_WRITE_UNLOCK(dw);
@@ -3833,10 +3916,11 @@ dbmw_remove_unloaded(dbmw_t *dw, struct cached *entry)
 	if (!DBMW_UPGRADE_LOCK_TRY(dw))
 		return FALSE;
 
-	remove = !dbmw_entry_is_user_locked(entry);
+	remove = !dbmw_entry_is_busy(entry);
 	if (remove) {
 		entry->unloaded = FALSE;
 		entry->absent = TRUE;
+		entry->presence = DBMW_KEY_MISSING;
 	}
 
 	DBMW_DOWNGRADE_LOCK(dw);
@@ -3888,38 +3972,22 @@ dbmw_foreach_common(bool removing, void *key, dbmap_datum_t *d, void *arg)
 			/* Continue: entry is locked, but we own the lock! */
 		}
 
+		entry->traversed = TRUE;
+
 		/*
-		 * Key / value pair is present in the cache.
-		 *
-		 * This affects us in two ways:
-		 *
-		 *   - We may already know that the key was deleted, in which case
-		 *     that entry is just skipped: no further access is possible
-		 *     through DBMW until that key is recreated.  We still return
-		 *     TRUE to make sure the lower layers will delete the entry
-		 *     physically, since deletion has not been flushed yet (that's
-		 *     the reason we're still iterating on it).
-		 *
-		 *   - Should the cached key need to be deleted (as determined by
-		 *     the user callback, we make sure we delete the entry in the
-		 *     cache upon callback return).
-		 *
-		 * Because we sync the cache (the dirty deleted items only), we should
-		 * normally never iterate on a deleted entry, coming from the
-		 * underlying database, hence we loudly complain!
+		 * A failed or skipped deletion still contributes to the count.
+		 * Leave it for write-back, which will retire that contribution.
 		 */
 
-		entry->traversed = TRUE;	/* Signal we iterated on cached value */
-
 		if (entry->absent) {
-			s_carp("%s(): DBMW \"%s\" iterating over a %s absent key in cache!",
-				G_STRFUNC, dw->name, entry->dirty ? "dirty" : "clean");
-			status = TRUE;		/* Key was already deleted, info cached */
+			status = FALSE;
 			goto unlock;
 		}
 
 		status = dbmw_foreach_cached(removing, key, d, ctx, entry);
-		if (status && entry->unloaded)
+		if (status && dbmw_entry_is_busy(entry))
+			status = FALSE;
+		else if (status && entry->unloaded)
 			status = dbmw_remove_unloaded(dw, entry);
 		else if (status)
 			entry->removable = TRUE;	/* Discard it after traversal */
@@ -4223,9 +4291,8 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	 * Continue traversal with all the cached entries that were not traversed
 	 * already because they do not exist in the underlying map.
 	 *
-	 * We count these and remember how many there are so that we can determine
-	 * the correct overall item count after an iteration without having to
-	 * flush all the dirty values!
+	 * The traversal statistics exclude skipped entries.  They cannot
+	 * replace the per-entry adjustments maintained for dbmw_count().
 	 */
 
 	fctx.removing = removing;
@@ -4247,8 +4314,6 @@ dbmw_iterate(struct foreach_ctx *ctx,
 		map_foreach_remove(dw->values, cache_free_removable, dw);
 
 	DBMW_LOCK(dw);
-	dw->cached = fctx.cached;
-	dw->count_needs_sync = FALSE;	/* We just counted items the slow way! */
 	dw->iterating = FALSE;			/* We're done iterating strictly */
 	DBMW_UNLOCK(dw);
 
