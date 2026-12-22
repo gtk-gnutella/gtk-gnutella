@@ -1420,6 +1420,8 @@ guess_record_g2(const gnet_host_t *h)
 	} else if (!(qk->flags & GUESS_F_G2)) {
 		qk->flags |= GUESS_F_G2;
 		dbmw_write_unlock(db_qkdata, h, PTRLEN(qk));
+	} else {
+		dbmw_key_unlock(db_qkdata, h);
 	}
 }
 
