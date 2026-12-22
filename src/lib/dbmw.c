@@ -150,9 +150,10 @@
  * type of iteration, the processing callback will need to update the DBMW
  * cache and therefore grab the DBMW write lock.
  *
- * It is therefore imperative that DBMW never calls the DBMAP (which would
- * call SDBM) with a read or write lock held.  This implies that there will
- * be situations where we have to issue spurious SDBM operations:
+ * A DBMAP call made with a cache lock held can therefore deadlock against
+ * an iterator.  dbmw_copy() excludes such iterators before calling DBMAP
+ * with the caches locked.  Lookups release the cache lock before calling
+ * DBMAP, which can result in spurious SDBM operations.
  *
  * On a read request for instance, we check the DBMW cache. If the key is not
  * present, we have to release the cache read lock, and lookup the DBMAP.
@@ -236,6 +237,7 @@ struct dbmw_returns {
 struct dbmw_threaded {
 	enum dbmw_threaded_magic magic;
 	int refcnt;					/**< Reference count */
+	int map_active;				/**< Operations spanning a cache unlock */
 	pmsg_t *mb;					/**< Message block used for CRC32 computation */
 	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
 	mutex_t lock;				/**< DBMW object lock */
@@ -453,6 +455,38 @@ DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
 		assert_rwlock_is_owned(&(d)->mt->cache_lock);	\
 	}													\
 } G_STMT_END
+
+/*
+ * A cache write lock alone cannot exclude an iterator in DBMAP or a
+ * lookup about to publish a result fetched before a copy.  Register
+ * these operations under the cache lock before dropping it.  A copy
+ * checks the counter under the write lock and never waits for it to
+ * reach zero, since completion may itself require the cache lock.
+ */
+static inline void
+dbmw_map_enter(const dbmw_t *dw)
+{
+	if (dw->mt != NULL) {
+		g_assert(rwlock_is_used(&dw->mt->cache_lock));
+		atomic_int_inc(&dw->mt->map_active);
+	}
+}
+
+static inline void
+dbmw_map_leave(const dbmw_t *dw)
+{
+	if (dw->mt != NULL)
+		atomic_int_dec(&dw->mt->map_active);
+}
+
+/* For operations starting without the cache lock. */
+static inline void
+dbmw_map_begin(const dbmw_t *dw)
+{
+	DBMW_READ_LOCK(dw);
+	dbmw_map_enter(dw);
+	DBMW_READ_UNLOCK(dw);
+}
 
 /* Presence in DBMAP, independent of the logical state in the cache. */
 enum dbmw_presence {
@@ -770,6 +804,7 @@ dbmw_count(dbmw_t *dw)
 			g_assert(ctx.n == dw->unknown);
 		}
 		DBMW_UNLOCK(dw);
+		dbmw_map_enter(dw);
 		DBMW_READ_UNLOCK(dw);
 
 		for (i = 0; i < ctx.n; i++) {
@@ -784,6 +819,7 @@ dbmw_count(dbmw_t *dw)
 
 		/* If the upgrade fails, use the result just for this call. */
 		DBMW_READ_LOCK(dw);
+		dbmw_map_leave(dw);
 		publish = ctx.n != 0 && !error && DBMW_UPGRADE_LOCK_TRY(dw);
 		DBMW_LOCK(dw);
 		retry = gen != dw->count_gen;
@@ -2951,10 +2987,11 @@ found:
 				CACHED_UNLOCK(ct);
 			}
 
+			result = entry->data;
 			DBMW_RW_UNLOCK(dw, wlock);
 			AU64_INC(&dw->r_hits);		/* It was a hit! */
 
-			return entry->data;
+			return result;
 		}
 
 	read_private:
@@ -3021,20 +3058,21 @@ found:
 			value = dbmw_thread_value(dw, &dval, lenptr);
 			DBMW_UNLOCK(dw);
 
-			DBMW_READ_UNLOCK(dw);
-			AU64_INC(&dw->r_hits);		/* It was a hit (no I/O done) */
-
 			if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING)) {
 				dbg_ds_log(dw->dbg, dw, "%s: reusing cached for %s key=%s",
 					G_STRFUNC, entry->dirty ? "dirty" : "clean",
 					dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 			}
 
+			DBMW_READ_UNLOCK(dw);
+			AU64_INC(&dw->r_hits);		/* It was a hit (no I/O done) */
+
 			return value;
 		}
 	}
 
 fetch:
+	dbmw_map_enter(dw);
 	DBMW_READ_UNLOCK(dw);
 
 	/*
@@ -3057,6 +3095,7 @@ fetch:
 	 */
 
 	DBMW_WRITE_LOCK(dw);
+	dbmw_map_leave(dw);
 
 	wlock = TRUE;
 	entry = map_lookup(dw->values, key);
@@ -3362,6 +3401,7 @@ found:
 	 * for cache presence.
 	 */
 
+	dbmw_map_enter(dw);
 	DBMW_READ_UNLOCK(dw);
 
 	dw->ioerr = FALSE;
@@ -3372,10 +3412,12 @@ found:
 		dw->error = errno;
 		s_warning("DBMW \"%s\" I/O error whilst checking key existence: %s",
 			dw->name, dbmap_strerror(dw->dm));
+		dbmw_map_leave(dw);
 		return FALSE;
 	}
 
 	DBMW_WRITE_LOCK(dw);
+	dbmw_map_leave(dw);
 
 	wlock = TRUE;
 	entry = map_lookup(dw->values, key);
@@ -3683,10 +3725,14 @@ dbmw_clear(dbmw_t *dw)
 {
 	dbmw_check(dw);
 
-	if (!dbmap_clear(dw->dm))
+	dbmw_map_begin(dw);
+	if (!dbmap_clear(dw->dm)) {
+		dbmw_map_leave(dw);
 		return FALSE;
+	}
 
 	DBMW_WRITE_LOCK(dw);
+	dbmw_map_leave(dw);
 
 	dbmw_clear_cache(dw);
 
@@ -4300,6 +4346,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 		dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
 	}
 
+	dbmw_map_begin(dw);
 	dbmw_sync(dw, sync_flags);
 
 	/*
@@ -4396,6 +4443,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	/* FALL THROUGH */
 
 finished:
+	dbmw_map_leave(dw);
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		if (removing) {
 			dbg_ds_log(dw->dbg, dw, "%s: done %s iteration with %s(%p): "
@@ -4510,10 +4558,16 @@ dbmw_loose_foreach_remove(dbmw_t *dw, bool all, dbmw_cbr_t cbr, void *arg)
 pslist_t *
 dbmw_all_keys(dbmw_t *dw)
 {
+	pslist_t *keys;
+
 	dbmw_check(dw);
 
+	dbmw_map_begin(dw);
 	dbmw_sync(dw, DBMW_SYNC_CACHE);
-	return dbmap_all_keys(dw->dm);
+	keys = dbmap_all_keys(dw->dm);
+	dbmw_map_leave(dw);
+
+	return keys;
 }
 
 /**
@@ -4559,12 +4613,15 @@ dbmw_flush_for_export(dbmw_t *dw)
 bool
 dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 {
+	bool ok;
+
 	dbmw_check(dw);
 
-	if (!dbmw_flush_for_export(dw))
-		return FALSE;
+	dbmw_map_begin(dw);
+	ok = dbmw_flush_for_export(dw) && dbmap_store(dw->dm, base, inplace);
+	dbmw_map_leave(dw);
 
-	return dbmap_store(dw->dm, base, inplace);
+	return ok;
 }
 
 /**
@@ -4575,10 +4632,10 @@ dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 static bool
 dbmw_prepare_copy_target(dbmw_t *dw)
 {
+	dbmw_assert_is_locked(dw);
+
 	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
 		return FALSE;
-
-	DBMW_WRITE_LOCK(dw);
 
 	if (0 != dw->ndirty)
 		goto busy;
@@ -4597,40 +4654,84 @@ dbmw_prepare_copy_target(dbmw_t *dw)
 	}
 
 	dbmw_clear_cache(dw);
-	DBMW_WRITE_UNLOCK(dw);
 	return TRUE;
 
 busy:
-	DBMW_WRITE_UNLOCK(dw);
 	errno = EBUSY;
 	return FALSE;
+}
+
+/*
+ * Borrow a write lock already owned by the caller.  Another thread may
+ * be copying in the opposite direction, so never block here.  The caller
+ * must release any lock we acquired, even on failure.
+ */
+static bool
+dbmw_copy_lock(dbmw_t *dw, bool *acquired)
+{
+	*acquired = FALSE;
+	if (NULL == dw->mt)
+		return TRUE;
+
+	if (!DBMW_IS_WRITE_LOCKED(dw)) {
+		if (!rwlock_wlock_try(&dw->mt->cache_lock))
+			return FALSE;
+		*acquired = TRUE;
+	}
+
+	return 0 == atomic_int_get(&dw->mt->map_active);
 }
 
 /**
  * Copy all the data from one DBMW map to another, replacing values if the
  * destination is not empty and already holds some data.
  *
- * Callers must exclude concurrent updates to the source and concurrent
- * access to the destination throughout the copy.  The DBMAP operation
- * runs without holding either cache lock.
+ * Hold each thread-safe cache exclusively through the DBMAP copy.
+ * Copying a DBMW object to itself is a no-op.
+ * On contention return FALSE with EBUSY.  Release any caller-held locks
+ * before retrying.  Direct access to the underlying maps is outside this
+ * protocol.
  *
  * @return TRUE on success.
  */
 bool
 dbmw_copy(dbmw_t *from, dbmw_t *to)
 {
+	bool locked_from = FALSE, locked_to = FALSE, ok = FALSE;
+	const dbmw_t *busy = NULL;
+	int error;
+
 	dbmw_check(from);
 	dbmw_check(to);
 
-	if (!dbmw_flush_for_export(from) || !dbmw_prepare_copy_target(to))
-		return FALSE;
+	if (from == to)
+		return TRUE;
 
-	/*
-	 * Since ``from'' was sync'ed and the cache from ``to'' was cleared,
-	 * we can ignore caches and handle the copy at the dbmap level.
-	 */
+	if (!dbmw_copy_lock(from, &locked_from)) {
+		busy = from;
+	} else if (!dbmw_copy_lock(to, &locked_to)) {
+		busy = to;
+	} else if (dbmw_flush_for_export(from) && dbmw_prepare_copy_target(to)) {
+		ok = dbmap_copy(from->dm, to->dm);
+	}
 
-	return dbmap_copy(from->dm, to->dm);
+	error = errno;
+	if (locked_to)
+		DBMW_WRITE_UNLOCK(to);
+	if (locked_from)
+		DBMW_WRITE_UNLOCK(from);
+
+	if (busy != NULL) {
+		s_warning("%s(): %s DBMW \"%s\" busy copying \"%s\" to \"%s\" in %s",
+			G_STRFUNC, busy == from ? "source" : "destination", busy->name,
+			from->name, to->name, thread_name());
+		error = EBUSY;
+	}
+
+	if (!ok)
+		errno = error;
+
+	return ok;
 }
 
 /**
