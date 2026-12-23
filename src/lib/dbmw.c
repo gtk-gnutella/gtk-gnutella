@@ -1370,16 +1370,19 @@ enum dbmw_writeback {
 /**
  * Write back cached value to disk.
  *
+ * If ioerr is supplied, record the underlying I/O error there.  Keep
+ * the EIO return code distinct from EBUSY even when DBMAP reports EBUSY.
+ *
  * @return 0 on success, an error code otherwise: EIO on I/O error, EBUSY if
  * the entry was skipped, ERANGE on serialization error,
  * EFAULT on other errors from the DBMAP layer, ESTALE for corrupted data.
  */
 static int
 dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
-	enum dbmw_writeback mode)
+	enum dbmw_writeback mode, int *ioerr)
 {
 	dbmap_datum_t dval;
-	int status = 0;
+	int error, status = 0;
 	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(value);
 	bool ok;
 
@@ -1468,8 +1471,10 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	}
 
 	dw->ioerr = FALSE;
+	errno = 0;
 	ok = value->absent ?
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
+	error = errno;
 
 	if (ok) {
 		/* Retire this adjustment only after the DBMAP operation succeeds. */
@@ -1479,7 +1484,9 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 		value->dirty = FALSE;
 	} else if (dbmap_has_ioerr(dw->dm)) {
 		dw->ioerr = TRUE;
-		dw->error = errno;
+		dw->error = error ? error : EIO;
+		if (ioerr != NULL)
+			*ioerr = dw->error;
 		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
 			dbmap_strerror(dw->dm));
@@ -1632,7 +1639,7 @@ dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 	}
 
 	if (old->dirty && flush) {
-		int error = dbmw_write_back(dw, key, old, DBMW_WB_CACHED);
+		int error = dbmw_write_back(dw, key, old, DBMW_WB_CACHED, NULL);
 
 		if G_UNLIKELY(error != 0)
 			dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
@@ -2098,7 +2105,8 @@ cache_free_removable(void *key, void *value, void *data)
 struct flush_context {
 	dbmw_t *dw;
 	ssize_t amount;
-	unsigned error:1;
+	int error;				/**< First failure during this traversal */
+	int ioerr;				/**< First I/O error, if any */
 	unsigned deleted_only:1;
 };
 
@@ -2109,15 +2117,21 @@ static void
 dbmw_flush_dirty(void *key, void *value, void *data)
 {
 	struct flush_context *ctx = data;
-	int error;
+	int error, ioerr = 0;
 
 	error = dbmw_write_back(ctx->dw, key, value,
-		ctx->deleted_only ? DBMW_WB_DELETED : DBMW_WB_CACHED);
+		ctx->deleted_only ? DBMW_WB_DELETED : DBMW_WB_CACHED, &ioerr);
 
 	if (0 == error) {
 		ctx->amount++;
 	} else if (error != EBUSY) {
-		ctx->error = TRUE;
+		if (ioerr) {
+			if (0 == ctx->ioerr)
+				ctx->ioerr = ioerr;
+			error = ioerr;
+		}
+		if (0 == ctx->error)
+			ctx->error = error;
 		dbmw_flush_error(ctx->dw, error, FALSE, G_STRFUNC);
 	}
 }
@@ -2137,15 +2151,19 @@ dbmw_flush_dirty(void *key, void *value, void *data)
  * If DBMW_DELETED_ONLY is specified along with DBMW_SYNC_CACHE, only the
  * dirty values that are marked as pending deletion are flushed.
  *
- * @return amount of value flushes plus amount of sdbm page flushes, -1 if
- * an error occurred.
+ * Busy entries are skipped.  After a failure we still try the remaining
+ * entries and the requested map sync.
+ *
+ * @return number of values and pages flushed, or -1 with errno set to
+ * the first error encountered.  The first I/O error is also recorded
+ * in the DBMW object.
  */
 ssize_t
 dbmw_sync(dbmw_t *dw, int which)
 {
 	ssize_t amount = 0;
 	size_t pages = 0, values = 0;
-	bool error = FALSE;
+	int error = 0, ioerr = 0;
 
 	dbmw_check(dw);
 
@@ -2153,7 +2171,7 @@ dbmw_sync(dbmw_t *dw, int which)
 		struct flush_context ctx;
 
 		ctx.dw = dw;
-		ctx.error = FALSE;
+		ctx.error = ctx.ioerr = 0;
 		ctx.deleted_only = booleanize(which & DBMW_DELETED_ONLY);
 		ctx.amount = 0;
 
@@ -2177,6 +2195,7 @@ dbmw_sync(dbmw_t *dw, int which)
 		amount += ctx.amount;
 		values = ctx.amount;
 		error = ctx.error;
+		ioerr = ctx.ioerr;
 	}
 	if (which & DBMW_SYNC_MAP) {
 		ssize_t ret;
@@ -2184,9 +2203,13 @@ dbmw_sync(dbmw_t *dw, int which)
 		if (dbg_ds_debugging(dw->dbg, 6, DBG_DSF_CACHING))
 			dbg_ds_log(dw->dbg, dw, "%s: syncing map", G_STRFUNC);
 
+		errno = 0;
 		ret = dbmap_sync(dw->dm);
 		if (-1 == ret) {
-			error = TRUE;
+			if (0 == ioerr)
+				ioerr = errno ? errno : EIO;
+			if (0 == error)
+				error = ioerr;
 		} else {
 			amount += ret;
 			pages = ret;
@@ -2199,7 +2222,18 @@ dbmw_sync(dbmw_t *dw, int which)
 			PLURAL(values), PLURAL(pages));
 	}
 
-	return error ? -1 : amount;
+	/* A later successful write may have cleared an earlier I/O error. */
+	DBMW_LOCK(dw);
+	dw->ioerr = 0 != ioerr;
+	if (ioerr)
+		dw->error = ioerr;
+	DBMW_UNLOCK(dw);
+
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	return amount;
 }
 
 /**
@@ -2297,9 +2331,10 @@ dbmw_rebuild(dbmw_t *dw)
 	 */
 
 	if (dbmw_exclusive_try(dw, &acquired)) {
-		/* dbmw_sync() can report failure without setting errno. */
-		errno = 0;
-		ok = dbmw_flush_cache_checked(dw) && dbmap_rebuild(dw->dm);
+		if (dbmw_flush_cache_checked(dw)) {
+			errno = 0;
+			ok = dbmap_rebuild(dw->dm);
+		}
 		if (!ok)
 			error = errno ? errno : EIO;
 	}
@@ -2567,7 +2602,7 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
 	tmp.dirty = TRUE;
 	tmp.absent = FALSE;
 
-	error = dbmw_write_back(dw, key, &tmp, DBMW_WB_IMMEDIATE);
+	error = dbmw_write_back(dw, key, &tmp, DBMW_WB_IMMEDIATE, NULL);
 
 	if G_UNLIKELY(error != 0) {
 		if (entry != NULL) {
