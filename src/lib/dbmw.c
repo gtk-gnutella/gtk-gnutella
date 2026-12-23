@@ -151,9 +151,9 @@
  * cache and therefore grab the DBMW write lock.
  *
  * A DBMAP call made with a cache lock held can therefore deadlock against
- * an iterator.  dbmw_copy() and dbmw_clear() exclude these iterators
- * before calling DBMAP with the caches locked.  Lookups release the cache
- * lock before calling DBMAP, which can result in spurious SDBM operations.
+ * an iterator.  dbmw_copy(), dbmw_clear() and dbmw_rebuild() exclude such
+ * iterators before calling DBMAP with the caches locked.  Lookups release
+ * the cache lock first, which can result in spurious SDBM operations.
  *
  * On a read request for instance, we check the DBMW cache. If the key is not
  * present, we have to release the cache read lock, and lookup the DBMAP.
@@ -2192,30 +2192,77 @@ dbmw_shrink(dbmw_t *dw)
 	return dbmap_shrink(dw->dm);
 }
 
+/*
+ * Borrow a write lock already owned by the caller.  Another thread may
+ * be copying in the opposite direction, so never block here.  The caller
+ * must release any lock we acquired, even on failure.
+ */
+static bool
+dbmw_exclusive_try(dbmw_t *dw, bool *acquired)
+{
+	*acquired = FALSE;
+	if (NULL == dw->mt)
+		return TRUE;
+
+	if (!DBMW_IS_WRITE_LOCKED(dw)) {
+		if (!rwlock_wlock_try(&dw->mt->cache_lock))
+			return FALSE;
+		*acquired = TRUE;
+	}
+
+	return 0 == atomic_int_get(&dw->mt->map_active);
+}
+
 /**
- * Attempt to rebuild the DB on disk.
+ * Flush pending updates before working directly on the underlying map.
+ * A successful sync can still have skipped busy dirty entries.
+ */
+static bool
+dbmw_flush_cache_checked(dbmw_t *dw)
+{
+	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
+		return FALSE;
+
+	if (0 != dbmw_dirty_count(dw)) {
+		errno = EBUSY;
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/**
+ * Rebuild the database on disk after flushing all pending updates.
  *
- * @return TRUE if successful.
+ * @return TRUE on success, FALSE on failure.  EBUSY indicates contention
+ * or a dirty entry that could not be flushed because it was busy.
  */
 bool
 dbmw_rebuild(dbmw_t *dw)
 {
-	bool ok;
+	bool acquired, ok = FALSE;
+	int error = EBUSY;
 
 	dbmw_check(dw);
 
 	/*
-	 * We're going to work at the SDBM level, so we need to flush the cache
-	 * to make sure SDBM knows the latest database state: cached data pending
-	 * writing need to be flushed, including deleted data.
+	 * Keep the cache write-locked through the rebuild.  An iterator
+	 * already inside DBMAP may need this lock to finish its callback,
+	 * so refuse to start while such an operation is in progress.
 	 */
 
-	DBMW_WRITE_LOCK(dw);
+	if (dbmw_exclusive_try(dw, &acquired)) {
+		/* dbmw_sync() can report failure without setting errno. */
+		errno = 0;
+		ok = dbmw_flush_cache_checked(dw) && dbmap_rebuild(dw->dm);
+		if (!ok)
+			error = errno ? errno : EIO;
+	}
 
-	dbmw_sync(dw, DBMW_SYNC_CACHE);
-	ok = dbmap_rebuild(dw->dm);
-
-	DBMW_WRITE_UNLOCK(dw);
+	if (acquired)
+		DBMW_WRITE_UNLOCK(dw);
+	if (!ok)
+		errno = error;
 
 	return ok;
 }
@@ -3715,27 +3762,6 @@ dbmw_clear_cache(dbmw_t *dw)
 	DBMW_WRITE_UNLOCK(dw);
 }
 
-/*
- * Borrow a write lock already owned by the caller.  Another thread may
- * be copying in the opposite direction, so never block here.  The caller
- * must release any lock we acquired, even on failure.
- */
-static bool
-dbmw_exclusive_try(dbmw_t *dw, bool *acquired)
-{
-	*acquired = FALSE;
-	if (NULL == dw->mt)
-		return TRUE;
-
-	if (!DBMW_IS_WRITE_LOCKED(dw)) {
-		if (!rwlock_wlock_try(&dw->mt->cache_lock))
-			return FALSE;
-		*acquired = TRUE;
-	}
-
-	return 0 == atomic_int_get(&dw->mt->map_active);
-}
-
 /**
  * Is any cached entry held or awaited?  The caller keeps the cache
  * write-locked from this check through invalidation.
@@ -4638,24 +4664,6 @@ dbmw_free_all_keys(const dbmw_t *dw, pslist_t *keys)
 }
 
 /**
- * An export reads DBMAP directly.  A successful sync can still have
- * skipped dirty entries whose user locks were busy.
- */
-static bool
-dbmw_flush_for_export(dbmw_t *dw)
-{
-	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
-		return FALSE;
-
-	if (0 != dbmw_dirty_count(dw)) {
-		errno = EBUSY;
-		return FALSE;
-	}
-
-	return TRUE;
-}
-
-/**
  * Store DBMW map to disk in an SDBM database, at the specified base.
  * Two files are created (using suffixes .pag and .dir).
  * Callers requiring a consistent snapshot must exclude concurrent updates.
@@ -4674,7 +4682,7 @@ dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 	dbmw_check(dw);
 
 	dbmw_map_begin(dw);
-	ok = dbmw_flush_for_export(dw) && dbmap_store(dw->dm, base, inplace);
+	ok = dbmw_flush_cache_checked(dw) && dbmap_store(dw->dm, base, inplace);
 	dbmw_map_leave(dw);
 
 	return ok;
@@ -4731,7 +4739,7 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 		busy = from;
 	} else if (!dbmw_exclusive_try(to, &locked_to)) {
 		busy = to;
-	} else if (dbmw_flush_for_export(from) && dbmw_prepare_copy_target(to)) {
+	} else if (dbmw_flush_cache_checked(from) && dbmw_prepare_copy_target(to)) {
 		ok = dbmap_copy(from->dm, to->dm);
 	}
 
