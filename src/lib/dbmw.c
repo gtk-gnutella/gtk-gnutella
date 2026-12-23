@@ -153,8 +153,9 @@
  * A DBMAP call made with a cache lock held can therefore deadlock against
  * an iterator.  dbmw_copy(), dbmw_clear(), dbmw_rebuild() and dbmw_all_keys()
  * exclude such iterators before calling DBMAP with the caches locked.
- * Lookups release the cache lock first, which can result in spurious SDBM
- * operations.
+ * A snapshot (all keys or the source of a copy) shares the cache read
+ * lock with other readers, including concurrent flushes.  Lookups release
+ * the cache lock first, which can result in spurious SDBM operations.
  *
  * On a read request for instance, we check the DBMW cache. If the key is not
  * present, we have to release the cache read lock, and lookup the DBMAP.
@@ -238,7 +239,8 @@ struct dbmw_returns {
 struct dbmw_threaded {
 	enum dbmw_threaded_magic magic;
 	int refcnt;					/**< Reference count */
-	int map_active;				/**< Operations spanning a cache unlock */
+	int map_active;				/**< Lookups and counts outside the cache lock */
+	int traversals;				/**< Iterations and stores outside the cache lock */
 	pmsg_t *mb;					/**< Message block used for CRC32 computation */
 	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
 	mutex_t lock;				/**< DBMW object lock */
@@ -458,11 +460,10 @@ DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
 } G_STMT_END
 
 /*
- * A cache write lock alone cannot exclude an iterator in DBMAP or a
- * lookup about to publish a result fetched before a copy or clear.
- * Register these operations under the cache lock before dropping it.
- * Check the counter under the write lock without waiting for it to reach
- * zero, since completion may itself require the cache lock.
+ * A lookup may still be about to publish a result fetched before a copy
+ * or clear.  Register readers before dropping the cache lock.  Exclusive
+ * operations check the counter without waiting for it to reach zero,
+ * since completion may itself require the cache lock.
  */
 static inline void
 dbmw_map_enter(const dbmw_t *dw)
@@ -480,13 +481,27 @@ dbmw_map_leave(const dbmw_t *dw)
 		atomic_int_dec(&dw->mt->map_active);
 }
 
-/* For operations starting without the cache lock. */
+/*
+ * An iterator may call back into DBMW or remove keys directly in DBMAP.
+ * Register traversals (including stores) under a brief write lock so
+ * none can start once a snapshot holds the read lock.  Drop the lock
+ * before entering DBMAP.  Traversals can still overlap one another.
+ */
 static inline void
-dbmw_map_begin(const dbmw_t *dw)
+dbmw_traversal_begin(const dbmw_t *dw)
 {
-	DBMW_READ_LOCK(dw);
-	dbmw_map_enter(dw);
-	DBMW_READ_UNLOCK(dw);
+	if (dw->mt != NULL) {
+		DBMW_WRITE_LOCK(dw);
+		atomic_int_inc(&dw->mt->traversals);
+		DBMW_WRITE_UNLOCK(dw);
+	}
+}
+
+static inline void
+dbmw_traversal_end(const dbmw_t *dw)
+{
+	if (dw->mt != NULL)
+		atomic_int_dec(&dw->mt->traversals);
 }
 
 /* Presence in DBMAP, independent of the logical state in the cache. */
@@ -2211,7 +2226,29 @@ dbmw_exclusive_try(dbmw_t *dw, bool *acquired)
 		*acquired = TRUE;
 	}
 
-	return 0 == atomic_int_get(&dw->mt->map_active);
+	return 0 == atomic_int_get(&dw->mt->map_active) &&
+		0 == atomic_int_get(&dw->mt->traversals);
+}
+
+/*
+ * A snapshot allows lookups and other snapshots.  As with
+ * dbmw_exclusive_try(), never wait for the other end of a copy and
+ * release any acquired lock even if a traversal is already in progress.
+ */
+static bool
+dbmw_snapshot_try(dbmw_t *dw, bool *acquired)
+{
+	*acquired = FALSE;
+	if (NULL == dw->mt)
+		return TRUE;
+
+	if (!DBMW_IS_WRITE_LOCKED(dw)) {
+		if (!rwlock_rlock_try(&dw->mt->cache_lock))
+			return FALSE;
+		*acquired = TRUE;
+	}
+
+	return 0 == atomic_int_get(&dw->mt->traversals);
 }
 
 /**
@@ -4429,7 +4466,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 		dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
 	}
 
-	dbmw_map_begin(dw);
+	dbmw_traversal_begin(dw);
 	dbmw_sync(dw, sync_flags);
 
 	/*
@@ -4526,7 +4563,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	/* FALL THROUGH */
 
 finished:
-	dbmw_map_leave(dw);
+	dbmw_traversal_end(dw);
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		if (removing) {
 			dbg_ds_log(dw->dbg, dw, "%s: done %s iteration with %s(%p): "
@@ -4639,8 +4676,8 @@ dbmw_loose_foreach_remove(dbmw_t *dw, bool all, dbmw_cbr_t cbr, void *arg)
  * To free the returned keys, use the dbmw_free_all_keys() helper.
  *
  * @return the key list, or NULL with errno set to zero for an empty
- * database.  On failure return NULL with errno set.  EBUSY means the
- * cache was in use or a dirty entry could not be flushed whilst busy.
+ * database.  On failure return NULL with errno set.  EBUSY indicates
+ * lock contention, an active traversal or a busy dirty entry.
  */
 pslist_t *
 dbmw_all_keys(dbmw_t *dw)
@@ -4653,10 +4690,11 @@ dbmw_all_keys(dbmw_t *dw)
 
 	/*
 	 * DBMAP alone cannot see pending insertions or deletions.  Keep the
-	 * cache write-locked from the flush through the key traversal.
+	 * cache read-locked from the flush through the key traversal so
+	 * no new updates can be made in between.
 	 */
 
-	if (!dbmw_exclusive_try(dw, &acquired))
+	if (!dbmw_snapshot_try(dw, &acquired))
 		goto done;
 
 	errno = 0;
@@ -4682,7 +4720,7 @@ dbmw_all_keys(dbmw_t *dw)
 
 done:
 	if (acquired)
-		DBMW_WRITE_UNLOCK(dw);
+		DBMW_READ_UNLOCK(dw);
 
 	if (error) {
 		s_warning_once_per(LOG_PERIOD_SECOND,
@@ -4722,9 +4760,9 @@ dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 
 	dbmw_check(dw);
 
-	dbmw_map_begin(dw);
+	dbmw_traversal_begin(dw);
 	ok = dbmw_flush_cache_checked(dw) && dbmap_store(dw->dm, base, inplace);
-	dbmw_map_leave(dw);
+	dbmw_traversal_end(dw);
 
 	return ok;
 }
@@ -4755,7 +4793,8 @@ dbmw_prepare_copy_target(dbmw_t *dw)
  * Copy all the data from one DBMW map to another, replacing values if the
  * destination is not empty and already holds some data.
  *
- * Hold each thread-safe cache exclusively through the DBMAP copy.
+ * Read-lock the source and write-lock the destination through the
+ * DBMAP copy, for each cache that was marked thread-safe.
  * Copying a DBMW object to itself is a no-op.
  * On contention return FALSE with EBUSY.  Release any caller-held locks
  * before retrying.  Direct access to the underlying maps is outside this
@@ -4776,7 +4815,7 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 	if (from == to)
 		return TRUE;
 
-	if (!dbmw_exclusive_try(from, &locked_from)) {
+	if (!dbmw_snapshot_try(from, &locked_from)) {
 		busy = from;
 	} else if (!dbmw_exclusive_try(to, &locked_to)) {
 		busy = to;
@@ -4788,7 +4827,7 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 	if (locked_to)
 		DBMW_WRITE_UNLOCK(to);
 	if (locked_from)
-		DBMW_WRITE_UNLOCK(from);
+		DBMW_READ_UNLOCK(from);
 
 	if (busy != NULL) {
 		s_warning("%s(): %s DBMW \"%s\" busy copying \"%s\" to \"%s\" in %s",
