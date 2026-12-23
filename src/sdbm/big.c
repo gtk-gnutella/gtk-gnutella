@@ -411,14 +411,14 @@ flush_bitbuf(DBM *db)
 		return TRUE;
 	}
 
+	if (w >= 0)
+		errno = EIO;		/* On partial write() */
+	ioerr(db, TRUE);
+
 	s_critical("sdbm: \"%s\": cannot flush bitmap #%ld: %s",
 		sdbm_name(db), dbg->bitbno / BIG_BITCOUNT,
 		-1 == w ? english_strerror(errno) : "Partial write");
-
-	if (w >= 0)
-		errno = EIO;		/* On partial write() */
-
-	ioerr(db, TRUE);
+	errno = db->io_error;
 	return FALSE;
 }
 
@@ -446,9 +446,10 @@ fetch_bitbuf(DBM *db, long num)
 		if (got < 0 || (got != 0 && got != BIG_BLKSIZE)) {
 			if (got >= 0)
 				errno = EIO;		/* On partial read, report I/O error */
+			ioerr(db, FALSE);
 			s_critical("sdbm: \"%s\": could not read bitmap block #%ld: %m",
 				sdbm_name(db), num);
-			ioerr(db, FALSE);
+			errno = db->io_error;
 			return FALSE;
 		}
 
@@ -864,11 +865,11 @@ big_fetch(DBM *db, const void *bvec, size_t len, buf_t *buf)
 		if ((ssize_t) toread != compat_pread(dbg->fd, q, toread, OFF_DAT(bno))) {
 			if (0 == errno)
 				errno = EIO;
+			ioerr(db, FALSE);
 			s_critical("sdbm: \"%s\": "
 				"could not read %zu bytes starting at data block #%u: %m",
 				sdbm_name(db), toread, bno);
-
-			ioerr(db, FALSE);
+			errno = db->io_error;
 			return -1;
 		}
 
@@ -1167,11 +1168,11 @@ big_store(DBM *db, const void *bvec, const void *data, size_t len)
 		if ((ssize_t) towrite != compat_pwrite(dbg->fd, q, towrite, OFF_DAT(bno))) {
 			if (0 == errno)
 				errno = EIO;
+			ioerr(db, TRUE);
 			s_critical("sdbm: \"%s\": "
 				"could not write %zu bytes starting at data block #%u: %m",
 				sdbm_name(db), towrite, bno);
-
-			ioerr(db, TRUE);
+			errno = db->io_error;
 			return -1;
 		}
 

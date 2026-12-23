@@ -1501,10 +1501,11 @@ readpag(DBM *db, char *pag, long num)
 	db->pagread++;
 	got = compat_pread(db->pagf, pag, DBM_PBLKSIZ, OFF_PAG(num));
 	if G_UNLIKELY(got < 0) {
+		ioerr(db, FALSE);
 		s_critical("sdbm: \"%s\": cannot read page #%ld: %m",
 			sdbm_name(db), num);
 		db->pagbno = -1;				/* No cached data */
-		ioerr(db, FALSE);
+		errno = db->io_error;
 		return FALSE;
 	}
 	if G_UNLIKELY(got < DBM_PBLKSIZ) {
@@ -1579,17 +1580,19 @@ flushpag(DBM *db, char *pag, long num)
 	w = compat_pwrite(db->pagf, pag, DBM_PBLKSIZ, OFF_PAG(num));
 
 	if (w < 0 || w != DBM_PBLKSIZ) {
+		if (w >= 0)
+			errno = EIO;
+		else if (db->flags & DBM_RDONLY)
+			errno = EPERM;		/* Instead of EBADF on linux */
+		ioerr(db, TRUE);
 		if (w < 0) {
-			if G_UNLIKELY(db->flags & DBM_RDONLY)
-				errno = EPERM;		/* Instead of EBADF on linux */
 			s_warning("sdbm: \"%s\": cannot flush page #%ld: %m",
 				sdbm_name(db), num);
 		} else {
 			s_critical("sdbm: \"%s\": could only flush %u bytes from page #%ld",
 				sdbm_name(db), (unsigned) w, num);
-			errno = EIO;
 		}
-		ioerr(db, TRUE);
+		errno = db->io_error;
 		db->flush_errors++;
 		return FALSE;
 	}

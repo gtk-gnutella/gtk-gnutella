@@ -1,7 +1,7 @@
 .\" $Id: sdbm.3,v 1.2 90/12/13 13:00:57 oz Exp $
 .TH SDBM 3 "1 March 1990"
 .SH NAME
-sdbm, sdbm_open, sdbm_prep, sdbm_close, sdbm_unlink, sdbm_fetch, sdbm_store, sdbm_replace, sdbm_delete, sdbm_exists, sdbm_firstkey, sdbm_nextkey, sdbm_hash, sdbm_rdonly, sdbm_error, sdbm_clearerr, sdbm_dirfno, sdbm_pagfno, sdbm_datfno, sdbm_fsck \- data base subroutines
+sdbm, sdbm_open, sdbm_prep, sdbm_close, sdbm_unlink, sdbm_fetch, sdbm_store, sdbm_replace, sdbm_delete, sdbm_exists, sdbm_firstkey, sdbm_nextkey, sdbm_hash, sdbm_rdonly, sdbm_error, sdbm_get_ioerr, sdbm_clear_ioerr, sdbm_clearerr, sdbm_dirfno, sdbm_pagfno, sdbm_datfno, sdbm_fsck \- data base subroutines
 .SH SYNOPSIS
 .nf
 .ft B
@@ -60,6 +60,8 @@ int sdbm_rename_files(\s-1DBM\s0 *db,
 .sp
 bool sdbm_rdonly(const \s-1DBM\s0 *db)
 bool sdbm_error(const \s-1DBM\s0 *db)
+int sdbm_get_ioerr(const \s-1DBM\s0 *db)
+void sdbm_clear_ioerr(\s-1DBM\s0 *db)
 bool sdbm_shrink(\s-1DBM\s0 *db)
 bool sdbm_clear(\s-1DBM\s0 *db)
 void sdbm_clearerr(\s-1DBM\s0 *db)
@@ -69,7 +71,7 @@ int sdbm_datfno(\s-1DBM\s0 *db)
 .sp
 bool sdbm_is_storable(size_t key, size_t value)
 .sp
-bool sdbm_thread_safe(\s-1DBM\s0 *db)
+bool sdbm_thread_safe(\s-1DBM\s0 *db, bool on)
 void sdbm_lock(\s-1DBM\s0 *db)
 void sdbm_unlock(\s-1DBM\s0 *db)
 bool sdbm_is_thread_safe(const \s-1DBM\s0 *db)
@@ -106,6 +108,8 @@ size_t sdbm_loose_foreach_remove(\s-1DBM\s0 *db,
 .IX sdbm_hash "" "\fLsdbm_hash\fR \(em string hash for \fLsdbm\fR database"
 .IX sdbm_rdonly "" "\fLsdbm_rdonly\fR \(em return \fLsdbm\fR database read-only mode"
 .IX sdbm_error "" "\fLsdbm_error\fR \(em return \fLsdbm\fR database error condition"
+.IX sdbm_get_ioerr "" "\fLsdbm_get_ioerr\fR \(em get the caller's I/O error code"
+.IX sdbm_clear_ioerr "" "\fLsdbm_clear_ioerr\fR \(em clear the caller's I/O error code"
 .IX sdbm_shrink "" "\fLsdbm_shrink\fR \(em attempt to shrink files on disk"
 .IX sdbm_clear "" "\fLsdbm_clear\fR \(em erase all data but keep database opened"
 .IX sdbm_clearerr "" "\fLsdbm_clearerr\fR \(em clear \fLsdbm\fR database error condition"
@@ -126,6 +130,8 @@ size_t sdbm_loose_foreach_remove(\s-1DBM\s0 *db,
 .IX "database functions \(em \fLsdbm\fR"  sdbm_deletekey  ""  \fLsdbm_deletekey\fP
 .IX "database functions \(em \fLsdbm\fR"  sdbm_rdonly  ""  \fLsdbm_rdonly\fP
 .IX "database functions \(em \fLsdbm\fR"  sdbm_error  ""  \fLsdbm_error\fP
+.IX "database functions \(em \fLsdbm\fR"  sdbm_get_ioerr  ""  \fLsdbm_get_ioerr\fP
+.IX "database functions \(em \fLsdbm\fR"  sdbm_clear_ioerr  ""  \fLsdbm_clear_ioerr\fP
 .IX "database functions \(em \fLsdbm\fR"  sdbm_shrink  ""  \fLsdbm_shrink\fP
 .IX "database functions \(em \fLsdbm\fR"  sdbm_clear  ""  \fLsdbm_clear\fP
 .IX "database functions \(em \fLsdbm\fR"  sdbm_clearerr  ""  \fLsdbm_clearerr\fP
@@ -348,14 +354,37 @@ The following functions are also defined in the header file:
 returns true if the database has been opened read\-only.
 .IP
 .BR sdbm_error (\|)
-returns true if an I/O error has occurred.  After a write I/O error,
+reports the shared error flags for this database.  After a write I/O error,
 the database is put in read-only mode until
 .BR sdbm_clearerr (\|)
 has been called, to prevent cascading errors.
 .IP
+.BR sdbm_get_ioerr (\|)
+returns the last I/O error code recorded on this handle, or zero if none
+is pending.  On a thread-safe handle, each thread has its own code.
+Successful operations leave it unchanged.  If no specific code was
+available when the error was recorded, the code is
+.BR EIO .
+Only errors that set the database I/O error flag are recorded.
+Always check the operation's return value as well.
+For example, refusing a write because of an earlier write failure
+does not record a new I/O error.
+.IP
+.BR sdbm_clear_ioerr (\|)
+clears only the calling thread's code, or the shared code on a plain handle.
+It leaves the database error flags and any write restriction in place.
+Both this routine and
+.BR sdbm_get_ioerr (\|)
+preserve
+.IR errno .
+.IP
 .BR sdbm_clearerr (\|)
 allows you to clear the error flag if you think you know what the error
 was and insist on ignoring it.
+It also clears the shared code and the calling thread's code.
+Other threads retain their own diagnostics even when
+.BR sdbm_error (\|)
+subsequently returns false.
 .IP
 .BR sdbm_dirfno (\|)
 returns the file descriptor associated with the bitmap file.
@@ -538,6 +567,20 @@ routines which return a
 .B datum
 will make sure that the data returned are thread-private, making the necessary
 copy to allow concurrent updates to the database after the value was returned.
+.LP
+To distinguish an absent key from a newly recorded I/O error, clear
+the caller's code before the lookup.
+.PP
+.nf
+sdbm_clear_ioerr(db);
+value = sdbm_fetch(db, key);
+error = sdbm_get_ioerr(db);
+.fi
+.LP
+A nonzero code can also report a deferred write failure during eviction.
+Another thread cannot overwrite or clear this code.
+Turning thread safety off discards the per-thread codes and exposes the
+shared code.  Turning it back on starts with empty per-thread diagnostics.
 .LP
 For multiple operations that need to be performed consistently over the
 database without interruptions by other threads, one may call

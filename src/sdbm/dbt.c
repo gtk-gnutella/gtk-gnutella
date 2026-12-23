@@ -33,6 +33,8 @@
 #include "common.h"
 
 #include "sdbm.h"
+#include "tune.h"
+#include "private.h"		/* Inject deterministic I/O errors for -M */
 
 #include "lib/log.h"
 #include "lib/progname.h"
@@ -800,6 +802,81 @@ mutation_verify(DBM *db, long count, bool cleared)
 		oops("mutation test: incorrect record count");
 }
 
+static void *
+ioerr_worker(void *arg)
+{
+	DBM *db = arg;
+
+	if (!sdbm_error(db) || 0 != sdbm_get_ioerr(db))
+		oops("inherited another thread's I/O error");
+	sdbm_clearerr(db);
+	sdbm_lock(db);
+	errno = ENOSPC;
+	ioerr(db, TRUE);
+	sdbm_unlock(db);
+	if (ENOSPC != sdbm_get_ioerr(db))
+		oops("lost worker's write error");
+
+	/* Leave the diagnostic in the slot for the next user of this ID. */
+	return NULL;
+}
+
+/*
+ * Exercise the same error path as the page and bitmap code without
+ * changing any files or depending on a particular operating system.
+ */
+static void
+ioerr_test(void)
+{
+	DBM db;
+	char name[] = "I/O error test";
+	int i;
+
+	sdbm_initialize(&db);
+	db.name = name;
+	errno = 0;
+	ioerr(&db, FALSE);
+	if (0 != errno || EIO != sdbm_get_ioerr(&db) || !sdbm_error(&db))
+		oops("missing fallback I/O error");
+	sdbm_clearerr(&db);
+	if (sdbm_get_ioerr(&db) || sdbm_error(&db))
+		oops("plain handle retained an error");
+
+	if (!sdbm_thread_safe(&db, TRUE))
+		oops("cannot enable thread safety for I/O error test");
+	sdbm_clear_ioerr(&db);
+	if (db.errors != NULL)
+		oops("clearing an empty slot allocated an error array");
+	sdbm_lock(&db);
+	errno = EACCES;
+	ioerr(&db, FALSE);
+	if (EACCES != errno)
+		oops("recording an error changed errno");
+	sdbm_unlock(&db);
+
+	for (i = 0; i < 2; i++) {
+		int t = thread_create(ioerr_worker, &db, THREAD_F_PANIC, 0);
+
+		if (-1 == thread_join(t, NULL))
+			oops("cannot join I/O error worker");
+		errno = ERANGE;
+		if (EACCES != sdbm_get_ioerr(&db) || ERANGE != errno)
+			oops("worker changed main thread's diagnostic");
+	}
+
+	errno = ERANGE;
+	sdbm_clear_ioerr(&db);
+	if (ERANGE != errno || sdbm_get_ioerr(&db) || !sdbm_error(&db) ||
+		0 == (db.flags & DBM_IOERR_W))
+		oops("private clear affected shared write restriction");
+	sdbm_clearerr(&db);
+	if (sdbm_error(&db) || 2 != db.read_errors || 2 != db.write_errors)
+		oops("incorrect shared I/O error state");
+	if (!sdbm_thread_safe(&db, FALSE) || db.errors != NULL)
+		oops("thread-private errors were not released");
+	printf("Thread-private I/O error test passed.\n");
+}
+
 static void
 mutation_db(const char *name, long count, long cache, int wflags)
 {
@@ -809,6 +886,7 @@ mutation_db(const char *name, long count, long cache, int wflags)
 
 	if (count < 4 || count > LONG_MAX / 2 || cache < 0 || randomize)
 		oops("-M requires a count >= 4 and deterministic keys (no -R)");
+	ioerr_test();
 	db = sdbm_open(name, flags, 0777);
 	if (NULL == db)
 		oops("cannot create mutation test database");

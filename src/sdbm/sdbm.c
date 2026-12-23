@@ -5,6 +5,12 @@
  * status: public domain.
  *
  * core routines
+ *
+ * I/O errors are sticky.  sdbm_error() reports the database-wide flags.
+ * On a thread-safe handle, sdbm_get_ioerr() reports the last I/O error
+ * recorded by the calling thread.  Use sdbm_clear_ioerr() before an
+ * operation to isolate its diagnostic without lifting a write restriction.
+ * Only sdbm_clearerr() clears the shared flags as well.
  */
 
 #include "common.h"
@@ -490,6 +496,8 @@ sdbm_thread_safe(DBM *db, bool on)
 				G_STRFUNC, sdbm_name(db), db->refcnt);
 		}
 		sdbm_returns_free_null(&db->returned);
+		if (db->errors != NULL)
+			WFREE_ARRAY_NULL(db->errors, THREAD_MAX);
 		qlock_destroy(db->lock);
 		WFREE0(db->lock);
 		db->lock = NULL;
@@ -935,14 +943,14 @@ flush_dirbuf(DBM *db)
 		return TRUE;
 	}
 
+	if (w >= 0)
+		errno = EIO;		/* Also return EIO on partial writes */
+	ioerr(db, TRUE);
+
 	s_critical("sdbm: \"%s\": cannot flush dir block #%ld: %s",
 		sdbm_name(db), db->dirbno,
 		-1 == w ? english_strerror(errno) : "Partial write");
-
-	if (w >= 0)
-		errno = EIO;		/* Also return EIO on partial writes */
-
-	ioerr(db, TRUE);
+	errno = db->io_error;
 	return FALSE;
 }
 
@@ -1571,6 +1579,20 @@ sdbm_replace(DBM *db, datum key, datum val, bool *existed)
 	sdbm_return(db, r);
 }
 
+/* A short write need not set errno.  Never record a stale error code. */
+static bool
+write_split_page(DBM *db, const char *page, long num)
+{
+	ssize_t w = compat_pwrite(db->pagf, page, DBM_PBLKSIZ, OFF_PAG(num));
+
+	if (DBM_PBLKSIZ == w)
+		return TRUE;
+	if (w >= 0)
+		errno = EIO;
+	ioerr(db, TRUE);
+	return FALSE;
+}
+
 /*
  * makroom - make room by splitting the overfull page
  * this routine will attempt to make room for DBM_SPLTMAX times before
@@ -1729,16 +1751,10 @@ makroom(DBM *db, long int hash, size_t need)
 			}
 		}
 #endif	/* LRU */
-		else if G_UNLIKELY(
-			(
-				db->pagwrite++,
-				DBM_PBLKSIZ !=
-					compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
-			)
-		) {
+		else if G_UNLIKELY((db->pagwrite++, !write_split_page(db, New, newp))) {
 			s_warning("sdbm: \"%s\": cannot flush new page #%ld: %m",
 				sdbm_name(db), newp);
-			ioerr(db, TRUE);
+			errno = db->io_error;
 			memcpy(pag, cur, DBM_PBLKSIZ);	/* Undo split */
 			db->spl_errors++;
 			goto aborted;
@@ -1885,13 +1901,10 @@ restore:
 		lru_invalidate(db, newp);	/* We're about to commit a newer version */
 #endif
 		memset(New, 0, DBM_PBLKSIZ);
-		if (
-			DBM_PBLKSIZ !=
-				compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
-		) {
+		if (!write_split_page(db, New, newp)) {
 			s_critical("sdbm: \"%s\": cannot zero-back new split page #%ld: %m",
 				sdbm_name(db), newp);
-			ioerr(db, TRUE);
+			errno = db->io_error;
 			db->spl_errors++;
 			db->spl_corrupt++;
 		}
@@ -2247,11 +2260,15 @@ getpage(DBM *db, long int hash)
 
 	pagb = getpageb(db, hash, TRUE);
 
-	if (errors != db->read_errors + db->write_errors)
+	if G_UNLIKELY(
+		errors != db->read_errors + db->write_errors ||
+		!fetch_pagbuf(db, pagb)
+	) {
+		/* Logging or LRU cleanup may have changed errno before propagation. */
+		if (errors != db->read_errors + db->write_errors)
+			errno = db->io_error;
 		return FALSE;
-
-	if G_UNLIKELY(!fetch_pagbuf(db, pagb))
-		return FALSE;
+	}
 
 	return TRUE;
 }
@@ -2348,9 +2365,10 @@ fetch_dirbuf(DBM *db, long dirb)
 			if (got > 0)
 				errno = EIO;
 			db->dirbno = -1;
+			ioerr(db, FALSE);
 			s_critical("sdbm: \"%s\": could not read dir page #%ld: %m",
 				sdbm_name(db), dirb);
-			ioerr(db, FALSE);
+			errno = db->io_error;
 			return FALSE;
 		}
 
@@ -3600,14 +3618,101 @@ sdbm_error(const DBM *db)
 	sdbm_return(db, error);
 }
 
+#ifdef THREADS
+/**
+ * Record or clear the calling thread's diagnostic under the database lock.
+ * Small IDs are recycled, so tag each error with the thread generation.
+ */
+void
+sdbm_set_thread_ioerr(DBM *db, int error)
+{
+	struct dbm_io_status *s;
+
+	assert_sdbm_locked(db);
+	g_assert(db->lock != NULL);
+
+	if G_UNLIKELY(NULL == db->errors) {
+		if (0 == error)
+			return;
+		WALLOC0_ARRAY(db->errors, THREAD_MAX);
+	}
+
+	s = &db->errors[thread_small_id()];
+	if (error != 0)
+		s->generation = thread_generation();
+	s->error = error;
+}
+#endif	/* THREADS */
+
+/**
+ * @return the last I/O error recorded by this thread on this database,
+ * or zero.  On a plain handle, return the shared code.  Successful calls
+ * leave the diagnostic unchanged, as they do for sdbm_error().
+ */
+int
+sdbm_get_ioerr(const DBM *db)
+{
+	int saved_errno = errno;
+	int error = 0;
+
+	sdbm_check(db);
+	sdbm_synchronize(db);
+#ifdef THREADS
+	if (db->lock != NULL) {
+		if (db->errors != NULL) {
+			const struct dbm_io_status *s = &db->errors[thread_small_id()];
+
+			if (s->error && s->generation == thread_generation())
+				error = s->error;
+		}
+	} else
+#endif
+		error = db->io_error;
+	sdbm_unsynchronize(db);
+
+	errno = saved_errno;
+	return error;
+}
+
+/**
+ * Clear the caller's diagnostic, leaving the database error flags alone.
+ */
+void
+sdbm_clear_ioerr(DBM *db)
+{
+	int saved_errno = errno;
+
+	sdbm_check(db);
+	sdbm_synchronize(db);
+#ifdef THREADS
+	if (db->lock != NULL)
+		sdbm_set_thread_ioerr(db, 0);
+	else
+#endif
+		db->io_error = 0;
+	sdbm_unsynchronize(db);
+	errno = saved_errno;
+}
+
+/**
+ * Clear the database-wide flags and the caller's diagnostic.  Other
+ * threads may still need to retrieve their own errors.
+ */
 void
 sdbm_clearerr(DBM *db)
 {
-	sdbm_check(db);
+	int saved_errno = errno;
 
+	sdbm_check(db);
 	sdbm_synchronize(db);
 	db->flags &= ~(DBM_IOERR | DBM_IOERR_W);
+	db->io_error = 0;
+#ifdef THREADS
+	if (db->lock != NULL)
+		sdbm_set_thread_ioerr(db, 0);
+#endif
 	sdbm_unsynchronize(db);
+	errno = saved_errno;
 }
 
 int

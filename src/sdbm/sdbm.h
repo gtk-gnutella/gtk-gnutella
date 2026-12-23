@@ -83,6 +83,8 @@ DBM *sdbm_prep(const char *, const char *, const char *, int, int);
 long sdbm_hash(const char *, size_t) G_PURE;
 bool sdbm_rdonly(const DBM *);
 bool sdbm_error(const DBM *);
+int sdbm_get_ioerr(const DBM *);
+void sdbm_clear_ioerr(DBM *);
 void sdbm_clearerr(DBM *);
 int sdbm_dirfno(DBM *);
 int sdbm_pagfno(DBM *);
