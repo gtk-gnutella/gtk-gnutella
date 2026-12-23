@@ -247,6 +247,7 @@ thread_t thread_current(void);
 thread_t thread_current_element(const void **element);
 thread_qid_t thread_quasi_id(void);
 unsigned thread_small_id(void);
+uint64 thread_generation(void);
 unsigned thread_safe_small_id(void);
 unsigned thread_safe_small_id_sp(const void *sp);
 int thread_stid_from_thread(const thread_t t);

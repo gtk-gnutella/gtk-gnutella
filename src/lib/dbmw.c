@@ -118,6 +118,18 @@
  * it and then modifying it in-place).  This is only done when the DBMW layer
  * was flagged for thread-safety.
  *
+ * I/O ERRORS
+ *
+ *     dbmw_get_ioerr(dw)    -- current thread's I/O error code, or zero
+ *     dbmw_has_ioerr(dw)    -- shared I/O error flag
+ *     dbmw_strerror(dw)     -- text of the last shared I/O error
+ *
+ * On a thread-safe DBMW each update to the shared I/O status also updates
+ * the calling thread's status for that database.  Other threads cannot
+ * clear it.  Use english_strerror() on the code returned by dbmw_get_ioerr()
+ * to report the same error.  Reading the status leaves it unchanged.
+ * A cache hit that performs no I/O leaves it unchanged as well.
+ *
  * DEFERRED WRITES
  *
  * DBMW may defer writes and deletions.  Several changes to the same key
@@ -237,6 +249,11 @@ struct dbmw_returns {
 	size_t len;					/**< Length of data */
 };
 
+struct dbmw_io_status {
+	uint64 generation;			/**< Distinguish successive users of a small ID */
+	int error;					/**< Zero when the I/O error flag is clear */
+};
+
 /**
  * Thread-safe extensions to the DBM wrapper.
  */
@@ -249,6 +266,7 @@ struct dbmw_threaded {
 	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
 	mutex_t lock;				/**< DBMW object lock */
 	struct dbmw_returns *ret;	/**< Array of per-thread returned values */
+	struct dbmw_io_status *errors;	/**< Allocated on the first I/O error */
 };
 
 static inline void
@@ -645,36 +663,96 @@ dbmw_keylen(const dbmw_t *dw, const void *key)
 }
 
 /*
- * The cache lock does not protect the I/O status.  Lookups release it
- * before calling DBMAP.  Use the object mutex for both fields, keeping
- * the last error code available to dbmw_strerror() after a success.
+ * All updates to the shared and thread-private status come through here.
+ * Preserve the last shared error code for dbmw_strerror() after success.
  */
+static inline void
+dbmw_set_ioerr_locked(dbmw_t *dw, int error)
+{
+	struct dbmw_threaded *dmt = dw->mt;
+
+	assert_dbmw_is_locked(dw);
+
+	dw->ioerr = 0 != error;
+	if (error)
+		dw->error = error;
+
+	if (dmt != NULL && (error || dmt->errors != NULL)) {
+		unsigned stid = thread_small_id();
+		struct dbmw_io_status *s;
+
+		if G_UNLIKELY(NULL == dmt->errors)
+			WALLOC0_ARRAY(dmt->errors, THREAD_MAX);
+
+		s = &dmt->errors[stid];
+		if (error)
+			s->generation = thread_generation();
+		s->error = error;
+	}
+}
+
+/* Lookups drop the cache lock before calling DBMAP. */
 static inline void
 dbmw_set_ioerr(dbmw_t *dw, int error)
 {
 	DBMW_LOCK(dw);
-	dw->ioerr = 0 != error;
-	if (error)
-		dw->error = error;
+	dbmw_set_ioerr_locked(dw, error);
 	DBMW_UNLOCK(dw);
 }
 
 /*
  * Call immediately after a DBMAP operation performed with errno cleared.
- * Keep a local copy for the caller even if another thread changes the
- * shared status before we return.
+ * Save errno before querying DBMAP.  A count may have to retry, so
+ * leave it to the caller to publish the result.
  */
 static inline int
-dbmw_record_map_ioerr(dbmw_t *dw)
+dbmw_map_ioerr(const dbmw_t *dw)
 {
 	int error = errno;
 
 	if (!dbmap_has_ioerr(dw->dm))
-		error = 0;
-	else if (0 == error)
-		error = EIO;
+		return 0;
+
+	return error ? error : EIO;
+}
+
+static inline int
+dbmw_record_map_ioerr(dbmw_t *dw)
+{
+	int error = dbmw_map_ioerr(dw);
 
 	dbmw_set_ioerr(dw, error);
+	return error;
+}
+
+/**
+ * @return the calling thread's last recorded I/O status on this DBMW,
+ * or the shared status when the DBMW is not thread-safe.  Zero means
+ * no I/O error.  This call neither clears the status nor changes errno.
+ */
+int
+dbmw_get_ioerr(const dbmw_t *dw)
+{
+	const struct dbmw_threaded *dmt;
+	int saved_errno = errno;
+	int error = 0;
+
+	dbmw_check(dw);
+	dmt = dw->mt;
+
+	DBMW_LOCK(dw);
+	if (NULL == dmt) {
+		error = dw->ioerr ? dw->error : 0;
+	} else if (dmt->errors != NULL) {
+		unsigned stid = thread_small_id();
+		const struct dbmw_io_status *s = &dmt->errors[stid];
+
+		if (s->error && s->generation == thread_generation())
+			error = s->error;
+	}
+	DBMW_UNLOCK(dw);
+
+	errno = saved_errno;
 	return error;
 }
 
@@ -879,12 +957,12 @@ dbmw_count(dbmw_t *dw)
 		DBMW_READ_UNLOCK(dw);
 
 		for (i = 0; i < ctx.n; i++) {
+			errno = 0;
 			ctx.keys[i].present =
 				booleanize(dbmap_contains(dw->dm, ctx.keys[i].key));
-			if G_UNLIKELY(dbmap_has_ioerr(dw->dm)) {
-				error = errno ? errno : EIO;
+			error = dbmw_map_ioerr(dw);
+			if G_UNLIKELY(error)
 				break;
-			}
 		}
 		count = dbmap_count(dw->dm);
 
@@ -895,9 +973,10 @@ dbmw_count(dbmw_t *dw)
 		DBMW_LOCK(dw);
 		retry = gen != dw->count_gen;
 		delta = dw->cached;
+		/* Keep unresolved keys for retry on I/O error. */
+		if (!retry && ctx.n != 0)
+			dbmw_set_ioerr_locked(dw, error);
 		if (!retry && !error) {
-			if (ctx.n != 0)
-				dw->ioerr = FALSE;
 			for (i = 0; i < ctx.n; i++) {
 				struct dbmw_count_key *k = &ctx.keys[i];
 				struct cached *entry = map_lookup(dw->values, k->key);
@@ -912,10 +991,6 @@ dbmw_count(dbmw_t *dw)
 					dbmw_account(dw, entry, +1);
 				}
 			}
-		} else if (!retry) {
-			/* No error return in this API.  Keep unknown keys for retry. */
-			dw->ioerr = TRUE;
-			dw->error = error;
 		}
 		DBMW_UNLOCK(dw);
 		DBMW_RW_UNLOCK(dw, publish);
@@ -1518,11 +1593,11 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 			dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 	}
 
-	dw->ioerr = FALSE;
 	errno = 0;
 	ok = value->absent ?
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
-	error = errno;
+	error = ok ? 0 : dbmw_map_ioerr(dw);
+	dbmw_set_ioerr_locked(dw, error);
 
 	if (ok) {
 		/* Retire this adjustment only after the DBMAP operation succeeds. */
@@ -1530,14 +1605,12 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 			dbmw_account(dw, value, -1);
 		value->presence = value->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
 		value->dirty = FALSE;
-	} else if (dbmap_has_ioerr(dw->dm)) {
-		dw->ioerr = TRUE;
-		dw->error = error ? error : EIO;
+	} else if (error) {
 		if (ioerr != NULL)
-			*ioerr = dw->error;
+			*ioerr = error;
 		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
-			dbmap_strerror(dw->dm));
+			english_strerror(error));
 		status = EIO;
 	} else {
 		s_warning("DBMW \"%s\" error whilst %s dirty entry: %s",
@@ -4064,6 +4137,9 @@ dbmw_threaded_destroy_null(const dbmw_t *dw, struct dbmw_threaded **dmt_ptr)
 		pmsg_free_null(&dmt->mb);
 		rwlock_destroy(&dmt->cache_lock);
 		mutex_destroy(&dmt->lock);
+
+		if (dmt->errors != NULL)
+			WFREE_ARRAY_NULL(dmt->errors, THREAD_MAX);
 
 		if (dmt->ret != NULL) {
 			int i;

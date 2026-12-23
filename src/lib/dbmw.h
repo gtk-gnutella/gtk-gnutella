@@ -122,6 +122,7 @@ const dbmap_t *dbmw_map(const dbmw_t *dw);
 uint64 dbmw_lost_writes(const dbmw_t *dw);
 size_t dbmw_dirty_count(const dbmw_t *dw);
 size_t dbmw_count(dbmw_t *dw);
+int dbmw_get_ioerr(const dbmw_t *dw);
 bool dbmw_has_ioerr(const dbmw_t *dw);
 const char *dbmw_name(const dbmw_t *dw);
 bool dbmw_set_map_cache(dbmw_t *dw, long pages);
