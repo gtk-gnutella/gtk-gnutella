@@ -987,6 +987,16 @@ free_kv(void *key, void *value, void *u)
 }
 
 /**
+ * Free the key and value and have the map remove the entry.
+ */
+static bool
+free_kv_remove(void *key, void *value, void *u)
+{
+	free_kv(key, value, u);
+	return TRUE;
+}
+
+/**
  * Destroy a DB map.
  *
  * A memory-backed map is lost.
@@ -1633,7 +1643,7 @@ dbmap_clear(dbmap_t *dm)
 
 	switch (dm->type) {
 	case DBMAP_MAP:
-		map_foreach(dm->u.m.map, free_kv, dm);
+		map_foreach_remove(dm->u.m.map, free_kv_remove, dm);
 		return TRUE;
 	case DBMAP_SDBM:
 		dbmap_sdbm_begin(dm);
