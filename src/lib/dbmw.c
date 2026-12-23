@@ -291,9 +291,10 @@ struct dbmw {
 	dbg_config_t *dbmap_dbg;	/**< Object created for DBMAP debugging */
 	struct dbmw_threaded *mt;	/**< Multi-threaded extension */
 	int error;					/**< Last errno value */
-	unsigned ioerr:1;			/**< Had I/O error */
-	unsigned is_volatile:1;		/**< Whether database dies when map dies */
-	unsigned iterating:1;		/**< Whithin strict iteration */
+	uint8 ioerr;				/**< Had I/O error */
+	uint8 is_volatile;			/**< Whether database dies when map dies */
+	uint8 setting_volatile;		/**< Volatility change in progress */
+	uint8 iterating;			/**< Within strict iteration */
 };
 
 static inline void
@@ -5027,15 +5028,45 @@ dbmw_set_map_cache(dbmw_t *dw, long pages)
 /**
  * Flag whether database is volatile (never outlives a close).
  *
- * @return TRUE on success.
+ * @return TRUE on success, FALSE on DBMAP failure or with errno set
+ * to EBUSY if another volatility change is in progress.
  */
 bool
 dbmw_set_volatile(dbmw_t *dw, bool is_volatile)
 {
+	bool ok;
+	int error;
+
 	dbmw_check(dw);
 
-	dw->is_volatile = TRUE;
-	return 0 == dbmap_set_volatile(dw->dm, is_volatile);
+	/*
+	 * Serialize setters without holding the DBMW mutex across DBMAP.
+	 * An iterator may call back into DBMW while holding the map lock.
+	 */
+
+	DBMW_LOCK(dw);
+	if (dw->setting_volatile) {
+		DBMW_UNLOCK(dw);
+		errno = EBUSY;
+		return FALSE;
+	}
+	dw->setting_volatile = TRUE;
+	DBMW_UNLOCK(dw);
+
+	errno = 0;
+	ok = 0 == dbmap_set_volatile(dw->dm, is_volatile);
+	error = errno;
+
+	/* dbmw_destroy() relies on this flag to decide whether to flush. */
+	DBMW_LOCK(dw);
+	if (ok)
+		dw->is_volatile = booleanize(is_volatile);
+	dw->setting_volatile = FALSE;
+	DBMW_UNLOCK(dw);
+
+	if (!ok)
+		errno = error ? error : EIO;
+	return ok;
 }
 
 /**
