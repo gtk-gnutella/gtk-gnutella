@@ -2470,8 +2470,21 @@ dbmw_thread_value(dbmw_t *dw, const dbmap_datum_t *raw, size_t *lenptr)
 			}
 		}
 
-		if (!dbmw_deserialize(dw, raw->data, raw->len, r->data))
+		if (!dbmw_deserialize(dw, raw->data, raw->len, r->data)) {
+			/*
+			 * As in dbmw_read_internal(), discard the container without
+			 * calling valfree() on an incompletely decoded value.  Leave
+			 * the slot empty for the next private read or DBMW teardown.
+			 */
+
+			if (r->len != 0) {
+				WFREE_NULL(r->data, r->len);
+				r->len = 0;
+			}
+			if (lenptr != NULL)
+				*lenptr = 0;
 			return NULL;
+		}
 
 		if (lenptr != NULL)
 			*lenptr = dw->value_size;
@@ -3259,8 +3272,6 @@ fetch:
 
 	entry->data = data;
 	entry->len = len;
-	if (lenptr != NULL)
-		*lenptr = len;
 
 	if (pending != NULL) {
 		entry->unloaded = FALSE;
@@ -3287,9 +3298,11 @@ fetch:
 	 */
 
 	if (flags & DBMW_READ_F_PRIVATE) {
-		result = dbmw_thread_value(dw, &dval, NULL);
+		result = dbmw_thread_value(dw, &dval, lenptr);
 	} else {
 		result = entry->data;
+		if (lenptr != NULL)
+			*lenptr = entry->len;
 	}
 
 	goto done;
