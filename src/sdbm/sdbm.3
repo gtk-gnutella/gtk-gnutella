@@ -63,7 +63,8 @@ bool sdbm_error(const \s-1DBM\s0 *db)
 int sdbm_get_ioerr(const \s-1DBM\s0 *db)
 void sdbm_clear_ioerr(\s-1DBM\s0 *db)
 bool sdbm_shrink(\s-1DBM\s0 *db)
-bool sdbm_clear(\s-1DBM\s0 *db)
+int sdbm_clear(\s-1DBM\s0 *db)
+int sdbm_clear_extended(\s-1DBM\s0 *db, bool *discarded)
 void sdbm_clearerr(\s-1DBM\s0 *db)
 int sdbm_dirfno(\s-1DBM\s0 *db)
 int sdbm_pagfno(\s-1DBM\s0 *db)
@@ -443,13 +444,21 @@ pairs to
 .BR 0 .
 .IP
 .BR sdbm_clear (\|)
-erases all the data held in the database but keeps it opened.
-Returns
+erases all records and keeps the database open.
+It returns zero on success and
 .B -1
-on error.
-It also issues a
-.BR sdbm_delta_reset (\|)
-call.
+on error, with errno set.
+The operation resets the delta when the page file is truncated.
+.IP
+.BR sdbm_clear_extended (\|)
+performs the same operation.  If
+.I discarded
+is non-null, it receives TRUE once the page file has been truncated
+and FALSE if the operation failed before that point.
+If clearing the directory or large-data file subsequently fails,
+the function returns \-1 with
+.I *discarded
+set to TRUE.  Callers must invalidate cached records in that case.
 .IP
 .BR sdbm_rename (\|)
 renames the database files using the specified name base (without a
@@ -1064,6 +1073,8 @@ The following functions:
 .BR sdbm_shrink (\|)
 .br
 .BR sdbm_clear (\|)
+.br
+.BR sdbm_clear_extended (\|)
 .br
 .BR sdbm_unlink (\|)
 .br

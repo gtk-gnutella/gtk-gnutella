@@ -104,6 +104,7 @@ ssize_t sdbm_count(const DBM *db);
 ssize_t sdbm_delta(const DBM *db);
 void sdbm_delta_reset(DBM *db);
 int sdbm_clear(DBM *db);
+int sdbm_clear_extended(DBM *db, bool *discarded);
 void sdbm_unlink(DBM *);
 int sdbm_rename(DBM *, const char *);
 int sdbm_rename_files(DBM *, const char *, const char *, const char *);

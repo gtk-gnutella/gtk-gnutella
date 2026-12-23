@@ -558,12 +558,18 @@ dbmap_type(const dbmap_t *dm)
 size_t
 dbmap_count(const dbmap_t *dm)
 {
+	size_t count;
+
 	dbmap_check(dm);
 
 	if (DBMAP_MAP == dm->type)
 		return map_count(dm->u.m.map);
 
-	return dm->count + sdbm_delta(dm->u.s.sdbm);
+	/* A clear resets the initial count and the SDBM delta together. */
+	dbmap_sdbm_lock(dm);
+	count = dm->count + sdbm_delta(dm->u.s.sdbm);
+	dbmap_sdbm_unlock(dm);
+	return count;
 }
 
 /**
@@ -1637,27 +1643,47 @@ dbmap_rebuild_async_stats(dbmap_t *dm, struct sdbm_loose_stats *stats)
 bool
 dbmap_clear(dbmap_t *dm)
 {
+	return dbmap_clear_extended(dm, NULL);
+}
+
+/**
+ * Like dbmap_clear(), also reporting whether cached copies must be
+ * discarded.  A failed clear may already have removed all records.
+ */
+bool
+dbmap_clear_extended(dbmap_t *dm, bool *discarded)
+{
+	bool cleared = FALSE, ok = FALSE;
+
 	dbmap_check(dm);
 
 	switch (dm->type) {
 	case DBMAP_MAP:
 		map_foreach_remove(dm->u.m.map, free_kv_remove, dm);
-		return TRUE;
+		cleared = ok = TRUE;
+		break;
 	case DBMAP_SDBM:
-		dbmap_sdbm_begin(dm);
-		dm->count = 0;
-		if (0 == sdbm_clear(dm->u.s.sdbm)) {
-			dbmap_sdbm_end(dm, 0, 0);
-			return TRUE;
+		{
+			int error;
+
+			dbmap_sdbm_lock(dm);
+			dbmap_sdbm_begin(dm);
+			ok = 0 == sdbm_clear_extended(dm->u.s.sdbm, &cleared);
+			if (cleared)
+				dm->count = 0;
+			dbmap_sdbm_end(dm, ok ? 0 : errno, 0);
+			error = errno;
+			dbmap_sdbm_unlock(dm);
+			errno = error;
 		}
-		/* Read-only handles reject clear before any file is truncated. */
-		dbmap_sdbm_publish(dm, errno ? errno : EIO, 0, EPERM != errno);
-		return FALSE;
+		break;
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
 	}
 
-	return FALSE;
+	if (discarded != NULL)
+		*discarded = cleared;
+	return ok;
 }
 
 /**

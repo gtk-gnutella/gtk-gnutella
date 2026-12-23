@@ -881,6 +881,7 @@ static void
 mutation_db(const char *name, long count, long cache, int wflags)
 {
 	DBM *db;
+	bool discarded;
 	long i;
 	int flags = O_CREAT | O_TRUNC | O_RDWR | (sync_disk ? DBM_SYNC : 0);
 
@@ -913,9 +914,13 @@ mutation_db(const char *name, long count, long cache, int wflags)
 	mutation_verify(db, count, FALSE);
 	sdbm_unref(&db);
 
-	db = sdbm_open(name, O_RDWR, 0);
+	db = sdbm_open(name, O_RDONLY, 0);
 	if (NULL == db)
 		oops("cannot reopen mutation test database");
+	discarded = TRUE;
+	if (-1 != sdbm_clear_extended(db, &discarded) || EPERM != errno ||
+		discarded || sdbm_error(db))
+		oops("mutation test: incorrect read-only clear status");
 	mutation_verify(db, count, FALSE);
 	sdbm_unref(&db);
 	db = sdbm_open(name, O_RDWR, 0);
@@ -928,7 +933,8 @@ mutation_db(const char *name, long count, long cache, int wflags)
 	finish_async_rebuild();
 	mutation_verify(db, count, FALSE);
 	start_async_rebuild(db, TRUE);
-	if (-1 == sdbm_clear(db))
+	if (-1 == sdbm_clear_extended(db, &discarded) || !discarded ||
+		0 != sdbm_delta(db))
 		oops("mutation test: cannot clear database");
 	for (i = 0; i < 4; i++)
 		mutation_store(db, i, 4);

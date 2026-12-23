@@ -3380,7 +3380,22 @@ error:
 int
 sdbm_clear(DBM *db)
 {
-	int result;
+	return sdbm_clear_extended(db, NULL);
+}
+
+/**
+ * Like sdbm_clear(), also reporting whether the records were discarded.
+ * Once the page file is truncated, a later error cannot undo that step.
+ *
+ * @param discarded		if non-NULL, set even on failure
+ */
+int
+sdbm_clear_extended(DBM *db, bool *discarded)
+{
+	int error;
+
+	if (discarded != NULL)
+		*discarded = FALSE;
 
 	if G_UNLIKELY(db == NULL) {
 		errno = EINVAL;
@@ -3401,7 +3416,10 @@ sdbm_clear(DBM *db)
 	/* Clearing invalidates the traversal cursor; retain the original only. */
 	sdbm_rebuild_fail(db, EBUSY);
 	if G_UNLIKELY(-1 == ftruncate(db->pagf, 0))
-		goto error;
+		goto io_error;
+
+	if (discarded != NULL)
+		*discarded = TRUE;
 	db->delta = 0;
 	db->pagbno = -1;
 	db->pagtail = 0L;
@@ -3410,7 +3428,7 @@ sdbm_clear(DBM *db)
 	db->pagbuf = NULL;
 #endif
 	if G_UNLIKELY(-1 == ftruncate(db->dirf, 0))
-		goto error;
+		goto io_error;
 	db->dirbno = -1;
 #ifdef LRU
 	db->dirbuf_dirty = FALSE;
@@ -3420,19 +3438,21 @@ sdbm_clear(DBM *db)
 	db->hmask = 0;
 	db->blkptr = 0;
 	db->keyptr = 0;
-	sdbm_clearerr(db);
 #ifdef BIGDATA
 	if G_UNLIKELY(db->big != NULL && !big_clear(db))
-		goto error;
+		goto io_error;
 #endif
-	result = 0;
+	sdbm_clearerr(db);
+	sdbm_return(db, 0);
 
-done:
-	sdbm_return(db, result);
+io_error:
+	ioerr(db, TRUE);
 
 error:
-	result = -1;
-	goto done;
+	error = errno ? errno : EIO;
+	sdbm_unsynchronize(db);
+	errno = error;
+	return -1;
 }
 
 /**

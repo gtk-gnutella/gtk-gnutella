@@ -4095,6 +4095,8 @@ dbmw_cache_is_busy(const dbmw_t *dw)
 
 /**
  * Discard all data held in the database, including pending updates.
+ * If the page file was truncated, discard the cache even when a later
+ * step fails.  Otherwise a subsequent flush could restore deleted keys.
  *
  * @return TRUE on success, FALSE with EBUSY if exclusive access could
  * not be obtained or an entry is busy, FALSE on DBMAP failure.
@@ -4113,14 +4115,15 @@ dbmw_clear(dbmw_t *dw)
 	 */
 
 	if (dbmw_exclusive_try(dw, &acquired) && !dbmw_cache_is_busy(dw)) {
-		ok = dbmap_clear(dw->dm);
-		if (ok) {
+		bool discarded;
+		int ioerr;
+
+		ok = dbmap_clear_extended(dw->dm, &discarded);
+		error = errno;
+		ioerr = dbmap_get_ioerr(dw->dm);
+		if (discarded)
 			dbmw_clear_cache(dw);
-			dbmw_set_ioerr(dw, 0);
-		} else {
-			error = errno;
-			dbmw_record_map_ioerr(dw);
-		}
+		dbmw_set_ioerr(dw, ioerr);
 	}
 
 	if (acquired)

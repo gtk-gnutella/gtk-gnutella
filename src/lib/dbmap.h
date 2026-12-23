@@ -128,6 +128,7 @@ bool dbmap_rebuild(dbmap_t *dm);
 bool dbmap_rebuild_async(dbmap_t *dm);
 bool dbmap_rebuild_async_stats(dbmap_t *dm, struct sdbm_loose_stats *stats);
 bool dbmap_clear(dbmap_t *dm);
+bool dbmap_clear_extended(dbmap_t *dm, bool *discarded);
 ssize_t dbmap_sync(dbmap_t *dm);
 int dbmap_set_cachesize(dbmap_t *dm, long pages);
 int dbmap_set_deferred_writes(dbmap_t *dm, bool on);
