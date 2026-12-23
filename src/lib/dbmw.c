@@ -151,9 +151,10 @@
  * cache and therefore grab the DBMW write lock.
  *
  * A DBMAP call made with a cache lock held can therefore deadlock against
- * an iterator.  dbmw_copy(), dbmw_clear() and dbmw_rebuild() exclude such
- * iterators before calling DBMAP with the caches locked.  Lookups release
- * the cache lock first, which can result in spurious SDBM operations.
+ * an iterator.  dbmw_copy(), dbmw_clear(), dbmw_rebuild() and dbmw_all_keys()
+ * exclude such iterators before calling DBMAP with the caches locked.
+ * Lookups release the cache lock first, which can result in spurious SDBM
+ * operations.
  *
  * On a read request for instance, we check the DBMW cache. If the key is not
  * present, we have to release the cache read lock, and lookup the DBMAP.
@@ -4634,21 +4635,61 @@ dbmw_loose_foreach_remove(dbmw_t *dw, bool all, dbmw_cbr_t cbr, void *arg)
 }
 
 /**
- * Snapshot all the keys, returning them into a singly linked list.
+ * Snapshot all the keys after flushing pending writes and deletions.
  * To free the returned keys, use the dbmw_free_all_keys() helper.
+ *
+ * @return the key list, or NULL with errno set to zero for an empty
+ * database.  On failure return NULL with errno set.  EBUSY means the
+ * cache was in use or a dirty entry could not be flushed whilst busy.
  */
 pslist_t *
 dbmw_all_keys(dbmw_t *dw)
 {
-	pslist_t *keys;
+	pslist_t *keys = NULL;
+	bool acquired;
+	int error = EBUSY;
 
 	dbmw_check(dw);
 
-	dbmw_map_begin(dw);
-	dbmw_sync(dw, DBMW_SYNC_CACHE);
-	keys = dbmap_all_keys(dw->dm);
-	dbmw_map_leave(dw);
+	/*
+	 * DBMAP alone cannot see pending insertions or deletions.  Keep the
+	 * cache write-locked from the flush through the key traversal.
+	 */
 
+	if (!dbmw_exclusive_try(dw, &acquired))
+		goto done;
+
+	errno = 0;
+	if (!dbmw_flush_cache_checked(dw)) {
+		error = errno ? errno : EIO;
+		goto done;
+	}
+
+	errno = 0;
+	keys = dbmap_all_keys(dw->dm);
+	error = dbmap_has_ioerr(dw->dm) ? (errno ? errno : EIO) : 0;
+
+	DBMW_LOCK(dw);
+	dw->ioerr = 0 != error;
+	if (error)
+		dw->error = error;
+	DBMW_UNLOCK(dw);
+
+	if (error && keys != NULL) {
+		dbmap_free_all_keys(dw->dm, keys);
+		keys = NULL;
+	}
+
+done:
+	if (acquired)
+		DBMW_WRITE_UNLOCK(dw);
+
+	if (error) {
+		s_warning_once_per(LOG_PERIOD_SECOND,
+			"%s(): cannot snapshot keys of DBMW \"%s\": %s",
+			G_STRFUNC, dw->name, english_strerror(error));
+	}
+	errno = error;
 	return keys;
 }
 
