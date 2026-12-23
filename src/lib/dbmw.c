@@ -151,9 +151,9 @@
  * cache and therefore grab the DBMW write lock.
  *
  * A DBMAP call made with a cache lock held can therefore deadlock against
- * an iterator.  dbmw_copy() excludes such iterators before calling DBMAP
- * with the caches locked.  Lookups release the cache lock before calling
- * DBMAP, which can result in spurious SDBM operations.
+ * an iterator.  dbmw_copy() and dbmw_clear() exclude these iterators
+ * before calling DBMAP with the caches locked.  Lookups release the cache
+ * lock before calling DBMAP, which can result in spurious SDBM operations.
  *
  * On a read request for instance, we check the DBMW cache. If the key is not
  * present, we have to release the cache read lock, and lookup the DBMAP.
@@ -458,10 +458,10 @@ DBMW_IS_WRITE_LOCKED(const dbmw_t *dw)
 
 /*
  * A cache write lock alone cannot exclude an iterator in DBMAP or a
- * lookup about to publish a result fetched before a copy.  Register
- * these operations under the cache lock before dropping it.  A copy
- * checks the counter under the write lock and never waits for it to
- * reach zero, since completion may itself require the cache lock.
+ * lookup about to publish a result fetched before a copy or clear.
+ * Register these operations under the cache lock before dropping it.
+ * Check the counter under the write lock without waiting for it to reach
+ * zero, since completion may itself require the cache lock.
  */
 static inline void
 dbmw_map_enter(const dbmw_t *dw)
@@ -3715,34 +3715,90 @@ dbmw_clear_cache(dbmw_t *dw)
 	DBMW_WRITE_UNLOCK(dw);
 }
 
+/*
+ * Borrow a write lock already owned by the caller.  Another thread may
+ * be copying in the opposite direction, so never block here.  The caller
+ * must release any lock we acquired, even on failure.
+ */
+static bool
+dbmw_exclusive_try(dbmw_t *dw, bool *acquired)
+{
+	*acquired = FALSE;
+	if (NULL == dw->mt)
+		return TRUE;
+
+	if (!DBMW_IS_WRITE_LOCKED(dw)) {
+		if (!rwlock_wlock_try(&dw->mt->cache_lock))
+			return FALSE;
+		*acquired = TRUE;
+	}
+
+	return 0 == atomic_int_get(&dw->mt->map_active);
+}
+
 /**
- * Discard all data held in the database.
+ * Is any cached entry held or awaited?  The caller keeps the cache
+ * write-locked from this check through invalidation.
+ */
+static bool
+dbmw_cache_is_busy(const dbmw_t *dw)
+{
+	dbmw_assert_is_locked(dw);
+
+	if (dw->mt != NULL) {
+		void *key;
+
+		for (key = hash_list_head(dw->keys); key != NULL;
+				key = hash_list_next(dw->keys, key)) {
+			const struct cached *entry = map_lookup(dw->values, key);
+
+			g_assert(entry != NULL);
+			if (dbmw_entry_is_busy(entry))
+				return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/**
+ * Discard all data held in the database, including pending updates.
  *
- * @return TRUE if successful.
+ * @return TRUE on success, FALSE with EBUSY if exclusive access could
+ * not be obtained or an entry is busy, FALSE on DBMAP failure.
  */
 bool
 dbmw_clear(dbmw_t *dw)
 {
+	bool acquired, ok = FALSE;
+	int error = EBUSY;
+
 	dbmw_check(dw);
 
-	dbmw_map_begin(dw);
-	if (!dbmap_clear(dw->dm)) {
-		dbmw_map_leave(dw);
-		return FALSE;
+	/*
+	 * Unlike a copy, a clear need not flush dirty entries.  Check that
+	 * we can discard the whole cache before clearing the underlying map.
+	 */
+
+	if (dbmw_exclusive_try(dw, &acquired) && !dbmw_cache_is_busy(dw)) {
+		ok = dbmap_clear(dw->dm);
+		if (ok) {
+			dbmw_clear_cache(dw);
+
+			DBMW_LOCK(dw);
+			dw->ioerr = FALSE;
+			DBMW_UNLOCK(dw);
+		} else {
+			error = errno;
+		}
 	}
 
-	DBMW_WRITE_LOCK(dw);
-	dbmw_map_leave(dw);
+	if (acquired)
+		DBMW_WRITE_UNLOCK(dw);
+	if (!ok)
+		errno = error;
 
-	dbmw_clear_cache(dw);
-
-	DBMW_LOCK(dw);
-	dw->ioerr = FALSE;
-	DBMW_UNLOCK(dw);
-
-	DBMW_WRITE_UNLOCK(dw);
-
-	return TRUE;
+	return ok;
 }
 
 /**
@@ -4637,49 +4693,13 @@ dbmw_prepare_copy_target(dbmw_t *dw)
 	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
 		return FALSE;
 
-	if (0 != dw->ndirty)
-		goto busy;
-
-	if (dw->mt != NULL) {
-		void *key;
-
-		for (key = hash_list_head(dw->keys); key != NULL;
-				key = hash_list_next(dw->keys, key)) {
-			const struct cached *entry = map_lookup(dw->values, key);
-
-			g_assert(entry != NULL);
-			if (dbmw_entry_is_busy(entry))
-				goto busy;
-		}
+	if (0 != dw->ndirty || dbmw_cache_is_busy(dw)) {
+		errno = EBUSY;
+		return FALSE;
 	}
 
 	dbmw_clear_cache(dw);
 	return TRUE;
-
-busy:
-	errno = EBUSY;
-	return FALSE;
-}
-
-/*
- * Borrow a write lock already owned by the caller.  Another thread may
- * be copying in the opposite direction, so never block here.  The caller
- * must release any lock we acquired, even on failure.
- */
-static bool
-dbmw_copy_lock(dbmw_t *dw, bool *acquired)
-{
-	*acquired = FALSE;
-	if (NULL == dw->mt)
-		return TRUE;
-
-	if (!DBMW_IS_WRITE_LOCKED(dw)) {
-		if (!rwlock_wlock_try(&dw->mt->cache_lock))
-			return FALSE;
-		*acquired = TRUE;
-	}
-
-	return 0 == atomic_int_get(&dw->mt->map_active);
 }
 
 /**
@@ -4707,9 +4727,9 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 	if (from == to)
 		return TRUE;
 
-	if (!dbmw_copy_lock(from, &locked_from)) {
+	if (!dbmw_exclusive_try(from, &locked_from)) {
 		busy = from;
-	} else if (!dbmw_copy_lock(to, &locked_to)) {
+	} else if (!dbmw_exclusive_try(to, &locked_to)) {
 		busy = to;
 	} else if (dbmw_flush_for_export(from) && dbmw_prepare_copy_target(to)) {
 		ok = dbmap_copy(from->dm, to->dm);
