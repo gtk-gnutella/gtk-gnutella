@@ -3245,7 +3245,7 @@ fetch:
 	}
 
 	/*
-	 * Decode before publishing anything.  On failure an existing entry
+	 * Decode before publishing the value.  On failure an existing entry
 	 * stays unloaded and the next read can try again.
 	 */
 
@@ -3256,6 +3256,19 @@ fetch:
 		if (!dbmw_deserialize(dw, dval.data, dval.len, data)) {
 			/* Not calling value free routine on deserialization failures */
 			wfree(data, len);
+
+			/*
+			 * DBMAP found the key.  Preserve the caller's lock even
+			 * though we could not decode the value.  A pending entry
+			 * is already locked and must not be locked a second time.
+			 */
+
+			if (NULL == pending && (flags & DBMW_READ_F_LOCK)) {
+				entry = dbmw_alloc_cached(TRUE);
+				entry->unloaded = TRUE;
+				dbmw_entry_lock(dw, entry, TRUE);
+				(void) dbmw_allocate_entry(dw, key, entry);
+			}
 			goto null;
 		}
 	} else {
@@ -3408,9 +3421,11 @@ dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr)
  * is managed directly by the DBM wrapper.
  *
  * @attention
- * If the returned value is NULL because the key does not exist, it is still
- * locked to prevent anyone from concurrently creating that key or even reading
- * it again.  Therefore, callers need to always unlock the key.
+ * The key remains locked even when it is missing or its value could not
+ * be deserialized.  In the latter case dbmw_exists() still returns TRUE
+ * and a subsequent read will retry deserialization.  A DBMAP I/O error
+ * on a cache miss can leave the key unlocked.  It is always safe to call
+ * dbmw_key_unlock() after a NULL return.
  *
  * @param dw		the DBM wrapper
  * @param key		the key (constant-width, determined at open time)
