@@ -1123,7 +1123,7 @@ struct foreach_ctx {
 		dbmap_cbr_t cbr;
 	} u;
 	void *arg;
-	const dbmap_t *dm;		/* Used only by SDBM iterators */
+	const dbmap_t *dm;		/* Used by SDBM and removal iterators */
 	size_t deleted;			/* Used only by SDBM removal iterators */
 	int ioerr;				/* First error before a nested callback */
 };
@@ -1152,11 +1152,8 @@ dbmap_foreach_remove_trampoline(void *key, void *value, void *arg)
 
 	to_remove = (*ctx->u.cbr)(key, d, ctx->arg);
 
-	if (to_remove) {
-		if (d->data != NULL)
-			wfree(d->data, d->len);
-		WFREE(d);
-	}
+	if (to_remove)
+		free_kv(key, d, deconstify_pointer(ctx->dm));
 
 	return to_remove;
 }
@@ -1319,6 +1316,7 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 	switch (dm->type) {
 	case DBMAP_MAP:
 		{
+			ctx.dm = dm;
 			deleted = map_foreach_remove(dm->u.m.map,
 				dbmap_foreach_remove_trampoline, &ctx);
 		}
