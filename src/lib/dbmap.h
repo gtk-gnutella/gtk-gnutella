@@ -99,6 +99,7 @@ void dbmap_destroy(dbmap_t *dm);
 size_t dbmap_key_size(const dbmap_t *dm);
 dbmap_keylen_t dbmap_key_length(const dbmap_t *dm);
 bool dbmap_has_ioerr(const dbmap_t *dm);
+int dbmap_get_ioerr(const dbmap_t *dm);
 const char *dbmap_strerror(const dbmap_t *dm);
 enum dbmap_type dbmap_type(const dbmap_t *dm);
 size_t dbmap_count(const dbmap_t *dm);

@@ -54,6 +54,7 @@
 #include "pmsg.h"
 #include "pslist.h"
 #include "stringify.h"			/* For compact_time() */
+#include "thread.h"
 #include "unsigned.h"			/* For size_is_non_negative() */
 #include "walloc.h"
 
@@ -65,6 +66,11 @@
 #define DBMAP_F_ITER_ALLKEYS	(1 << 1)	/* Want all keys */
 
 enum dbmap_magic { DBMAP_MAGIC = 0x5890dc4fU };
+
+struct dbmap_io_status {
+	uint64 generation;			/**< Small thread IDs are recycled */
+	int error;					/**< Last I/O error, or zero */
+};
 
 /**
  * The map structure holding the necessary information to delegate all
@@ -80,7 +86,7 @@ struct dbmap {
 		struct {
 			DBM *sdbm;
 			time_t last_check;		/**< When we last checked keys */
-			unsigned is_volatile:1;	/**< Whether DB can be discarded */
+			struct dbmap_io_status *errors;	/**< Allocated on first I/O error */
 		} s;
 	} u;
 	size_t key_size;		/**< Constant width keys are a requirement */
@@ -88,10 +94,10 @@ struct dbmap {
 	const dbg_config_t *dbg;/**< Optional debugging */
 	size_t count;			/**< Amount of items */
 	int error;				/**< Last errno value consecutive to an error */
-	unsigned ioerr:1;		/**< Last operation raised an I/O error */
-	unsigned had_ioerr:1;	/**< Whether we ever had an I/O error */
-	unsigned validated:1;	/**< Whether we initiated an initial keychek */
-	unsigned thread_safe:1;	/**< Whether DBMAP was marked thread-safe */
+	int ioerr;				/**< Last I/O status, or zero */
+	uint8 had_ioerr;		/**< Whether we ever had an I/O error */
+	uint8 validated;		/**< Whether we performed the initial key check */
+	uint8 thread_safe;		/**< Whether DBMAP was marked thread-safe */
 };
 
 static inline void
@@ -99,6 +105,87 @@ dbmap_check(const dbmap_t *dm)
 {
 	g_assert(dm != NULL);
 	g_assert(DBMAP_MAGIC == dm->magic);
+}
+
+/*
+ * Protect the shared diagnostic and the lazy array with the existing
+ * recursive SDBM lock.  A raw SDBM reference can make the underlying
+ * handle thread-safe before the wrapper itself is marked thread-safe.
+ */
+static inline void
+dbmap_sdbm_lock(const dbmap_t *dm)
+{
+	if (DBMAP_SDBM == dm->type && sdbm_is_thread_safe(dm->u.s.sdbm))
+		sdbm_lock(dm->u.s.sdbm);
+}
+
+static inline void
+dbmap_sdbm_unlock(const dbmap_t *dm)
+{
+	if (DBMAP_SDBM == dm->type && sdbm_is_thread_safe(dm->u.s.sdbm))
+		sdbm_unlock(dm->u.s.sdbm);
+}
+
+/*
+ * SDBM diagnostics are sticky.  Start a fresh observation for this
+ * caller without cancelling a write restriction on the database.
+ */
+static inline void
+dbmap_sdbm_begin(const dbmap_t *dm)
+{
+	sdbm_clear_ioerr(dm->u.s.sdbm);
+	errno = 0;
+}
+
+/*
+ * Publish one completed operation, including successful ones.  'failure'
+ * is the explicit failure code, if any.  A write refused because an earlier
+ * write failed reports EIO without recording a fresh SDBM error.
+ * 'prior' preserves a traversal error across calls back into this map.
+ * A failure such as EPERM on a read-only database is reported through
+ * errno and dbmap_strerror() without setting the I/O error flag.
+ */
+static void
+dbmap_sdbm_publish(const dbmap_t *dm, int failure, int prior, bool io_failure)
+{
+	dbmap_t *w = deconstify_pointer(dm);
+	DBM *db = dm->u.s.sdbm;
+	int current, error;
+
+	dbmap_sdbm_lock(dm);
+	current = sdbm_get_ioerr(db);
+	error = prior ? prior : current;
+	if (0 == error && io_failure)
+		error = failure;
+
+	w->error = error ? error : failure;
+	w->ioerr = error;
+	if (error)
+		w->had_ioerr = TRUE;
+
+	if (dm->thread_safe && (error || w->u.s.errors != NULL)) {
+		struct dbmap_io_status *s;
+
+		if G_UNLIKELY(NULL == w->u.s.errors)
+			WALLOC0_ARRAY(w->u.s.errors, THREAD_MAX);
+		s = &w->u.s.errors[thread_small_id()];
+		if (error)
+			s->generation = thread_generation();
+		s->error = error;
+	}
+
+	/* Recover volatile databases only after saving our own diagnostic. */
+	if (current && sdbm_is_volatile(db))
+		sdbm_clearerr(db);
+	dbmap_sdbm_unlock(dm);
+
+	errno = error ? error : failure;
+}
+
+static inline void
+dbmap_sdbm_end(const dbmap_t *dm, int failure, int prior)
+{
+	dbmap_sdbm_publish(dm, failure, prior, EIO == failure || ESTALE == failure);
 }
 
 /**
@@ -161,9 +248,10 @@ dbmap_sdbm_store_superblock(const dbmap_t *dm)
 	key.dptr = deconstify_pointer(dbmap_superkey);
 	key.dsize = CONST_STRLEN(dbmap_superkey);
 
-	if (dm->had_ioerr) {
+	dbmap_sdbm_lock(dm);
+	if (dm->had_ioerr)
 		flags |= DBMAP_SF_KEYCHECK;		/* Request check next time */
-	}
+	dbmap_sdbm_unlock(dm);
 
 	/*
 	 * Superblock stored in the superkey.
@@ -266,39 +354,6 @@ dbmap_sdbm_strip_superblock(DBM *sdbm)
 }
 
 /**
- * Check whether last operation reported an I/O error in the SDBM layer.
- *
- * If database is volatile, clear the error indication to continue
- * processing: the DB may end-up being corrupted of course, but upper layers
- * must be robust enough to cope with that fact.
- *
- * @return TRUE on error
- */
-static bool
-dbmap_sdbm_error_check(const dbmap_t *dm)
-{
-	dbmap_check(dm);
-	g_assert(DBMAP_SDBM == dm->type);
-
-	if (sdbm_error(dm->u.s.sdbm)) {
-		dbmap_t *dmw = deconstify_pointer(dm);
-		dmw->ioerr = TRUE;
-		dmw->had_ioerr = TRUE;
-		dmw->error = errno;
-		if (dm->u.s.is_volatile) {
-			sdbm_clearerr(dm->u.s.sdbm);
-		}
-		return TRUE;
-	} else if (dm->ioerr) {
-		dbmap_t *dmw = deconstify_pointer(dm);
-		dmw->ioerr = FALSE;
-		dmw->error = 0;
-	}
-
-	return FALSE;
-}
-
-/**
  * Helper routine to count keys in an opened SDBM database.
  */
 size_t
@@ -316,11 +371,10 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 
 	/*
 	 * We're about to iterate over the SDBM database, we need to lock it
-	 * if the DBMAP was marked thread-safe.
+	 * if the SDBM handle was marked thread-safe.
 	 */
 
-	if (dm->thread_safe)
-		sdbm_lock(sdbm);
+	dbmap_sdbm_lock(dm);
 
 	/*
 	 * If there is a superblock, use it to read key count, then strip it.
@@ -393,8 +447,7 @@ check_db:
 	/* FALL THROUGH */
 
 done:
-	if (dm->thread_safe)
-		sdbm_unlock(sdbm);
+	dbmap_sdbm_unlock(dm);
 
 	return count;
 }
@@ -425,25 +478,67 @@ dbmap_key_length(const dbmap_t *dm)
 }
 
 /**
- * Check whether I/O error has occurred.
+ * @return whether the last reported operation on this map had an I/O
+ * error.  Another thread may change this shared indication at any time.
  */
 bool
 dbmap_has_ioerr(const dbmap_t *dm)
 {
-	dbmap_check(dm);
+	int saved_errno = errno;
+	bool failed;
 
-	return dm->ioerr;
+	dbmap_check(dm);
+	dbmap_sdbm_lock(dm);
+	failed = 0 != dm->ioerr;
+	dbmap_sdbm_unlock(dm);
+	errno = saved_errno;
+	return failed;
 }
 
 /**
- * Error string for last error.
+ * Get the calling thread's last I/O status on this map.  Lookups,
+ * existence tests, inserts, removals, traversals, clear and sync replace
+ * the status on success as well as failure.  Memory maps always return
+ * zero.  Reading the status leaves it and errno unchanged.
+ */
+int
+dbmap_get_ioerr(const dbmap_t *dm)
+{
+	int saved_errno = errno;
+	int error = 0;
+
+	dbmap_check(dm);
+	if (DBMAP_MAP == dm->type)
+		return 0;
+
+	dbmap_sdbm_lock(dm);
+	if (!dm->thread_safe) {
+		error = dm->ioerr;
+	} else if (dm->u.s.errors != NULL) {
+		const struct dbmap_io_status *s = &dm->u.s.errors[thread_small_id()];
+
+		if (s->error && s->generation == thread_generation())
+			error = s->error;
+	}
+	dbmap_sdbm_unlock(dm);
+	errno = saved_errno;
+	return error;
+}
+
+/**
+ * Error string for the shared status.  To report a thread's own I/O
+ * error, use english_strerror() on the code from dbmap_get_ioerr().
  */
 const char *
 dbmap_strerror(const dbmap_t *dm)
 {
-	dbmap_check(dm);
+	int error;
 
-	return english_strerror(dm->error);
+	dbmap_check(dm);
+	dbmap_sdbm_lock(dm);
+	error = dm->error;
+	dbmap_sdbm_unlock(dm);
+	return english_strerror(error);
 }
 
 /**
@@ -688,12 +783,11 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 			dval.dptr = deconstify_pointer(value.data);
 			dval.dsize = value.len;
 
-			errno = dm->error = 0;
+			dbmap_sdbm_begin(dm);
 			ret = sdbm_replace(dm->u.s.sdbm, dkey, dval, NULL);
-			if (0 != ret) {
-				dbmap_sdbm_error_check(dm);
+			dbmap_sdbm_end(dm, ret ? (errno ? errno : EIO) : 0, 0);
+			if (ret != 0)
 				return FALSE;
-			}
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -742,16 +836,12 @@ dbmap_remove(dbmap_t *dm, const void *key)
 			dkey.dptr = deconstify_pointer(key);
 			dkey.dsize = dbmap_keylen(dm, key);
 
-			errno = dm->error = 0;
+			dbmap_sdbm_begin(dm);
 			ret = sdbm_delete(dm->u.s.sdbm, dkey);
-			dbmap_sdbm_error_check(dm);
-			if G_UNLIKELY(-1 == ret) {
-				/* Could be that value was not found, errno == 0 then */
-				if (errno != 0) {
-					dm->error = errno;
-					return FALSE;
-				}
-			}
+			/* A missing key is a successful removal (ret == -1, errno == 0). */
+			dbmap_sdbm_end(dm, -1 == ret ? errno : 0, 0);
+			if (-1 == ret && errno != 0)
+				return FALSE;
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -780,14 +870,10 @@ dbmap_contains(dbmap_t *dm, const void *key)
 			dkey.dptr = deconstify_pointer(key);
 			dkey.dsize = dbmap_keylen(dm, key);
 
-			dm->error = errno = 0;
+			dbmap_sdbm_begin(dm);
 			ret = sdbm_exists(dm->u.s.sdbm, dkey);
-			dbmap_sdbm_error_check(dm);
-			if (-1 == ret) {
-				dm->error = errno;
-				return FALSE;
-			}
-			return 0 != ret;
+			dbmap_sdbm_end(dm, -1 == ret ? (errno ? errno : EIO) : 0, 0);
+			return ret > 0;
 		}
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
@@ -827,11 +913,11 @@ dbmap_lookup(dbmap_t *dm, const void *key)
 			dkey.dptr = deconstify_pointer(key);
 			dkey.dsize = dbmap_keylen(dm, key);
 
-			errno = dm->error = 0;
+			dbmap_sdbm_begin(dm);
 			value = sdbm_fetch(dm->u.s.sdbm, dkey);
-			dbmap_sdbm_error_check(dm);
-			if (errno)
-				dm->error = errno;
+			/* A normal miss has no I/O error.  A broken handle returns ESTALE. */
+			dbmap_sdbm_end(dm, NULL == value.dptr && ESTALE == errno ?
+				ESTALE : 0, 0);
 			result.data = value.dptr;
 			result.len = value.dsize;
 		}
@@ -876,6 +962,8 @@ dbmap_release(dbmap_t *dm)
 
 	implementation = dbmap_implementation(dm);
 
+	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
+		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
 	dm->type = DBMAP_MAXTYPE;
 	dm->magic = 0;
 	WFREE(dm);
@@ -921,6 +1009,8 @@ dbmap_destroy(dbmap_t *dm)
 		g_assert_not_reached();
 	}
 
+	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
+		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
 	dm->type = DBMAP_MAXTYPE;
 	dm->magic = 0;
 	WFREE(dm);
@@ -972,13 +1062,14 @@ dbmap_all_keys(const dbmap_t *dm)
 		{
 			datum key;
 			DBM *sdbm = dm->u.s.sdbm;
+			int failure;
 
-			errno = 0;
-			for (
-				key = sdbm_firstkey_safe(sdbm);
-				key.dptr != NULL;
-				key = sdbm_nextkey(sdbm)
-			) {
+			/* firstkey and nextkey share a cursor for the entire walk. */
+			dbmap_sdbm_lock(dm);
+			dbmap_sdbm_begin(dm);
+			key = sdbm_firstkey_safe(sdbm);
+			failure = NULL == key.dptr && ESTALE == errno ? ESTALE : 0;
+			for (; key.dptr != NULL; key = sdbm_nextkey(sdbm)) {
 				void *kdup;
 
 				if (dbmap_keylen(dm, key.dptr) != key.dsize)
@@ -987,7 +1078,8 @@ dbmap_all_keys(const dbmap_t *dm)
 				kdup = wcopy(key.dptr, key.dsize);
 				sl = pslist_prepend(sl, kdup);
 			}
-			dbmap_sdbm_error_check(dm);
+			dbmap_sdbm_unlock(dm);
+			dbmap_sdbm_end(dm, failure, 0);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1023,6 +1115,7 @@ struct foreach_ctx {
 	void *arg;
 	const dbmap_t *dm;		/* Used only by SDBM iterators */
 	size_t deleted;			/* Used only by SDBM removal iterators */
+	int ioerr;				/* First error before a nested callback */
 };
 
 /**
@@ -1067,6 +1160,9 @@ dbmap_foreach_sdbm(const datum key, const datum value, void *arg)
 	dbmap_datum_t d;
 	struct foreach_ctx *ctx = arg;
 
+	if (0 == ctx->ioerr)
+		ctx->ioerr = sdbm_get_ioerr(ctx->dm->u.s.sdbm);
+
 	if (dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
 		return;		/* Invalid key, corrupted file? */
 
@@ -1085,6 +1181,9 @@ dbmap_foreach_remove_sdbm(const datum key, const datum value, void *arg)
 	dbmap_datum_t d;
 	struct foreach_ctx *ctx = arg;
 	bool to_remove;
+
+	if (0 == ctx->ioerr)
+		ctx->ioerr = sdbm_get_ioerr(ctx->dm->u.s.sdbm);
 
 	if (dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
 		return FALSE;		/* Invalid key, corrupted file, keep it */
@@ -1126,20 +1225,27 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 		break;
 	case DBMAP_SDBM:
 		{
+			int failure = 0;
+
 			ctx.dm = dm;
+			ctx.ioerr = 0;
+			dbmap_sdbm_begin(dm);
 
 			if (flags & DBMAP_F_ITER_LOOSE) {
+				struct sdbm_loose_stats stats;
 				int fl = 0;
 
 				if (flags & DBMAP_F_ITER_ALLKEYS)
 					fl = DBM_F_ALLKEYS;
 
-				sdbm_loose_foreach(dm->u.s.sdbm, fl, dbmap_foreach_sdbm, &ctx);
+				sdbm_loose_foreach_stats(dm->u.s.sdbm, fl,
+					dbmap_foreach_sdbm, &ctx, &stats);
+				failure = stats.error;
 			} else {
 				sdbm_foreach(
 					dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_sdbm, &ctx);
 			}
-			dbmap_sdbm_error_check(dm);
+			dbmap_sdbm_end(dm, failure, ctx.ioerr);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1209,8 +1315,12 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 		break;
 	case DBMAP_SDBM:
 		{
+			int failure = 0;
+
 			ctx.dm = dm;
 			ctx.deleted = 0;
+			ctx.ioerr = 0;
+			dbmap_sdbm_begin(dm);
 
 			if (flags & DBMAP_F_ITER_LOOSE) {
 				struct sdbm_loose_stats stats;
@@ -1222,6 +1332,7 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 				sdbm_loose_foreach_remove_stats(
 					dm->u.s.sdbm, fl, dbmap_foreach_remove_sdbm, &ctx, &stats);
 
+				failure = stats.error;
 				deleted = stats.deletions
 					- (stats.deletion_refused + stats.deletion_errors);
 			} else {
@@ -1230,7 +1341,7 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 
 				deleted = ctx.deleted;
 			}
-			dbmap_sdbm_error_check(dm);
+			dbmap_sdbm_end(dm, failure, ctx.ioerr);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1403,7 +1514,16 @@ dbmap_sync(dbmap_t *dm)
 	case DBMAP_MAP:
 		return 0;
 	case DBMAP_SDBM:
-		return sdbm_sync(dm->u.s.sdbm);
+		{
+			ssize_t ret;
+
+			dbmap_sdbm_begin(dm);
+			ret = sdbm_sync(dm->u.s.sdbm);
+			/* A failed sync is an I/O failure even with only errno set. */
+			dbmap_sdbm_publish(dm, -1 == ret ? (errno ? errno : EIO) : 0,
+				0, -1 == ret);
+			return ret;
+		}
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
 	}
@@ -1516,11 +1636,14 @@ dbmap_clear(dbmap_t *dm)
 		map_foreach(dm->u.m.map, free_kv, dm);
 		return TRUE;
 	case DBMAP_SDBM:
+		dbmap_sdbm_begin(dm);
 		dm->count = 0;
 		if (0 == sdbm_clear(dm->u.s.sdbm)) {
-			dm->ioerr = FALSE;
+			dbmap_sdbm_end(dm, 0, 0);
 			return TRUE;
 		}
+		/* Read-only handles reject clear before any file is truncated. */
+		dbmap_sdbm_publish(dm, errno ? errno : EIO, 0, EPERM != errno);
 		return FALSE;
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
@@ -1670,7 +1793,6 @@ dbmap_set_volatile(dbmap_t *dm, bool is_volatile)
 	case DBMAP_MAP:
 		return 0;
 	case DBMAP_SDBM:
-		dm->u.s.is_volatile = booleanize(is_volatile);
 		return sdbm_set_volatile(dm->u.s.sdbm, is_volatile);
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();

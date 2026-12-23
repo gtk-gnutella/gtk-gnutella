@@ -701,25 +701,13 @@ dbmw_set_ioerr(dbmw_t *dw, int error)
 }
 
 /*
- * Call immediately after a DBMAP operation performed with errno cleared.
- * Save errno before querying DBMAP.  A count may have to retry, so
- * leave it to the caller to publish the result.
+ * The DBMAP operation is complete and a different thread may already
+ * have replaced its shared status.  Use the caller's saved code.
  */
-static inline int
-dbmw_map_ioerr(const dbmw_t *dw)
-{
-	int error = errno;
-
-	if (!dbmap_has_ioerr(dw->dm))
-		return 0;
-
-	return error ? error : EIO;
-}
-
 static inline int
 dbmw_record_map_ioerr(dbmw_t *dw)
 {
-	int error = dbmw_map_ioerr(dw);
+	int error = dbmap_get_ioerr(dw->dm);
 
 	dbmw_set_ioerr(dw, error);
 	return error;
@@ -960,7 +948,7 @@ dbmw_count(dbmw_t *dw)
 			errno = 0;
 			ctx.keys[i].present =
 				booleanize(dbmap_contains(dw->dm, ctx.keys[i].key));
-			error = dbmw_map_ioerr(dw);
+			error = dbmap_get_ioerr(dw->dm);
 			if G_UNLIKELY(error)
 				break;
 		}
@@ -1505,7 +1493,7 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	enum dbmw_writeback mode, int *ioerr)
 {
 	dbmap_datum_t dval;
-	int error, status = 0;
+	int error, saved_errno, status = 0;
 	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(value);
 	bool ok;
 
@@ -1596,8 +1584,11 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	errno = 0;
 	ok = value->absent ?
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
-	error = ok ? 0 : dbmw_map_ioerr(dw);
+	saved_errno = errno;
+	error = dbmap_get_ioerr(dw->dm);
 	dbmw_set_ioerr_locked(dw, error);
+	if (ioerr != NULL)
+		*ioerr = error;
 
 	if (ok) {
 		/* Retire this adjustment only after the DBMAP operation succeeds. */
@@ -1606,8 +1597,6 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 		value->presence = value->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
 		value->dirty = FALSE;
 	} else if (error) {
-		if (ioerr != NULL)
-			*ioerr = error;
 		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
 			english_strerror(error));
@@ -1615,7 +1604,7 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	} else {
 		s_warning("DBMW \"%s\" error whilst %s dirty entry: %s",
 			dw->name, value->absent ? "deleting" : "flushing",
-			dbmap_strerror(dw->dm));
+			english_strerror(saved_errno ? saved_errno : EFAULT));
 		status = EFAULT;
 	}
 
@@ -2245,6 +2234,9 @@ dbmw_flush_dirty(void *key, void *value, void *data)
 
 	if (0 == error) {
 		ctx->amount++;
+		/* The requested write succeeded but an LRU flush may have failed. */
+		if (ioerr && 0 == ctx->ioerr)
+			ctx->ioerr = ioerr;
 	} else if (error != EBUSY) {
 		if (ioerr) {
 			if (0 == ctx->ioerr)
@@ -2327,11 +2319,15 @@ dbmw_sync(dbmw_t *dw, int which)
 		errno = 0;
 		ret = dbmap_sync(dw->dm);
 		if (-1 == ret) {
+			int map_error = errno ? errno : EIO;
+
 			if (0 == ioerr)
-				ioerr = errno ? errno : EIO;
+				ioerr = map_error;
 			if (0 == error)
-				error = ioerr;
+				error = map_error;
 		} else {
+			if (0 == ioerr)
+				ioerr = dbmap_get_ioerr(dw->dm);
 			amount += ret;
 			pages = ret;
 		}
@@ -3939,17 +3935,19 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 
 		errno = 0;
 		if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
+			int saved_errno = errno;
 			int error = dbmw_record_map_ioerr(dw);
 
 			/* No entry to retry.  Do not cache the key as absent. */
 			AU64_INC(&dw->lost_flush);
 			s_warning("DBMW \"%s\" %serror whilst deleting key: %s",
 				dw->name, error ? "I/O " : "",
-				error ? english_strerror(error) : dbmap_strerror(dw->dm));
+				english_strerror(error ? error :
+					(saved_errno ? saved_errno : EFAULT)));
 			DBMW_WRITE_UNLOCK(dw);
 			return;
 		}
-		dbmw_set_ioerr(dw, 0);
+		dbmw_record_map_ioerr(dw);
 
 		/*
 		 * If the maximum value length of the DB is 0, then it is used as a
@@ -4121,6 +4119,7 @@ dbmw_clear(dbmw_t *dw)
 			dbmw_set_ioerr(dw, 0);
 		} else {
 			error = errno;
+			dbmw_record_map_ioerr(dw);
 		}
 	}
 
@@ -4682,6 +4681,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	dbmw_t *dw = ctx->dw;
 	struct cache_foreach_ctx fctx;
 	size_t pruned;
+	int ioerr;
 	int sync_flags = DBMW_SYNC_CACHE;
 	func_ptr_t cb = removing ?
 		func_cast(func_ptr_t, ctx->u.cbr) : func_cast(func_ptr_t, ctx->u.cb);
@@ -4738,6 +4738,7 @@ dbmw_iterate(struct foreach_ctx *ctx,
 
 	dbmw_traversal_begin(dw);
 	dbmw_sync(dw, sync_flags);
+	ioerr = dbmw_get_ioerr(dw);
 
 	/*
 	 * The DB traversal.
@@ -4753,6 +4754,8 @@ dbmw_iterate(struct foreach_ctx *ctx,
 				dbmw_loose_foreach_trampoline, ctx);
 			pruned = 0;
 		}
+		if (!ioerr)
+			ioerr = dbmap_get_ioerr(dw->dm);
 	} else {
 		/*
 		 * Some values may be present only in the cache.  Hence we clear all
@@ -4784,6 +4787,8 @@ dbmw_iterate(struct foreach_ctx *ctx,
 			dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
 			pruned = 0;
 		}
+		if (!ioerr)
+			ioerr = dbmap_get_ioerr(dw->dm);
 
 		DBMW_WRITE_LOCK(dw);
 	}
@@ -4834,6 +4839,9 @@ dbmw_iterate(struct foreach_ctx *ctx,
 
 finished:
 	dbmw_traversal_end(dw);
+	/* A cache callback may have performed another operation on this map. */
+	if (ioerr)
+		dbmw_set_ioerr(dw, ioerr);
 	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
 		if (removing) {
 			dbg_ds_log(dw->dbg, dw, "%s: done %s iteration with %s(%p): "
