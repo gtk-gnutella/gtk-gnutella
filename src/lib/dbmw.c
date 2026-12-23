@@ -2592,12 +2592,19 @@ dbmw_thread_value(dbmw_t *dw, const dbmap_datum_t *raw, size_t *lenptr)
 	dbmw_threaded_check(dmt);
 	g_assert(raw != NULL);
 
-	if G_UNLIKELY(NULL == dmt->ret) {
-		DBMW_LOCK(dw);
-		if (NULL == dmt->ret)
-			WALLOC0_ARRAY(dmt->ret, THREAD_MAX);
-		DBMW_UNLOCK(dw);
-	}
+	/*
+	 * On a cache hit we hold the cache read lock and the object mutex.
+	 * On a miss we hold the cache write lock.  Either way only one
+	 * thread can initialize the array, and writers cannot inspect it
+	 * until we release the cache lock.
+	 */
+
+	g_assert(rwlock_is_used(&dmt->cache_lock));
+	if (!DBMW_IS_WRITE_LOCKED(dw))
+		assert_dbmw_is_locked(dw);
+
+	if G_UNLIKELY(NULL == dmt->ret)
+		WALLOC0_ARRAY(dmt->ret, THREAD_MAX);
 
 	r = &dmt->ret[stid];
 
@@ -2672,7 +2679,8 @@ dbmw_thread_value(dbmw_t *dw, const dbmap_datum_t *raw, size_t *lenptr)
 
 /**
  * Check whether a value address is that of a thread-private one returned for
- * the current thread.
+ * the current thread.  Hold the cache write lock across the check since
+ * the first private read may still be allocating the array.
  *
  * @return TRUE if address is the one returned to the current thread.
  */
@@ -2686,6 +2694,7 @@ dbmw_is_thread_value(const dbmw_t *dw, void *value)
 		unsigned stid = thread_small_id();
 
 		dbmw_threaded_check(dmt);
+		dbmw_assert_is_locked(dw);
 
 		if (NULL == dmt->ret)
 			return FALSE;			/* Thread-private value array not allocated */
@@ -2778,10 +2787,10 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 	g_assert(length <= dw->value_size);
 	g_assert(length || value == NULL);
 	g_assert(length == 0 || value);
-	g_assert_log(!dbmw_is_thread_value(dw, value),
-		"%s(): cannot write a private value", G_STRFUNC);
 
 	DBMW_WRITE_LOCK(dw);
+	g_assert_log(!dbmw_is_thread_value(dw, value),
+		"%s(): cannot write a private value", G_STRFUNC);
 
 	entry = map_lookup(dw->values, key);
 
@@ -2855,11 +2864,11 @@ dbmw_write_internal(dbmw_t *dw,
 	g_assert(length <= dw->value_size);
 	g_assert(length || value == NULL);
 	g_assert(length == 0 || value);
-	g_assert_log(!dbmw_is_thread_value(dw, value),
-		"%s(): cannot write a private value", G_STRFUNC);
 
 	AU64_INC(&dw->w_access);
 	DBMW_WRITE_LOCK(dw);
+	g_assert_log(!dbmw_is_thread_value(dw, value),
+		"%s(): cannot write a private value", G_STRFUNC);
 
 	entry = map_lookup(dw->values, key);
 
