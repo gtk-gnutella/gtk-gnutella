@@ -263,8 +263,15 @@ record_token(void *key, void *value, void *unused_u)
 	 * will be freed via free_tokdata() when the cached entry is released.
 	 */
 
-	if (!dbmw_exists_lock(db_tokdata, id->v))
+	if (!dbmw_exists_lock(db_tokdata, id->v)) {
+		if (errno != 0) {
+			/* Unknown presence.  Leave the database and count alone. */
+			dbmw_key_unlock(db_tokdata, id->v);
+			free_tokdata(VARLEN(td));
+			return;
+		}
 		gnet_stats_inc_general(GNR_DHT_CACHED_TOKENS_HELD);
+	}
 
 	dbmw_write_unlock(db_tokdata, id->v, VARLEN(td));
 

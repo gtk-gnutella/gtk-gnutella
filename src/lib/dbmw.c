@@ -91,8 +91,12 @@
  *     <read, DO NOT modify value>
  *     dbmw_key_unlock(key)           -- unlock the key, no write
  *
- *     dbmw_exists_lock(key)          -- check whether key is present
+ *     dbmw_exists_lock(key)          -- check presence, always lock the key
  *     dbmw_write_unlock(key, val)    -- create key/value, unlock
+ *
+ * Both locking lookups acquire one user lock even on I/O error.  Check
+ * errno immediately on FALSE or NULL.  On error, use dbmw_key_unlock()
+ * unless an unconditional replacement is intended.
  *
  * To simplify code that knows it will read the value and never write it back,
  * one can use:
@@ -506,7 +510,7 @@ dbmw_traversal_end(const dbmw_t *dw)
 
 /* Presence in DBMAP, independent of the logical state in the cache. */
 enum dbmw_presence {
-	DBMW_KEY_UNKNOWN,			/* Deferred write on a cache miss */
+	DBMW_KEY_UNKNOWN,			/* Blind write or failed initial lookup */
 	DBMW_KEY_MISSING,
 	DBMW_KEY_PRESENT
 };
@@ -528,6 +532,9 @@ enum dbmw_presence {
  * An entry can be present and its value still unloaded (when only an existence
  * check on the key was performed, for instance).  Such an entry is clean,
  * has no data and no valid CRC.  A loaded value can also have zero length.
+ * An unloaded entry with UNKNOWN presence holds a user lock after a
+ * failed lookup.  Neither presence nor absence can be inferred from it.
+ * Once unlocked it is reusable like any other clean cache entry.
  */
 struct cached {
 	void *data;				/**< Value data */
@@ -2937,6 +2944,26 @@ dbmw_key_unlock(dbmw_t *dw, const void *key)
 	DBMW_READ_UNLOCK(dw);
 }
 
+/*
+ * The first lookup failed, but the caller still needs a lock on the key.
+ * Use the same UNKNOWN presence as a blind write.  Leave the entry clean
+ * until the caller supplies a value, so it has no effect on dbmw_count().
+ */
+static void
+dbmw_lock_unknown(dbmw_t *dw, const void *key)
+{
+	struct cached *entry;
+
+	dbmw_assert_is_locked(dw);
+	g_assert(dw->mt != NULL);
+
+	entry = dbmw_allocate_entry(dw, key, NULL);
+	dbmw_free_value(dw, entry, TRUE);	/* May have recycled a slot */
+	entry->absent = FALSE;
+	entry->unloaded = TRUE;
+	dbmw_entry_lock(dw, entry, TRUE);
+}
+
 /**
  * Read value from underlying DBMAP.
  *
@@ -2944,28 +2971,34 @@ dbmw_key_unlock(dbmw_t *dw, const void *key)
  * @param key		the requested key
  * @param dp		where datum is written back
  *
- * @return TRUE if OK, FALSE on I/O error (logged).
+ * @return zero on success or an errno value on I/O error (logged).
  */
-static bool
+static int
 dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
 {
+	int error;
+
 	dbmw_check(dw);
 	g_assert(key != NULL);
 	g_assert(dp != NULL);
 
+	errno = 0;
 	*dp = dbmap_lookup(dw->dm, key);
+	error = errno;
 
 	if (dbmap_has_ioerr(dw->dm)) {
+		if (0 == error)
+			error = EIO;
 		DBMW_LOCK(dw);
 		dw->ioerr = TRUE;
-		dw->error = errno;
+		dw->error = error;
 		DBMW_UNLOCK(dw);
 
 		s_warning_once_per(LOG_PERIOD_SECOND,
 			"DBMW \"%s\" I/O error whilst reading entry: %s",
-			dw->name, dbmap_strerror(dw->dm));
+			dw->name, english_strerror(error));
 
-		return FALSE;
+		return error;
 	} else {
 		if G_UNLIKELY(dw->ioerr) {
 			DBMW_LOCK(dw);
@@ -2973,7 +3006,7 @@ dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
 			DBMW_UNLOCK(dw);
 		}
 
-		return TRUE;
+		return 0;
 	}
 }
 
@@ -3004,6 +3037,7 @@ dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
 	void *result, *data;
 	size_t len;
 	bool ok, wlock = FALSE;
+	int error = 0;
 
 	AU64_INC(&dw->r_access);
 	DBMW_READ_LOCK(dw);
@@ -3089,6 +3123,8 @@ found:
 			DBMW_RW_UNLOCK(dw, wlock);
 			AU64_INC(&dw->r_hits);		/* It was a hit! */
 
+			if (NULL == result && (flags & DBMW_READ_F_LOCK))
+				errno = 0;
 			return result;
 		}
 
@@ -3182,7 +3218,7 @@ fetch:
 			G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 	}
 
-	ok = dbmw_dbm_read(dw, key, &dval);
+	error = dbmw_dbm_read(dw, key, &dval);
 
 	/*
 	 * Now that we have accessed the DBMAP layer, we can write-lock the cache.
@@ -3203,14 +3239,17 @@ fetch:
 		g_assert(entry->unloaded && !entry->absent && !entry->dirty);
 	} else if (entry != NULL) {
 		AU64_INC(&dw->spurious_access);
+		error = 0;				/* The cache supersedes the lookup */
 		DBMW_DOWNGRADE_LOCK(dw);
 		wlock = FALSE;
 		goto found;
 	}
 
-	if (!ok)
+	if (error) {
+		if (NULL == pending && (flags & DBMW_READ_F_LOCK))
+			dbmw_lock_unknown(dw, key);
 		goto null;
-	else if (NULL == dval.data) {
+	} else if (NULL == dval.data) {
 		/*
 		 * Not found in DB, not an error: we return NULL...
 		 *
@@ -3244,6 +3283,9 @@ fetch:
 		goto null;	/* Returning NULL does not require a thread-private value */
 	}
 
+	if (pending != NULL)
+		entry->presence = DBMW_KEY_PRESENT;
+
 	/*
 	 * Decode before publishing the value.  On failure an existing entry
 	 * stays unloaded and the next read can try again.
@@ -3256,6 +3298,7 @@ fetch:
 		if (!dbmw_deserialize(dw, dval.data, dval.len, data)) {
 			/* Not calling value free routine on deserialization failures */
 			wfree(data, len);
+			error = EINVAL;
 
 			/*
 			 * DBMAP found the key.  Preserve the caller's lock even
@@ -3332,6 +3375,8 @@ done:
 
 	DBMW_RW_UNLOCK(dw, wlock);
 
+	if (NULL == result && (flags & DBMW_READ_F_LOCK))
+		errno = error;
 	return result;
 }
 
@@ -3421,11 +3466,10 @@ dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr)
  * is managed directly by the DBM wrapper.
  *
  * @attention
- * The key remains locked even when it is missing or its value could not
- * be deserialized.  In the latter case dbmw_exists() still returns TRUE
- * and a subsequent read will retry deserialization.  A DBMAP I/O error
- * on a cache miss can leave the key unlocked.  It is always safe to call
- * dbmw_key_unlock() after a NULL return.
+ * On a thread-safe DBMW always release one user lock, even on NULL.
+ * For NULL, errno is zero for a missing key or zero-length value,
+ * EINVAL on deserialization failure, or the error code on I/O failure.
+ * A failed lookup does not establish that the key is missing.
  *
  * @param dw		the DBM wrapper
  * @param key		the key (constant-width, determined at open time)
@@ -3460,6 +3504,13 @@ dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr)
 
 #define DBMW_EXISTS_F_LOCK	(1U << 0)	/**< Requests key lock */
 
+/* A blind write also has UNKNOWN presence but supplies a logical answer. */
+static inline bool
+dbmw_presence_unresolved(const struct cached *entry)
+{
+	return entry->unloaded && DBMW_KEY_UNKNOWN == entry->presence;
+}
+
 /**
  * Is key present in the database?
  *
@@ -3470,8 +3521,9 @@ dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr)
 static bool
 dbmw_exists_internal(dbmw_t *dw, const void *key, uint flags)
 {
-	struct cached *entry;
+	struct cached *entry, *pending = NULL;
 	bool ret, wlock = FALSE;
+	int error;
 
 	dbmw_check(dw);
 	g_assert(key);
@@ -3497,6 +3549,13 @@ found:
 		if (flags & DBMW_EXISTS_F_LOCK)
 			dbmw_entry_lock(dw, entry, wlock);
 
+		/* Recheck after waiting.  Pin the slot only for a locking probe. */
+		if (dbmw_presence_unresolved(entry)) {
+			if (flags & DBMW_EXISTS_F_LOCK)
+				pending = entry;
+			goto probe;
+		}
+
 		AU64_INC(&dw->r_hits);
 		present = !entry->absent;
 
@@ -3504,6 +3563,8 @@ found:
 
 		DBMW_RW_UNLOCK(dw, wlock);
 
+		if (!present)
+			errno = 0;
 		return present;
 	}
 
@@ -3514,19 +3575,33 @@ found:
 	 * for cache presence.
 	 */
 
+probe:
 	dbmw_map_enter(dw);
 	DBMW_READ_UNLOCK(dw);
 
-	dw->ioerr = FALSE;
+	errno = 0;
 	ret = dbmap_contains(dw->dm, key);
+	error = errno;
 
-	if (dbmap_has_ioerr(dw->dm)) {
-		dw->ioerr = TRUE;
-		dw->error = errno;
+	if (!dbmap_has_ioerr(dw->dm))
+		error = 0;
+	else if (0 == error)
+		error = EIO;
+
+	DBMW_LOCK(dw);
+	dw->ioerr = 0 != error;
+	if (error)
+		dw->error = error;
+	DBMW_UNLOCK(dw);
+
+	if (error) {
 		s_warning("DBMW \"%s\" I/O error whilst checking key existence: %s",
-			dw->name, dbmap_strerror(dw->dm));
-		dbmw_map_leave(dw);
-		return FALSE;
+			dw->name, english_strerror(error));
+		if (!(flags & DBMW_EXISTS_F_LOCK)) {
+			dbmw_map_leave(dw);
+			errno = error;
+			return FALSE;
+		}
 	}
 
 	DBMW_WRITE_LOCK(dw);
@@ -3535,11 +3610,36 @@ found:
 	wlock = TRUE;
 	entry = map_lookup(dw->values, key);
 
-	if (entry != NULL) {
+	if (pending != NULL) {
+		g_assert(entry == pending);
+		g_assert(dbmw_presence_unresolved(entry));
+	} else if (entry != NULL &&
+		((flags & DBMW_EXISTS_F_LOCK) || !dbmw_presence_unresolved(entry))
+	) {
+		/* A concurrent insertion wins.  Lock it before deciding to retry. */
 		AU64_INC(&dw->spurious_access);
 		DBMW_DOWNGRADE_LOCK(dw);
 		wlock = FALSE;
 		goto found;
+	}
+
+	if (error) {
+		if (NULL == entry)
+			dbmw_lock_unknown(dw, key);
+		ret = FALSE;
+		goto done;
+	}
+
+	if (entry != NULL) {
+		/* A plain probe must not disturb another thread's pinned read. */
+		if (pending != NULL || !dbmw_entry_is_busy(entry)) {
+			entry->presence = ret ? DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
+			entry->absent = !ret;
+			entry->unloaded = ret && 0 != dw->value_size;
+			if (ret && !entry->unloaded)
+				dbmw_update_crc32_entry(dw, entry);
+		}
+		goto done;
 	}
 
 	/*
@@ -3576,13 +3676,19 @@ found:
 		}
 	}
 
+done:
 	DBMW_WRITE_UNLOCK(dw);
 
+	if (!ret)
+		errno = error;
 	return ret;
 }
 
 /**
  * Does key exist in the database?
+ *
+ * @return TRUE if present, FALSE with errno zero if absent, or FALSE
+ * with errno set on I/O error.
  *
  * @attention
  * If the database is thread-safe and one needs to atomically determine
@@ -3594,14 +3700,15 @@ dbmw_exists(dbmw_t *dw, const void *key)
 	return dbmw_exists_internal(dw, key, 0);
 }
 
-/*
- * Does key exist in the database?
+/**
+ * Check for a key and lock it on a thread-safe DBMW.
  *
- * Regardless whether the key exists of not, the corresponding cached entry
- * is locked, to allow atomic creation of the key if needed.
+ * @return TRUE if present, FALSE with errno zero if absent, or FALSE
+ * with errno set on I/O error.
  *
- * Creation will need a dbmw_write_unlock() and it will be required
- * to dbmw_key_unlock() if we decide to not create the value.
+ * On a thread-safe DBMW always release one user lock.  On I/O error
+ * use dbmw_key_unlock() to leave the key alone or dbmw_write_unlock()
+ * to replace it regardless of whether it already exists.
  */
 bool
 dbmw_exists_lock(dbmw_t *dw, const void *key)
@@ -3611,7 +3718,7 @@ dbmw_exists_lock(dbmw_t *dw, const void *key)
 
 	/*
 	 * If the database has not been configured for thread-safety, remap
-	 * the call to dbmw_read() but warn them.
+	 * the call to dbmw_exists() but warn them.
 	 */
 
 	if G_UNLIKELY(NULL == dw->mt) {
