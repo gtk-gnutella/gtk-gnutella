@@ -644,15 +644,56 @@ dbmw_keylen(const dbmw_t *dw, const void *key)
 	}
 }
 
+/*
+ * The cache lock does not protect the I/O status.  Lookups release it
+ * before calling DBMAP.  Use the object mutex for both fields, keeping
+ * the last error code available to dbmw_strerror() after a success.
+ */
+static inline void
+dbmw_set_ioerr(dbmw_t *dw, int error)
+{
+	DBMW_LOCK(dw);
+	dw->ioerr = 0 != error;
+	if (error)
+		dw->error = error;
+	DBMW_UNLOCK(dw);
+}
+
+/*
+ * Call immediately after a DBMAP operation performed with errno cleared.
+ * Keep a local copy for the caller even if another thread changes the
+ * shared status before we return.
+ */
+static inline int
+dbmw_record_map_ioerr(dbmw_t *dw)
+{
+	int error = errno;
+
+	if (!dbmap_has_ioerr(dw->dm))
+		error = 0;
+	else if (0 == error)
+		error = EIO;
+
+	dbmw_set_ioerr(dw, error);
+	return error;
+}
+
 /**
- * Check whether I/O error has occurred during last operation.
+ * Check the shared I/O error flag.  Another thread can change it before
+ * the next call.  Use errno where the operation documents its meaning.
  */
 bool
 dbmw_has_ioerr(const dbmw_t *dw)
 {
+	bool ioerr;
+
 	dbmw_check(dw);
 
-	return dw->ioerr;
+	DBMW_LOCK(dw);
+	ioerr = dw->ioerr;
+	DBMW_UNLOCK(dw);
+
+	return ioerr;
 }
 
 /**
@@ -694,9 +735,15 @@ dbmw_dirty_count(const dbmw_t *dw)
 const char *
 dbmw_strerror(const dbmw_t *dw)
 {
+	int error;
+
 	dbmw_check(dw);
 
-	return english_strerror(dw->error);
+	DBMW_LOCK(dw);
+	error = dw->error;
+	DBMW_UNLOCK(dw);
+
+	return english_strerror(error);
 }
 
 /**
@@ -2224,11 +2271,7 @@ dbmw_sync(dbmw_t *dw, int which)
 	}
 
 	/* A later successful write may have cleared an earlier I/O error. */
-	DBMW_LOCK(dw);
-	dw->ioerr = 0 != ioerr;
-	if (ioerr)
-		dw->error = ioerr;
-	DBMW_UNLOCK(dw);
+	dbmw_set_ioerr(dw, ioerr);
 
 	if (error) {
 		errno = error;
@@ -3020,30 +3063,15 @@ dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
 
 	errno = 0;
 	*dp = dbmap_lookup(dw->dm, key);
-	error = errno;
+	error = dbmw_record_map_ioerr(dw);
 
-	if (dbmap_has_ioerr(dw->dm)) {
-		if (0 == error)
-			error = EIO;
-		DBMW_LOCK(dw);
-		dw->ioerr = TRUE;
-		dw->error = error;
-		DBMW_UNLOCK(dw);
-
+	if (error) {
 		s_warning_once_per(LOG_PERIOD_SECOND,
 			"DBMW \"%s\" I/O error whilst reading entry: %s",
 			dw->name, english_strerror(error));
-
-		return error;
-	} else {
-		if G_UNLIKELY(dw->ioerr) {
-			DBMW_LOCK(dw);
-			dw->ioerr = FALSE;
-			DBMW_UNLOCK(dw);
-		}
-
-		return 0;
 	}
+
+	return error;
 }
 
 /**
@@ -3617,18 +3645,7 @@ probe:
 
 	errno = 0;
 	ret = dbmap_contains(dw->dm, key);
-	error = errno;
-
-	if (!dbmap_has_ioerr(dw->dm))
-		error = 0;
-	else if (0 == error)
-		error = EIO;
-
-	DBMW_LOCK(dw);
-	dw->ioerr = 0 != error;
-	if (error)
-		dw->error = error;
-	DBMW_UNLOCK(dw);
+	error = dbmw_record_map_ioerr(dw);
 
 	if (error) {
 		s_warning("DBMW \"%s\" I/O error whilst checking key existence: %s",
@@ -3838,19 +3855,19 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 		}
 
-		dw->ioerr = FALSE;
+		errno = 0;
 		if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
+			int error = dbmw_record_map_ioerr(dw);
+
 			/* No entry to retry.  Do not cache the key as absent. */
-			if (dbmap_has_ioerr(dw->dm)) {
-				dw->ioerr = TRUE;
-				dw->error = errno;
-			}
 			AU64_INC(&dw->lost_flush);
 			s_warning("DBMW \"%s\" %serror whilst deleting key: %s",
-				dw->name, dw->ioerr ? "I/O " : "", dbmap_strerror(dw->dm));
+				dw->name, error ? "I/O " : "",
+				error ? english_strerror(error) : dbmap_strerror(dw->dm));
 			DBMW_WRITE_UNLOCK(dw);
 			return;
 		}
+		dbmw_set_ioerr(dw, 0);
 
 		/*
 		 * If the maximum value length of the DB is 0, then it is used as a
@@ -4019,10 +4036,7 @@ dbmw_clear(dbmw_t *dw)
 		ok = dbmap_clear(dw->dm);
 		if (ok) {
 			dbmw_clear_cache(dw);
-
-			DBMW_LOCK(dw);
-			dw->ioerr = FALSE;
-			DBMW_UNLOCK(dw);
+			dbmw_set_ioerr(dw, 0);
 		} else {
 			error = errno;
 		}
@@ -4876,13 +4890,7 @@ dbmw_all_keys(dbmw_t *dw)
 
 	errno = 0;
 	keys = dbmap_all_keys(dw->dm);
-	error = dbmap_has_ioerr(dw->dm) ? (errno ? errno : EIO) : 0;
-
-	DBMW_LOCK(dw);
-	dw->ioerr = 0 != error;
-	if (error)
-		dw->error = error;
-	DBMW_UNLOCK(dw);
+	error = dbmw_record_map_ioerr(dw);
 
 	if (error && keys != NULL) {
 		dbmap_free_all_keys(dw->dm, keys);
