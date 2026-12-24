@@ -3206,6 +3206,260 @@ dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
 #define DBMW_READ_F_LOCK	(1U << 1)	/**< Requests a cache record lock */
 
 /**
+ * Read an already loaded cached entry.
+ *
+ * The cache is read-locked on entry and unlocked upon return.  If a
+ * user lock was requested, it has already been taken on the entry.
+ */
+static void *
+dbmw_read_cached(dbmw_t *dw, const void *key, struct cached *entry,
+	size_t *lenptr, uint flags, const char *caller)
+{
+	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+	dbmap_datum_t dval;
+	void *result;
+	bool ok;
+
+	if (ct != NULL)
+		CACHED_LOCK(ct);
+
+	if (0 == (flags & DBMW_READ_F_PRIVATE) || entry->absent) {
+		if (lenptr != NULL)
+			*lenptr = entry->len;
+
+		if (!entry->absent)
+			dbmw_verify_crc32_entry(dw, key, entry, ct != NULL);
+
+		if (ct != NULL) {
+			/*
+			 * If we have a cached threaded entry that is being read via
+			 * a plain dbmw_read() call and ends up being locked by another
+			 * thread, we need to warn them.
+			 *
+			 * Then, to avoid the thread getting inconsistent data, we
+			 * need to act as if it had requested a private read.
+			 */
+
+			if (
+				0 == (flags & DBMW_READ_F_LOCK) &&
+				ct->ulock != NULL && usrlock_is_held(ct->ulock) &&
+				!usrlock_is_owned(ct->ulock)
+			) {
+				flags |= DBMW_READ_F_PRIVATE;
+				s_carp_once("%s(): DBMW \"%s\" "
+					"getting already locked key by %s",
+					caller, dw->name,
+					thread_id_name(usrlock_owner(ct->ulock)));
+				goto read_private;
+			}
+
+			CACHED_UNLOCK(ct);
+		}
+
+		result = entry->data;
+		DBMW_READ_UNLOCK(dw);
+		AU64_INC(&dw->r_hits);		/* It was a hit! */
+
+		if (NULL == result && (flags & DBMW_READ_F_LOCK))
+			errno = 0;
+		return result;
+	}
+
+read_private:
+
+	/*
+	 * Continuing here with a found cached entry means we're doing a
+	 * private read (and therefore we're not attempting to lock
+	 * the cached entry).
+	 */
+
+	g_assert_log(flags & DBMW_READ_F_PRIVATE, "flags=0x%x", flags);
+	g_assert_log(!(flags & DBMW_READ_F_LOCK), "flags=0x%x", flags);
+	g_assert_log(ct != NULL,
+		"%s(): non multi-threaded entry in thread-safe DBMW", caller);
+	g_assert(dw->mt != NULL);
+
+	/*
+	 * Entry is cached and not absent (or was locked by another thread).
+	 *
+	 * We need to user-lock the entry to be able to get an exclusive
+	 * access, then we'll serialize the cached value and deserialize
+	 * a private copy for the requesting thread.
+	 */
+
+	CACHED_UNLOCK(ct);
+
+	dbmw_entry_lock(dw, entry, FALSE);
+
+	/* The previous owner may have deleted the value whilst we waited. */
+	if (entry->absent) {
+		dbmw_entry_unlock(dw, entry);
+		goto null;
+	}
+
+	DBMW_LOCK(dw);
+
+	ok = dbmw_serialize(dw, dw->mb, entry, &dval, caller);
+
+	/*
+	 * Whilst the value is user-locked, we have full exclusive
+	 * access to the data hence verify its CRC32 to make sure
+	 * the record has not been accidentally tampered with.
+	 */
+
+	if (ok) {
+		uint32 crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
+
+		if G_UNLIKELY(crc32 != ct->crc32) {
+			dbmw_report_bad_crc32(dw, key, ct, crc32, caller);
+			ok = FALSE;
+		}
+	}
+
+	dbmw_entry_unlock(dw, entry);
+
+	if (!ok) {
+		DBMW_UNLOCK(dw);
+		goto null;
+	}
+
+	result = dbmw_thread_value(dw, &dval, lenptr);
+	DBMW_UNLOCK(dw);
+
+	if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING)) {
+		dbg_ds_log(dw->dbg, dw, "%s: reusing cached for %s key=%s",
+			caller, entry->dirty ? "dirty" : "clean",
+			dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+	}
+
+	DBMW_READ_UNLOCK(dw);
+	AU64_INC(&dw->r_hits);		/* It was a hit (no I/O done) */
+
+	return result;
+
+null:
+	if (lenptr != NULL)
+		*lenptr = 0;
+
+	DBMW_READ_UNLOCK(dw);
+	return NULL;
+}
+
+/**
+ * Record a negative lookup from DBMAP.
+ *
+ * The cache is write-locked.  A non-NULL entry is the pinned unloaded
+ * entry being fetched.
+ */
+static void
+dbmw_read_absent(dbmw_t *dw, const void *key, struct cached *entry,
+	uint flags, const char *caller)
+{
+	if (entry != NULL) {
+		entry->unloaded = FALSE;
+		entry->absent = TRUE;
+		entry->presence = DBMW_KEY_MISSING;
+	} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
+		entry = dbmw_alloc_cached(dw->mt != NULL);
+		entry->absent = TRUE;
+		(void) dbmw_allocate_entry(dw, key, entry);
+
+		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
+			dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
+				caller, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		}
+
+		/*
+		 * There should be no contention here since we just allocated
+		 * a new cached entry.
+		 */
+
+		if (flags & DBMW_READ_F_LOCK)
+			dbmw_entry_lock(dw, entry, TRUE);
+	}
+}
+
+/**
+ * Decode and cache a value fetched from DBMAP.
+ *
+ * The cache is write-locked.  A non-NULL entry is the pinned unloaded
+ * entry being fetched, which must be filled in place.
+ *
+ * @return the loaded cache entry, or NULL on deserialization failure.
+ */
+static struct cached *
+dbmw_read_load(dbmw_t *dw, const void *key, struct cached *entry,
+	const dbmap_datum_t *dval, uint flags, const char *caller)
+{
+	bool pending = entry != NULL;
+	void *data;
+	size_t len;
+
+	if (pending)
+		entry->presence = DBMW_KEY_PRESENT;
+
+	/*
+	 * Decode before publishing the value.  On failure an existing entry
+	 * stays unloaded and the next read can try again.
+	 */
+
+	if (dw->unpack != NULL) {
+		len = dw->value_size;
+		data = walloc(len);
+
+		if (!dbmw_deserialize(dw, dval->data, dval->len, data)) {
+			/* Not calling value free routine on deserialization failures */
+			wfree(data, len);
+
+			/*
+			 * DBMAP found the key.  Preserve the caller's lock even
+			 * though we could not decode the value.  A pending entry
+			 * is already locked and must not be locked a second time.
+			 */
+
+			if (!pending && (flags & DBMW_READ_F_LOCK)) {
+				entry = dbmw_alloc_cached(TRUE);
+				entry->unloaded = TRUE;
+				dbmw_entry_lock(dw, entry, TRUE);
+				(void) dbmw_allocate_entry(dw, key, entry);
+			}
+			return NULL;
+		}
+	} else {
+		g_assert(dw->value_size >= dval->len);
+		len = dval->len;
+		data = len ? wcopy(dval->data, len) : NULL;
+	}
+
+	g_assert((len != 0) == (data != NULL));
+	g_assert(len <= MAX_INT_VAL(uint32));
+
+	if (NULL == entry)
+		entry = dbmw_alloc_cached(dw->mt != NULL);
+
+	entry->data = data;
+	entry->len = len;
+
+	if (pending) {
+		entry->unloaded = FALSE;
+		dbmw_update_crc32_entry(dw, entry);
+	} else {
+		if (flags & DBMW_READ_F_LOCK)
+			dbmw_entry_lock(dw, entry, TRUE);
+		(void) dbmw_allocate_entry(dw, key, entry);
+	}
+
+	if (dbg_ds_debugging(dw->dbg, 4, DBG_DSF_CACHING)) {
+		dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s%s",
+			caller, entry->dirty ? "dirty" : "clean",
+			dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+			entry->absent ? " (absent)" : "");
+	}
+
+	return entry;
+}
+
+/**
  * Read value from database file, returning a pointer to the allocated
  * deserialized data.
  *
@@ -3223,325 +3477,114 @@ dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
 	struct cached *entry, *pending = NULL;
 	uint64 gen;
 	dbmap_datum_t dval;
-	struct cached_threaded *ct;
-	void *result, *data;
-	size_t len;
-	bool ok, wlock = FALSE;
-	int error = 0;
+	void *result;
+	int error;
 
 	AU64_INC(&dw->r_access);
 	DBMW_READ_LOCK(dw);
 
 	entry = map_lookup(dw->values, key);
 
-found:
-	/* At this point we only hold the DBMW read lock on the cache */
+	for (;;) {
+		/* We hold the cache read lock at the start of each iteration. */
 
-	if (entry != NULL) {
-		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
-			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s%s",
-				G_STRFUNC, entry->dirty ? "dirty" : "clean",
-				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (absent)" : "",
-				(flags & DBMW_READ_F_LOCK) ? " (will lock)" : "");
-		}
-
-		/*
-		 * Pin an unloaded entry whilst fetching its value without the
-		 * cache lock.  Waiting for the user lock can drop the cache lock,
-		 * so check again afterwards.  The previous owner may have loaded,
-		 * overwritten or deleted the value.
-		 */
-
-		if ((flags & DBMW_READ_F_LOCK) || (entry->mt && entry->unloaded)) {
-			dbmw_entry_lock(dw, entry, FALSE);
-			if (!entry->unloaded && !(flags & DBMW_READ_F_LOCK))
-				dbmw_entry_unlock(dw, entry);
-		}
-
-		if (entry->unloaded) {
-			pending = entry;
-			goto fetch;
-		}
-
-		ct = dbmw_cast_to_cached_threaded(entry);
-
-		/*
-		 * We only need to lock the cached entry if we do not own the
-		 * write lock on the cache: when the cache is write-locked, we
-		 * have exclusive access to the DBMW cache and locking the
-		 * entry would be redundant.
-		 */
-
-		if (ct != NULL && !wlock)
-			CACHED_LOCK(ct);
-
-		if (0 == (flags & DBMW_READ_F_PRIVATE) || entry->absent) {
-			if (lenptr != NULL)
-				*lenptr = entry->len;
-
-			if (!entry->absent)
-				dbmw_verify_crc32_entry(dw, key, entry, ct != NULL);
-
-			if (ct != NULL && !wlock) {
-				/*
-				 * If we have a cached threaded entry that is being read via
-				 * a plain dbmw_read() call and ends up being locked by another
-				 * thread, we need to warn them.
-				 *
-				 * Then, to avoid the thread getting inconsistent data, we
-				 * need to act as if it had requested a private read.
-				 */
-
-				if (
-					0 == (flags & DBMW_READ_F_LOCK) &&
-					ct->ulock != NULL && usrlock_is_held(ct->ulock) &&
-					!usrlock_is_owned(ct->ulock)
-				) {
-					flags |= DBMW_READ_F_PRIVATE;
-					s_carp_once("%s(): DBMW \"%s\" "
-						"getting already locked key by %s",
-						G_STRFUNC, dw->name,
-						thread_id_name(usrlock_owner(ct->ulock)));
-					goto read_private;
-				}
-
-				CACHED_UNLOCK(ct);
+		if (entry != NULL) {
+			if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
+				dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s%s",
+					G_STRFUNC, entry->dirty ? "dirty" : "clean",
+					dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+					entry->absent ? " (absent)" : "",
+					(flags & DBMW_READ_F_LOCK) ? " (will lock)" : "");
 			}
-
-			result = entry->data;
-			DBMW_RW_UNLOCK(dw, wlock);
-			AU64_INC(&dw->r_hits);		/* It was a hit! */
-
-			if (NULL == result && (flags & DBMW_READ_F_LOCK))
-				errno = 0;
-			return result;
-		}
-
-	read_private:
-
-		/*
-		 * Continuing here with a found cached entry means we're doing a
-		 * private read (and therefore we're not attempting to lock the
-		 * cached entry).
-		 */
-
-		g_assert_log(flags & DBMW_READ_F_PRIVATE, "flags=0x%x", flags);
-		g_assert_log(!(flags & DBMW_READ_F_LOCK), "flags=0x%x", flags);
-		g_assert_log(ct != NULL,
-			"%s(): non multi-threaded entry in thread-safe DBMW", G_STRFUNC);
-		g_assert(dw->mt != NULL);
-
-		/*
-		 * Entry is cached and not absent.
-		 *
-		 * We need to user-lock the entry to be able to get an exclusive
-		 * access, then we'll serialize the cached value and deserialize
-		 * a private copy for the requesting thread.
-		 */
-
-		CACHED_UNLOCK(ct);
-
-		dbmw_entry_lock(dw, entry, FALSE);
-
-		/* The previous owner may have deleted the value whilst we waited. */
-		if (entry->absent) {
-			dbmw_entry_unlock(dw, entry);
-			goto null;
-		}
-
-		DBMW_LOCK(dw);
-
-		{
-			void *value;
-
-			ok = dbmw_serialize(dw, dw->mb, entry, &dval, G_STRFUNC);
 
 			/*
-			 * Whilst the value is user-locked, we have full exclusive
-			 * access to the data hence verify its CRC32 to make sure
-			 * the record has not been accidentally tampered with.
+			 * Pin an unloaded entry whilst fetching its value without the
+			 * cache lock.  Waiting for the user lock can drop the cache lock,
+			 * so check again afterwards.  The previous owner may have loaded,
+			 * overwritten or deleted the value.
 			 */
 
-			if (ok) {
-				uint32 crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
-
-				if G_UNLIKELY(crc32 != ct->crc32) {
-					dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
-					ok = FALSE;
-				}
+			if ((flags & DBMW_READ_F_LOCK) || (entry->mt && entry->unloaded)) {
+				dbmw_entry_lock(dw, entry, FALSE);
+				if (!entry->unloaded && !(flags & DBMW_READ_F_LOCK))
+					dbmw_entry_unlock(dw, entry);
 			}
 
-			dbmw_entry_unlock(dw, entry);
+			if (!entry->unloaded)
+				return dbmw_read_cached(dw, key, entry,
+					lenptr, flags, G_STRFUNC);
 
-			if (!ok) {
-				DBMW_UNLOCK(dw);
-				goto null;
-			}
-
-			value = dbmw_thread_value(dw, &dval, lenptr);
-			DBMW_UNLOCK(dw);
-
-			if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING)) {
-				dbg_ds_log(dw->dbg, dw, "%s: reusing cached for %s key=%s",
-					G_STRFUNC, entry->dirty ? "dirty" : "clean",
-					dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-			}
-
-			DBMW_READ_UNLOCK(dw);
-			AU64_INC(&dw->r_hits);		/* It was a hit (no I/O done) */
-
-			return value;
+			pending = entry;
 		}
-	}
 
-fetch:
-	gen = dw->remove_gen;
-	dbmw_map_enter(dw);
-	DBMW_READ_UNLOCK(dw);
+		gen = dw->remove_gen;
+		dbmw_map_enter(dw);
+		DBMW_READ_UNLOCK(dw);
 
-	/*
-	 * Reading from the DB is done without any cache lock to avoid deadlocks.
-	 */
+		/*
+		 * Reading from the DB is done without any cache lock to avoid deadlocks.
+		 */
 
-	if (dbg_ds_debugging(dw->dbg, 7, DBG_DSF_CACHING)) {
-		dbg_ds_log(dw->dbg, dw, "%s: reading key=%s",
-			G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-	}
+		if (dbg_ds_debugging(dw->dbg, 7, DBG_DSF_CACHING)) {
+			dbg_ds_log(dw->dbg, dw, "%s: reading key=%s",
+				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+		}
 
-	error = dbmw_dbm_read(dw, key, &dval);
+		error = dbmw_dbm_read(dw, key, &dval);
 
-	/*
-	 * Now that we have accessed the DBMAP layer, we can write-lock the cache.
-	 *
-	 * On a miss, another thread may have installed an entry, possibly
-	 * unloaded.  Go through the normal locking path in that case.
-	 * A pinned entry, on the other hand, must be filled in place.
-	 */
+		/*
+		 * Now that we have accessed the DBMAP layer, we can write-lock
+		 * the cache.
+		 *
+		 * On a miss, another thread may have installed an entry, possibly
+		 * unloaded.  Go through the normal locking path in that case.
+		 * A pinned entry, on the other hand, must be filled in place.
+		 */
 
-	DBMW_WRITE_LOCK(dw);
-	dbmw_map_leave(dw);
+		DBMW_WRITE_LOCK(dw);
+		dbmw_map_leave(dw);
 
-	wlock = TRUE;
-	entry = map_lookup(dw->values, key);
+		entry = map_lookup(dw->values, key);
 
-	/* A locked removal could have invalidated this uncached result. */
-	if (NULL == entry && !error && gen != dw->remove_gen) {
-		g_assert(NULL == pending);
-		DBMW_DOWNGRADE_LOCK(dw);
-		wlock = FALSE;
-		goto fetch;
-	}
+		/* A locked removal could have invalidated this uncached result. */
+		if (NULL == entry && !error && gen != dw->remove_gen) {
+			g_assert(NULL == pending);
+			DBMW_DOWNGRADE_LOCK(dw);
+			continue;
+		}
 
-	if (pending != NULL) {
-		g_assert(entry == pending);
-		g_assert(entry->unloaded && !entry->absent && !entry->dirty);
-	} else if (entry != NULL) {
+		if (pending != NULL) {
+			g_assert(entry == pending);
+			g_assert(entry->unloaded && !entry->absent && !entry->dirty);
+			break;
+		}
+
+		if (NULL == entry)
+			break;
+
+		/* The cache supersedes the lookup, including any I/O error. */
 		AU64_INC(&dw->spurious_access);
-		error = 0;				/* The cache supersedes the lookup */
 		DBMW_DOWNGRADE_LOCK(dw);
-		wlock = FALSE;
-		goto found;
 	}
+
+	/* We now hold the cache write lock, even on a failed DBMAP lookup. */
 
 	if (error) {
 		if (NULL == pending && (flags & DBMW_READ_F_LOCK))
 			dbmw_lock_unknown(dw, key);
 		goto null;
-	} else if (NULL == dval.data) {
-		/*
-		 * Not found in DB, not an error: we return NULL...
-		 *
-		 * If we need to lock, or the value size is 0, then we allocate a
-		 * cache entry.
-		 */
-
-		if (pending != NULL) {
-			entry->unloaded = FALSE;
-			entry->absent = TRUE;
-			entry->presence = DBMW_KEY_MISSING;
-		} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
-			entry = dbmw_alloc_cached(dw->mt != NULL);
-			entry->absent = TRUE;
-			(void) dbmw_allocate_entry(dw, key, entry);
-
-			if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
-				dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
-					G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-			}
-
-			/*
-			 * There should be no contention here since we just allocated
-			 * a new cached entry.
-			 */
-
-			if (flags & DBMW_READ_F_LOCK)
-				dbmw_entry_lock(dw, entry, wlock);
-		}
-
-		goto null;	/* Returning NULL does not require a thread-private value */
 	}
 
-	if (pending != NULL)
-		entry->presence = DBMW_KEY_PRESENT;
-
-	/*
-	 * Decode before publishing the value.  On failure an existing entry
-	 * stays unloaded and the next read can try again.
-	 */
-
-	if (dw->unpack != NULL) {
-		len = dw->value_size;
-		data = walloc(len);
-
-		if (!dbmw_deserialize(dw, dval.data, dval.len, data)) {
-			/* Not calling value free routine on deserialization failures */
-			wfree(data, len);
-			error = EINVAL;
-
-			/*
-			 * DBMAP found the key.  Preserve the caller's lock even
-			 * though we could not decode the value.  A pending entry
-			 * is already locked and must not be locked a second time.
-			 */
-
-			if (NULL == pending && (flags & DBMW_READ_F_LOCK)) {
-				entry = dbmw_alloc_cached(TRUE);
-				entry->unloaded = TRUE;
-				dbmw_entry_lock(dw, entry, TRUE);
-				(void) dbmw_allocate_entry(dw, key, entry);
-			}
-			goto null;
-		}
-	} else {
-		g_assert(dw->value_size >= dval.len);
-		len = dval.len;
-		data = len ? wcopy(dval.data, len) : NULL;
+	if (NULL == dval.data) {
+		dbmw_read_absent(dw, key, entry, flags, G_STRFUNC);
+		goto null;
 	}
 
-	g_assert((len != 0) == (data != NULL));
-	g_assert(len <= MAX_INT_VAL(uint32));
+	entry = dbmw_read_load(dw, key, entry, &dval, flags, G_STRFUNC);
 
-	if (NULL == entry)
-		entry = dbmw_alloc_cached(dw->mt != NULL);
-
-	entry->data = data;
-	entry->len = len;
-
-	if (pending != NULL) {
-		entry->unloaded = FALSE;
-		dbmw_update_crc32_entry(dw, entry);
-	} else {
-		if (flags & DBMW_READ_F_LOCK)
-			dbmw_entry_lock(dw, entry, TRUE);
-		(void) dbmw_allocate_entry(dw, key, entry);
-	}
-
-	if (dbg_ds_debugging(dw->dbg, 4, DBG_DSF_CACHING)) {
-		dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s%s",
-			G_STRFUNC, entry->dirty ? "dirty" : "clean",
-			dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-			entry->absent ? " (absent)" : "");
+	if (NULL == entry) {
+		error = EINVAL;
+		goto null;
 	}
 
 	/*
@@ -3572,7 +3615,7 @@ done:
 	if (pending != NULL && pending->mt && !(flags & DBMW_READ_F_LOCK))
 		dbmw_entry_unlock(dw, pending);
 
-	DBMW_RW_UNLOCK(dw, wlock);
+	DBMW_WRITE_UNLOCK(dw);
 
 	if (NULL == result && (flags & DBMW_READ_F_LOCK))
 		errno = error;
