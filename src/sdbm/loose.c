@@ -55,6 +55,8 @@
 
 struct loose_type {
 	bool deleting;		/* Whether we're traversing for deleting */
+	sdbm_loose_guard_t guard;	/* Optional outer lock for locked callbacks */
+	void *guard_arg;
 	union {
 		sdbm_cb_t cb;	/* Normal callback */
 		sdbm_cbr_t cbr;	/* Removing callback */
@@ -118,6 +120,43 @@ loose_deleted(struct sdbm_pair *pv, int pcnt, int n)
 	}
 }
 
+/*
+ * The outer lock must always be taken before the database lock and
+ * released after it.  The page stays wired, but its contents may change.
+ */
+static void
+loose_guard(struct loose_vars *v, bool lock)
+{
+	assert_sdbm_locked(v->db);
+	g_assert(v->type->guard != NULL);
+
+	sdbm_unsynchronize(v->db);
+	(*v->type->guard)(lock, v->type->guard_arg);
+	sdbm_synchronize(v->db);
+}
+
+/*
+ * Refresh and validate a wired page after dropping the database lock.
+ */
+static bool
+loose_refresh(struct loose_vars *v, const char *pag)
+{
+	ulong bad_pages = v->db->bad_pages;
+
+	if (!lru_wired_refresh(v->db, pag)) {
+		if (bad_pages != v->db->bad_pages)
+			v->stats->malformed_pages++;
+		else
+			v->stats->unreadable_pages++;
+		return FALSE;
+	}
+	if G_UNLIKELY(!sdbm_chkpage(pag)) {
+		v->stats->malformed_pages++;
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /**
  * Process the page, loosely.
  *
@@ -144,6 +183,16 @@ loose_process(struct loose_vars *v,
 	assert_sdbm_locked(v->db);
 	g_assert(pag != NULL);
 	g_assert(cnt > 0);
+
+	if (locked && v->type->guard != NULL) {
+		loose_guard(v, TRUE);
+		if (!loose_refresh(v, pag))
+			goto release;
+		cnt = paircount(pag);
+		if (0 == cnt)
+			goto release;
+		cur_mstamp = lru_wired_mstamp(v->db, pag);
+	}
 
 	/*
 	 * Read the whole page whilst we hold the lock, computing a vector that
@@ -175,20 +224,7 @@ loose_process(struct loose_vars *v,
 		v->stats->locked++;
 
 restart:
-
-	/*
-	 * Avoid re-processing page that keeps getting modified too many times.
-	 *
-	 * If we have to restart too often, simply grab the lock to process
-	 * the page -- that will guarantee no concurrent modification can happen.
-	 */
-
-	if G_UNLIKELY(restarted++ > LOOSE_RESTART_MAX && !locked) {
-		assert_sdbm_locked(v->db);
-		cur_mstamp = lru_wired_mstamp(v->db, pag);
-		v->stats->locked++;
-		locked = TRUE;		/* Keep DB locked throughout page processing now */
-	}
+	restarted++;
 
 	/*
 	 * Process each of the key/value pairs, skipping already processed keys
@@ -362,17 +398,17 @@ restart:
 					hset_insert(v->seen, uint_to_pointer(pv[i].khash));
 			}
 
-			/* Reload page before using it again */
-			{
-				ulong bad_pages = v->db->bad_pages;
+			/*
+			 * A busy page eventually requires locked callbacks even
+			 * without DBM_F_ALLKEYS.  Take the outer lock before
+			 * refreshing the page and rebuilding the pair vector.
+			 */
 
-				if (!lru_wired_refresh(v->db, pag)) {
-					if (bad_pages != v->db->bad_pages)
-						v->stats->malformed_pages++;
-					else
-						v->stats->unreadable_pages++;
-					break;
-				}
+			if G_UNLIKELY(!locked && restarted > LOOSE_RESTART_MAX) {
+				if (v->type->guard != NULL)
+					loose_guard(v, TRUE);
+				locked = TRUE;
+				v->stats->locked++;
 			}
 
 			/*
@@ -381,10 +417,8 @@ restart:
 			 * processing.  It's a loose iteration anyway.
 			 */
 
-			if G_UNLIKELY(!sdbm_chkpage(pag)) {
-				v->stats->malformed_pages++;
+			if (!loose_refresh(v, pag))
 				break;
-			}
 			cur_cnt = readpairv(v->db, pag, pv, cnt, TRUE);
 			if (cur_cnt != MIN(cnt, paircount(pag))) {
 				v->stats->malformed_pages++;
@@ -402,9 +436,12 @@ restart:
 done:
 	WFREE_ARRAY(pv, cnt);
 
+release:
 	assert_sdbm_locked(v->db);
 
-	if (locked)
+	if (locked && v->type->guard != NULL)
+		loose_guard(v, FALSE);
+	else if (locked)
 		sdbm_synchronize_yield(v->db);	/* Let other threads breathe */
 
 	return kept;
@@ -691,6 +728,7 @@ sdbm_loose_foreach_stats(DBM *db, int flags, sdbm_cb_t cb, void *arg,
 	sdbm_check(db);
 	g_assert(stats != NULL);
 
+	type.guard = NULL;
 	type.deleting = FALSE;
 	type.u.cb = cb;
 
@@ -749,6 +787,7 @@ sdbm_loose_foreach_remove_stats(DBM *db, int flags, sdbm_cbr_t cb, void *arg,
 	g_assert(cb != NULL);
 	g_assert(stats != NULL);
 
+	type.guard = NULL;
 	type.deleting = TRUE;
 	type.u.cbr = cb;
 
@@ -822,5 +861,58 @@ sdbm_loose_foreach_remove(DBM *db, int flags, sdbm_cbr_t cb, void *arg)
 }
 
 #endif	/* LRU */
+
+/**
+ * Like the loose iterators with statistics.
+ *
+ * Supply exactly one callback ("cb" or "cbr", which will define
+ * whether we're iterating for processing or for removing).
+ *
+ * If we have to invoke the callback  with the database locked, bracket
+ * the locked section with guard(TRUE, guard_arg) and guard(FALSE, guard_arg).
+ * The guard itself is always invoked with the database unlocked.
+ */
+size_t
+sdbm_loose_foreach_guarded(DBM *db, int flags, sdbm_cb_t cb, sdbm_cbr_t cbr,
+	void *arg, struct sdbm_loose_stats *stats,
+	sdbm_loose_guard_t guard, void *guard_arg)
+{
+#ifdef LRU
+	struct loose_type type;
+#else
+	size_t n;
+#endif
+
+	sdbm_check(db);
+	g_assert(stats != NULL);
+	g_assert((cb != NULL) != (cbr != NULL));
+#ifdef THREADS
+	g_assert(NULL == guard || !sdbm_is_locked(db));
+#endif
+
+#ifdef LRU
+	type.guard = guard;
+	type.guard_arg = guard_arg;
+	type.deleting = cbr != NULL;
+	if (type.deleting)
+		type.u.cbr = cbr;
+	else
+		type.u.cb = cb;
+
+	return loose_iterate(db, &type, arg, flags, stats, G_STRFUNC);
+#else
+	/* Without LRU the loose iterators use a single locked cursor. */
+	s_carp_once("%s(): no LRU cache support, using strict iterator", G_STRFUNC);
+	if (guard != NULL)
+		(*guard)(TRUE, guard_arg);
+	if (cbr != NULL)
+		n = sdbm_loose_foreach_remove_stats(db, flags, cbr, arg, stats);
+	else
+		n = sdbm_loose_foreach_stats(db, flags, cb, arg, stats);
+	if (guard != NULL)
+		(*guard)(FALSE, guard_arg);
+	return n;
+#endif
+}
 
 /* vi: set ts=4 sw=4 cindent: */

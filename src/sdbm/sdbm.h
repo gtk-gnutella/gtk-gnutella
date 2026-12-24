@@ -224,6 +224,9 @@ size_t sdbm_loose_foreach_remove(DBM *, int, sdbm_cbr_t, void *);
  * Undocumented calls (not listed in sdbm.3) -- RAM, 2015-09-23
  */
 
+typedef void (*sdbm_loose_guard_t)(bool lock, void *arg);
+size_t sdbm_loose_foreach_guarded(DBM *, int, sdbm_cb_t, sdbm_cbr_t,
+	void *, struct sdbm_loose_stats *, sdbm_loose_guard_t, void *);
 size_t sdbm_loose_foreach_stats(DBM *, int, sdbm_cb_t, void *,
 	struct sdbm_loose_stats *);
 size_t sdbm_loose_foreach_remove_stats(DBM *, int, sdbm_cbr_t, void *,

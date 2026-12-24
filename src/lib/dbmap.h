@@ -110,6 +110,9 @@ size_t dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg);
 size_t dbmap_foreach_remove_extended(const dbmap_t *dm, dbmap_cbr_t cbr,
 	dbmap_removed_t done, void *arg);
 
+typedef void (*dbmap_iter_guard_t)(bool lock, void *arg);
+size_t dbmap_loose_foreach_guarded(const dbmap_t *dm, bool all,
+	dbmap_cb_t cb, dbmap_cbr_t cbr, void *arg, dbmap_iter_guard_t guard);
 void dbmap_loose_foreach(const dbmap_t *dm,
 	bool all, dbmap_cb_t cb, void *arg);
 size_t dbmap_loose_foreach_remove(const dbmap_t *dm,

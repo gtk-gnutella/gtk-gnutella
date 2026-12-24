@@ -62,10 +62,6 @@
 
 #include "override.h"			/* Must be the last header included */
 
-#define DBMAP_F_ITER_LOOSE		(1 << 0)	/* Requesting loose iteration */
-#define DBMAP_F_ITER_ALLKEYS	(1 << 1)	/* Want all keys */
-#define DBMAP_F_ITER_CHECKED	(1 << 2)	/* Report unreadable values */
-
 enum dbmap_magic { DBMAP_MAGIC = 0x5890dc4fU };
 
 struct dbmap_io_status {
@@ -1436,10 +1432,11 @@ dbmap_foreach_remove_strict(const datum key, const datum value, void *arg)
  * @param dm		the DBMAP object on which we're iterating
  * @param cb		the callback to invoke for each item
  * @param arg		additional callback argument
- * @param flags		flags for SDBM iterator
+ * @param checked	report unreadable values
  */
 static void
-dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
+dbmap_foreach_internal(const dbmap_t *dm,
+	dbmap_cb_t cb, void *arg, bool checked)
 {
 	struct foreach_ctx ctx;
 
@@ -1448,7 +1445,7 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 
 	ctx.u.cb = cb;
 	ctx.arg = arg;
-	ctx.checked = 0 != (flags & DBMAP_F_ITER_CHECKED);
+	ctx.checked = checked;
 
 	switch (dm->type) {
 	case DBMAP_MAP:
@@ -1456,27 +1453,12 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 		break;
 	case DBMAP_SDBM:
 		{
-			int failure = 0;
-
 			ctx.dm = dm;
 			ctx.ioerr = 0;
 			dbmap_sdbm_begin(dm);
-
-			if (flags & DBMAP_F_ITER_LOOSE) {
-				struct sdbm_loose_stats stats;
-				int fl = 0;
-
-				if (flags & DBMAP_F_ITER_ALLKEYS)
-					fl = DBM_F_ALLKEYS;
-
-				sdbm_loose_foreach_stats(dm->u.s.sdbm, fl,
-					dbmap_foreach_sdbm, &ctx, &stats);
-				failure = stats.error;
-			} else {
-				sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
-					dbmap_foreach_sdbm, &ctx);
-			}
-			dbmap_sdbm_end(dm, failure, ctx.ioerr);
+			sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
+				dbmap_foreach_sdbm, &ctx);
+			dbmap_sdbm_end(dm, 0, ctx.ioerr);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1491,7 +1473,66 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 void
 dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
 {
-	dbmap_foreach_internal(dm, cb, arg, 0);
+	dbmap_foreach_internal(dm, cb, arg, FALSE);
+}
+
+/**
+ * Supply exactly one of "cb" and "cbr".
+ *
+ * If "cb" is supplied, we're iterating for processing, if "cbr" is supplied,
+ * we're iterating for deleting selected entries.
+ *
+ * When callbacks have to run under a backend lock, invoke guard(TRUE, arg)
+ * before taking it and guard(FALSE, arg) after dropping it.  A memory map
+ * locks the whole walk.  SDBM can limit this to individual pages.
+ *
+ * @return the number of deletions.
+ */
+size_t
+dbmap_loose_foreach_guarded(const dbmap_t *dm, bool all,
+	dbmap_cb_t cb, dbmap_cbr_t cbr, void *arg, dbmap_iter_guard_t guard)
+{
+	size_t deleted = 0;
+
+	dbmap_check(dm);
+	g_assert((cb != NULL) != (cbr != NULL));
+
+	if (DBMAP_MAP == dm->type) {
+		if (guard != NULL)
+			(*guard)(TRUE, arg);
+
+		if (cbr != NULL)
+			deleted = dbmap_foreach_remove(dm, cbr, arg);
+		else
+			dbmap_foreach(dm, cb, arg);
+
+		if (guard != NULL)
+			(*guard)(FALSE, arg);
+	} else {
+		struct sdbm_loose_stats stats;
+		struct foreach_ctx ctx;
+
+		ZERO(&ctx);
+		ctx.dm = dm;
+		ctx.arg = arg;
+		if (cbr != NULL)
+			ctx.u.cbr = cbr;
+		else
+			ctx.u.cb = cb;
+
+		dbmap_sdbm_begin(dm);
+
+		sdbm_loose_foreach_guarded(dm->u.s.sdbm, all ? DBM_F_ALLKEYS : 0,
+			cb != NULL ? dbmap_foreach_sdbm : NULL,
+			cbr != NULL ? dbmap_foreach_remove_sdbm : NULL,
+			&ctx, &stats, guard, arg);
+
+		dbmap_sdbm_end(dm, stats.error, ctx.ioerr);
+		deleted = stats.deletions
+			- (stats.deletion_refused + stats.deletion_errors);
+	}
+
+	return deleted;
 }
 
 /**
@@ -1505,12 +1546,7 @@ dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg)
 void
 dbmap_loose_foreach(const dbmap_t *dm, bool all, dbmap_cb_t cb, void *arg)
 {
-	int flags = DBMAP_F_ITER_LOOSE;
-
-	if (all)
-		flags |= DBMAP_F_ITER_ALLKEYS;
-
-	dbmap_foreach_internal(dm, cb, arg, flags);
+	(void) dbmap_loose_foreach_guarded(dm, all, cb, NULL, arg, NULL);
 }
 
 /**
@@ -1521,13 +1557,13 @@ dbmap_loose_foreach(const dbmap_t *dm, bool all, dbmap_cb_t cb, void *arg)
  * @param cbr		the callback to invoke for each item
  * @param done		the optional notification callback to our caller
  * @param arg		additional callback argument
- * @param flags		flags for SDBM iterator
+ * @param checked	report unreadable values
  *
  * @return the amount of items deleted
  */
 static size_t
 dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
-	dbmap_removed_t done, void *arg, int flags)
+	dbmap_removed_t done, void *arg, bool checked)
 {
 	size_t deleted = 0;
 	struct foreach_ctx ctx;
@@ -1538,7 +1574,7 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
 	ctx.u.cbr = cbr;
 	ctx.done = done;
 	ctx.arg = arg;
-	ctx.checked = 0 != (flags & DBMAP_F_ITER_CHECKED);
+	ctx.checked = checked;
 
 	switch (dm->type) {
 	case DBMAP_MAP:
@@ -1550,40 +1586,21 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
 		break;
 	case DBMAP_SDBM:
 		{
-			int failure = 0;
-
 			ctx.dm = dm;
 			ctx.ioerr = 0;
+			ctx.deleted = 0;
+			ctx.failure = 0;
 			dbmap_sdbm_begin(dm);
 
-			if (flags & DBMAP_F_ITER_LOOSE) {
-				struct sdbm_loose_stats stats;
-				int fl = 0;
-
-				if (flags & DBMAP_F_ITER_ALLKEYS)
-					fl = DBM_F_ALLKEYS;
-
-				sdbm_loose_foreach_remove_stats(
-					dm->u.s.sdbm, fl, dbmap_foreach_remove_sdbm, &ctx, &stats);
-
-				failure = stats.error;
-				deleted = stats.deletions
-					- (stats.deletion_refused + stats.deletion_errors);
-			} else {
-				ctx.deleted = 0;
-				ctx.failure = 0;
-
-				/*
-				 * Let the checked iterator see unreadable values so
-				 * DBMW can distinguish a skipped key from a cache-only
-				 * insertion when it visits untraversed dirty entries.
-				 */
-				sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
-					dbmap_foreach_remove_strict, &ctx);
-				deleted = ctx.deleted;
-				failure = ctx.failure;
-			}
-			dbmap_sdbm_end(dm, failure, ctx.ioerr);
+			/*
+			 * Let the checked iterator see unreadable values so
+			 * DBMW can distinguish a skipped key from a cache-only
+			 * insertion when it visits untraversed dirty entries.
+			 */
+			sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
+				dbmap_foreach_remove_strict, &ctx);
+			deleted = ctx.deleted;
+			dbmap_sdbm_end(dm, ctx.failure, ctx.ioerr);
 		}
 		break;
 	case DBMAP_MAXTYPE:
@@ -1603,7 +1620,7 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
 size_t
 dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
 {
-	return dbmap_foreach_remove_internal(dm, cbr, NULL, arg, 0);
+	return dbmap_foreach_remove_internal(dm, cbr, NULL, arg, FALSE);
 }
 
 /**
@@ -1622,8 +1639,8 @@ dbmap_foreach_remove_extended(const dbmap_t *dm, dbmap_cbr_t cbr,
 	dbmap_removed_t done, void *arg)
 {
 	g_assert(done != NULL);
-	return dbmap_foreach_remove_internal(dm, cbr, done, arg,
-		DBMAP_F_ITER_CHECKED);
+
+	return dbmap_foreach_remove_internal(dm, cbr, done, arg, TRUE);
 }
 
 /**
@@ -1641,12 +1658,7 @@ size_t
 dbmap_loose_foreach_remove(const dbmap_t *dm,
 	bool all, dbmap_cbr_t cbr, void *arg)
 {
-	int flags = DBMAP_F_ITER_LOOSE;
-
-	if (all)
-		flags |= DBMAP_F_ITER_ALLKEYS;
-
-	return dbmap_foreach_remove_internal(dm, cbr, NULL, arg, flags);
+	return dbmap_loose_foreach_guarded(dm, all, NULL, cbr, arg, NULL);
 }
 
 /*
@@ -1711,7 +1723,7 @@ dbmap_copy(dbmap_t *from, dbmap_t *to)
 
 	ctx.to = to;
 	ctx.error = 0;
-	dbmap_foreach_internal(from, dbmap_copy_entry, &ctx, DBMAP_F_ITER_CHECKED);
+	dbmap_foreach_internal(from, dbmap_copy_entry, &ctx, TRUE);
 	error = ctx.error ? ctx.error : dbmap_get_ioerr(from);
 	errno = error;
 	return 0 == error;
