@@ -44,6 +44,11 @@
  *     dbmw_delete(key)      -- delete key
  *     dbmw_exists(key)      -- check whether key is present
  *
+ * Without serialization, dbmw_write(dw, key, NULL, 0) stores an empty
+ * value.  Reads and iterator callbacks report NULL and a length of zero
+ * for that value.  Use dbmw_exists() to test for key presence.  With
+ * serialization, even an empty byte stream is passed to the unpacker.
+ *
  * There are also high-level iterators to invoke callbacks on all the items
  * present in the database:
  *
@@ -3209,8 +3214,8 @@ dbmw_dbm_read(dbmw_t *dw, const void *key, dbmap_datum_t *dp)
  * @param lenptr	if non-NULL, writes length of (deserialized) value
  * @param flags		operating flags
  *
- * @return pointer to value, or NULL if it was either not found or the
- * deserialization failed.
+ * @return pointer to value, or NULL for an empty raw value, a missing
+ * key or a failed read.
  */
 static void *
 dbmw_read_internal(dbmw_t *dw, const void *key, size_t *lenptr, uint flags)
@@ -3587,8 +3592,8 @@ done:
  * @param key		the key (constant-width, determined at open time)
  * @param lenptr	if non-NULL, writes length of (deserialized) value
  *
- * @return pointer to value, or NULL if it was either not found or the
- * deserialization failed.
+ * @return pointer to value, or NULL for an empty raw value, a missing
+ * key or a failed read.
  */
 void *
 dbmw_read(dbmw_t *dw, const void *key, size_t *lenptr)
@@ -3623,8 +3628,8 @@ dbmw_read(dbmw_t *dw, const void *key, size_t *lenptr)
  * @param key		the key (constant-width, determined at open time)
  * @param lenptr	if non-NULL, writes length of (deserialized) value
  *
- * @return pointer to value, or NULL if it was either not found or the
- * deserialization failed.
+ * @return pointer to value, or NULL for an empty raw value, a missing
+ * key or a failed read.
  */
 void *
 dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr)
@@ -3669,8 +3674,8 @@ dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr)
  * @param key		the key (constant-width, determined at open time)
  * @param lenptr	if non-NULL, writes length of (deserialized) value
  *
- * @return pointer to value, or NULL if it was either not found or the
- * deserialization failed.
+ * @return pointer to value, or NULL for an empty raw value, a missing
+ * key or a failed read.
  */
 void *
 dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr)
@@ -4419,7 +4424,7 @@ dbmw_foreach_uncached(bool removing, void *key, dbmap_datum_t *d, void *arg)
 {
 	struct foreach_ctx *ctx = arg;
 	dbmw_t *dw = ctx->dw;
-	void *data = d->data;
+	void *data = d->len ? d->data : NULL;	/* As for a loaded cache entry */
 	size_t len = d->len;
 	bool status;
 

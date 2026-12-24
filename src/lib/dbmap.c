@@ -56,6 +56,7 @@
 #include "stringify.h"			/* For compact_time() */
 #include "thread.h"
 #include "unsigned.h"			/* For size_is_non_negative() */
+#include "vmm.h"				/* For vmm_trap_page() */
 #include "walloc.h"
 
 #include "sdbm/sdbm.h"
@@ -824,6 +825,7 @@ dbmap_map_unlock(const dbmap_t *dm)
 
 /**
  * Insert a key/value pair in the DB map.
+ * A zero length stores an empty value, even when value.data is NULL.
  *
  * @return success status.
  */
@@ -840,15 +842,14 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 			void *ovalue;
 			bool found;
 
-			WALLOC(d);
-
-			if (value.data != NULL) {
-				d->data = wcopy(value.data, value.len);
-				d->len = value.len;
-			} else {
-				d->data = NULL;
-				d->len = 0;
+			if G_UNLIKELY(value.len != 0 && NULL == value.data) {
+				errno = EINVAL;
+				return FALSE;
 			}
+
+			WALLOC(d);
+			d->len = value.len;
+			d->data = value.len ? wcopy(value.data, value.len) : NULL;
 
 			dbmap_map_lock(dm);
 			found = map_lookup_extended(dm->u.m.map, key, &okey, &ovalue);
@@ -978,6 +979,21 @@ dbmap_contains(dbmap_t *dm, const void *key)
 	return FALSE;
 }
 
+/**
+ * Like SDBM, distinguish an empty value from a missing key.  Only put
+ * the trap page in the returned datum, never in the map-owned copy.
+ */
+static inline dbmap_datum_t
+dbmap_map_datum(const dbmap_datum_t *d)
+{
+	dbmap_datum_t value = *d;
+
+	if (0 == value.len)
+		value.data = deconstify_pointer(vmm_trap_page());
+
+	return value;
+}
+
 /*
  * Called with the map locked.  Another thread can replace or remove
  * the value as soon as we unlock, hence we must copy the bytes as well.
@@ -986,25 +1002,28 @@ static void *
 dbmap_thread_value(dbmap_t *dm, const dbmap_datum_t *d)
 {
 	dbmap_datum_t *r;
-	size_t size = MAX((size_t) 1, d->len);	/* Preserve non-NULL empty values */
+
+	g_assert(d->len != 0);
 
 	if G_UNLIKELY(NULL == dm->u.m.returned)
 		WALLOC0_ARRAY(dm->u.m.returned, THREAD_MAX);
 
 	r = &dm->u.m.returned[thread_small_id()];
-	if (r->len != size) {
+	if (r->len != d->len) {
 		if (r->data != NULL)
 			wfree(r->data, r->len);
-		r->data = walloc(size);
-		r->len = size;
+		r->data = walloc(d->len);
+		r->len = d->len;
 	}
-	if (d->len != 0)
-		memcpy(r->data, d->data, d->len);
+	memcpy(r->data, d->data, d->len);
 	return r->data;
 }
 
 /**
  * Lookup a key in the DB map.
+ *
+ * A missing key or lookup error yields { NULL, 0 }.  A present key
+ * always yields non-NULL data.  Never dereference it when len is zero.
  *
  * On a thread-safe memory map, the returned data belong to the map and
  * remain valid until the next lookup by this thread on the same map or
@@ -1025,8 +1044,8 @@ dbmap_lookup(dbmap_t *dm, const void *key)
 			dbmap_map_lock(dm);
 			d = map_lookup(dm->u.m.map, key);
 			if (d != NULL) {
-				result = *d;
-				if (dm->thread_safe && d->data != NULL)
+				result = dbmap_map_datum(d);
+				if (dm->thread_safe && d->len != 0)
 					result.data = dbmap_thread_value(dm, d);
 			}
 			dbmap_map_unlock(dm);
@@ -1282,10 +1301,10 @@ struct foreach_ctx {
 static void
 dbmap_foreach_trampoline(void *key, void *value, void *arg)
 {
-	dbmap_datum_t *d = value;
+	dbmap_datum_t d = dbmap_map_datum(value);
 	struct foreach_ctx *ctx = arg;
 
-	(*ctx->u.cb)(key, d, ctx->arg);
+	(*ctx->u.cb)(key, &d, ctx->arg);
 }
 
 /**
@@ -1294,17 +1313,17 @@ dbmap_foreach_trampoline(void *key, void *value, void *arg)
 static bool
 dbmap_foreach_remove_trampoline(void *key, void *value, void *arg)
 {
-	dbmap_datum_t *d = value;
+	dbmap_datum_t d = dbmap_map_datum(value);
 	struct foreach_ctx *ctx = arg;
 	bool to_remove;
 
-	to_remove = (*ctx->u.cbr)(key, d, ctx->arg);
+	to_remove = (*ctx->u.cbr)(key, &d, ctx->arg);
 
 	if (to_remove) {
 		/* Returning TRUE commits the removal from an in-memory map. */
 		if (ctx->done != NULL)
 			(*ctx->done)(TRUE, ctx->arg);
-		free_kv(key, d, deconstify_pointer(ctx->dm));
+		free_kv(key, value, deconstify_pointer(ctx->dm));
 	}
 
 	return to_remove;
