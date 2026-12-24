@@ -429,9 +429,12 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 	 * the database is persistent and it can grow very large on disk, but still
 	 * holding only a few values per page.  Being able to get a fresh start
 	 * occasionally is a plus.
+	 *
+	 * When compacting asynchronously, another thread could insert a key
+	 * between dbmw_count() and dbmw_clear().  Always rebuild in that case.
 	 */
 
-	if (0 == dbmw_count(dw)) {
+	if (!async && 0 == dbmw_count(dw)) {
 		if (dbstore_debug > 1) {
 			g_debug("DBSTORE clearing database DBMW \"%s\"", dbmw_name(dw));
 		}
@@ -474,6 +477,9 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
  * The aim is to reduce the disk size of the database since it can grow very
  * large after many insertions and deletions, with most pages being empty or
  * holding only a few keys.
+ *
+ * The caller must exclude concurrent updates.  Otherwise use
+ * dbstore_compact_async() to avoid clearing a newly inserted key.
  */
 void
 dbstore_compact(dbmw_t *dw)
