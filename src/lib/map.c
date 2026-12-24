@@ -444,6 +444,62 @@ map_thread_safe(const map_t *m)
 }
 
 /**
+ * Lock the map to allow a sequence of operations to be atomically
+ * conducted.
+ *
+ * It is possible to lock the map several times as long as each locking
+ * is paired with a corresponding unlocking in the execution flow.
+ *
+ * The table must have been marked for thread-safety already.
+ */
+void
+map_lock(map_t *m)
+{
+	const char *type = NULL;
+
+	map_check(m);
+
+	switch (m->type) {
+	case MAP_HASH:
+		htable_lock(m->u.ht);
+		return;
+	case MAP_ORDERED_HASH:
+		type = "ordered hash";
+		break;
+	case MAP_PATRICIA:
+		type = "PATRICIA";
+		break;
+	case MAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+
+	s_error("%s(): %s implementation is not thread-safe yet", G_STRFUNC, type);
+}
+
+/**
+ * Release lock on the map.
+ *
+ * The map must have been marked thread-safe already and locked by the
+ * calling thread.
+ */
+void
+map_unlock(map_t *m)
+{
+	map_check(m);
+
+	switch (m->type) {
+	case MAP_HASH:
+		htable_unlock(m->u.ht);
+		return;
+	case MAP_ORDERED_HASH:
+	case MAP_PATRICIA:
+		s_error("%s(): map cannot have been locked", G_STRFUNC);
+	case MAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+}
+
+/**
  * Structure used to handle foreach() trampoline for PATRICIA.
  */
 struct pat_foreach {
