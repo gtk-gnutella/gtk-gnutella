@@ -83,6 +83,7 @@ struct dbmap {
 	union {
 		struct {
 			map_t *map;
+			dbmap_datum_t *returned;	/* Lookup buffers by thread ID */
 		} m;
 		struct {
 			DBM *sdbm;
@@ -807,6 +808,24 @@ dbmap_sdbm_set_name(const dbmap_t *dm, const char *name)
 	sdbm_set_name(dm->u.s.sdbm, name);
 }
 
+/*
+ * Only an htable can be made thread-safe by map_thread_safe().
+ * Its mutex is recursive, so we can hold it across several map calls.
+ */
+static inline void
+dbmap_map_lock(const dbmap_t *dm)
+{
+	if (dm->thread_safe)
+		map_lock(dm->u.m.map);
+}
+
+static inline void
+dbmap_map_unlock(const dbmap_t *dm)
+{
+	if (dm->thread_safe)
+		map_unlock(dm->u.m.map);
+}
+
 /**
  * Insert a key/value pair in the DB map.
  *
@@ -835,6 +854,7 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 				d->len = 0;
 			}
 
+			dbmap_map_lock(dm);
 			found = map_lookup_extended(dm->u.m.map, key, &okey, &ovalue);
 			if (found) {
 				dbmap_datum_t *od = ovalue;
@@ -848,6 +868,7 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 
 				map_insert(dm->u.m.map, dkey, d);
 			}
+			dbmap_map_unlock(dm);
 		}
 		break;
 	case DBMAP_SDBM:
@@ -893,6 +914,7 @@ dbmap_remove(dbmap_t *dm, const void *key)
 			void *dvalue;
 			bool found;
 
+			dbmap_map_lock(dm);
 			found = map_lookup_extended(dm->u.m.map, key, &dkey, &dvalue);
 			if (found) {
 				dbmap_datum_t *d;
@@ -904,6 +926,7 @@ dbmap_remove(dbmap_t *dm, const void *key)
 					wfree(d->data, d->len);
 				WFREE(d);
 			}
+			dbmap_map_unlock(dm);
 		}
 		break;
 	case DBMAP_SDBM:
@@ -959,8 +982,37 @@ dbmap_contains(dbmap_t *dm, const void *key)
 	return FALSE;
 }
 
+/*
+ * Called with the map locked.  Another thread can replace or remove
+ * the value as soon as we unlock, hence we must copy the bytes as well.
+ */
+static void *
+dbmap_thread_value(dbmap_t *dm, const dbmap_datum_t *d)
+{
+	dbmap_datum_t *r;
+	size_t size = MAX((size_t) 1, d->len);	/* Preserve non-NULL empty values */
+
+	if G_UNLIKELY(NULL == dm->u.m.returned)
+		WALLOC0_ARRAY(dm->u.m.returned, THREAD_MAX);
+
+	r = &dm->u.m.returned[thread_small_id()];
+	if (r->len != size) {
+		if (r->data != NULL)
+			wfree(r->data, r->len);
+		r->data = walloc(size);
+		r->len = size;
+	}
+	if (d->len != 0)
+		memcpy(r->data, d->data, d->len);
+	return r->data;
+}
+
 /**
  * Lookup a key in the DB map.
+ *
+ * On a thread-safe memory map, the returned data belong to the map and
+ * remain valid until the next lookup by this thread on the same map or
+ * until the map is released or destroyed.
  */
 dbmap_datum_t
 dbmap_lookup(dbmap_t *dm, const void *key)
@@ -974,13 +1026,14 @@ dbmap_lookup(dbmap_t *dm, const void *key)
 		{
 			dbmap_datum_t *d;
 
+			dbmap_map_lock(dm);
 			d = map_lookup(dm->u.m.map, key);
-			if (d)
-				result = *d;		/* struct copy */
-			else {
-				result.data = NULL;
-				result.len = 0;
+			if (d != NULL) {
+				result = *d;
+				if (dm->thread_safe && d->data != NULL)
+					result.data = dbmap_thread_value(dm, d);
 			}
+			dbmap_map_unlock(dm);
 		}
 		break;
 	case DBMAP_SDBM:
@@ -1027,6 +1080,30 @@ dbmap_implementation(const dbmap_t *dm)
 	return NULL;
 }
 
+/*
+ * Free the wrapper and its thread-private storage.
+ */
+static void
+dbmap_free(dbmap_t *dm)
+{
+	if (DBMAP_MAP == dm->type && dm->u.m.returned != NULL) {
+		unsigned i;
+
+		for (i = 0; i < THREAD_MAX; i++) {
+			dbmap_datum_t *r = &dm->u.m.returned[i];
+
+			if (r->data != NULL)
+				wfree(r->data, r->len);
+		}
+		WFREE_ARRAY_NULL(dm->u.m.returned, THREAD_MAX);
+	}
+	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
+		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
+	dm->type = DBMAP_MAXTYPE;
+	dm->magic = 0;
+	WFREE(dm);
+}
+
 /**
  * Release the map encapsulation, returning the underlying implementation
  * object (will need to be cast back to the proper type for perusal).
@@ -1039,12 +1116,7 @@ dbmap_release(dbmap_t *dm)
 	dbmap_check(dm);
 
 	implementation = dbmap_implementation(dm);
-
-	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
-		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
-	dm->type = DBMAP_MAXTYPE;
-	dm->magic = 0;
-	WFREE(dm);
+	dbmap_free(dm);
 
 	return implementation;
 }
@@ -1097,11 +1169,7 @@ dbmap_destroy(dbmap_t *dm)
 		g_assert_not_reached();
 	}
 
-	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
-		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
-	dm->type = DBMAP_MAXTYPE;
-	dm->magic = 0;
-	WFREE(dm);
+	dbmap_free(dm);
 }
 
 struct insert_ctx {
