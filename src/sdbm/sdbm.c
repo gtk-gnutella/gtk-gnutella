@@ -1254,10 +1254,26 @@ rebuild_delete(DBM *db, datum key)
 	errno = saved_errno;
 }
 
+/*
+ * Return the original diagnostic across the unlock.  In particular,
+ * retrying a deletion after a failed page flush may find the key already
+ * gone.  The caller relies on errno remaining zero in that case.
+ */
+static int
+sdbm_update_failed(DBM *db, int error)
+{
+	if (error != 0)
+		sdbm_rebuild_fail(db, error);
+	sdbm_unsynchronize(db);
+	errno = error;
+	return -1;
+}
+
 /**
  * Delete key from the database.
  *
- * @return -1 on error with errno set, 0 if OK.
+ * @return 0 on success, -1 with errno zero for a missing key, or -1
+ * with errno set on error.
  */
 int
 sdbm_delete(DBM *db, datum key)
@@ -1324,8 +1340,8 @@ sdbm_delete(DBM *db, datum key)
 	/* FALL THROUGH */
 
 done:
-	if (-1 == status && errno != 0)
-		sdbm_rebuild_fail(db, errno);
+	if (-1 == status)
+		return sdbm_update_failed(db, errno);
 	sdbm_return(db, status);
 }
 
@@ -1541,11 +1557,8 @@ sdbm_store(DBM *db, datum key, datum val, int flags)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, flags, NULL);
-	if (-1 == r) {
-		if (0 == errno)
-			errno = EIO;
-		sdbm_rebuild_fail(db, errno);
-	}
+	if (-1 == r)
+		return sdbm_update_failed(db, errno ? errno : EIO);
 
 	sdbm_return(db, r);
 }
@@ -1570,11 +1583,8 @@ sdbm_replace(DBM *db, datum key, datum val, bool *existed)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, DBM_REPLACE, existed);
-	if (-1 == r) {
-		if (0 == errno)
-			errno = EIO;
-		sdbm_rebuild_fail(db, errno);
-	}
+	if (-1 == r)
+		return sdbm_update_failed(db, errno ? errno : EIO);
 
 	sdbm_return(db, r);
 }

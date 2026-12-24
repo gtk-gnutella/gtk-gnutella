@@ -529,7 +529,7 @@ dbmw_traversal_end(const dbmw_t *dw)
 
 /* Presence in DBMAP, independent of the logical state in the cache. */
 enum dbmw_presence {
-	DBMW_KEY_UNKNOWN,			/* Blind write or failed initial lookup */
+	DBMW_KEY_UNKNOWN,			/* Blind write, failed lookup or failed write */
 	DBMW_KEY_MISSING,
 	DBMW_KEY_PRESENT
 };
@@ -883,6 +883,25 @@ dbmw_account(dbmw_t *dw, const struct cached *entry, int direction)
 		dw->cached += direction * delta;
 	}
 	dw->count_gen++;
+}
+
+/*
+ * SDBM can change its key count before reporting a failed write or
+ * deletion.  Keep the logical value dirty and let dbmw_count() determine
+ * whether the key is still in DBMAP.  Do not probe a failing DB here.
+ *
+ * Even an already UNKNOWN key must advance count_gen: a concurrent
+ * count may have probed the key just before this write changed the map.
+ * The same locking requirements as for dbmw_account() apply.
+ */
+static void
+dbmw_forget_presence(dbmw_t *dw, struct cached *entry)
+{
+	g_assert(entry->dirty);
+
+	dbmw_account(dw, entry, -1);
+	entry->presence = DBMW_KEY_UNKNOWN;
+	dbmw_account(dw, entry, +1);
 }
 
 struct dbmw_count_key {
@@ -1589,6 +1608,9 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	dbmw_set_ioerr_locked(dw, error);
 	if (ioerr != NULL)
 		*ioerr = error;
+
+	if (!ok && mode != DBMW_WB_IMMEDIATE)
+		dbmw_forget_presence(dw, value);
 
 	if (ok) {
 		/* Retire this adjustment only after the DBMAP operation succeeds. */
@@ -2734,6 +2756,9 @@ dbmw_write_immediately(dbmw_t *dw, const void *key, void *value, size_t length,
 			 */
 
 			dbmw_fill_entry(dw, entry, value, length, FALSE);
+			/* Only these failures reached DBMAP, using tmp above. */
+			if (EIO == error || EFAULT == error)
+				dbmw_forget_presence(dw, entry);
 			hash_list_moveto_tail(dw->keys, key);
 			dbmw_flush_error(dw, error, FALSE, G_STRFUNC);
 			return FALSE;
