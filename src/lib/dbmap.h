@@ -70,6 +70,7 @@ typedef size_t (*dbmap_keylen_t)(const void *key);
  */
 typedef void (*dbmap_cb_t)(void *key, dbmap_datum_t *value, void *u);
 typedef bool (*dbmap_cbr_t)(void *key, dbmap_datum_t *value, void *u);
+typedef void (*dbmap_removed_t)(bool success, void *u);
 
 /**
  * Creation interface.
@@ -106,6 +107,8 @@ size_t dbmap_count(const dbmap_t *dm);
 
 void dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg);
 size_t dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg);
+size_t dbmap_foreach_remove_extended(const dbmap_t *dm, dbmap_cbr_t cbr,
+	dbmap_removed_t done, void *arg);
 
 void dbmap_loose_foreach(const dbmap_t *dm,
 	bool all, dbmap_cb_t cb, void *arg);

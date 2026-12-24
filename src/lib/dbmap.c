@@ -64,7 +64,7 @@
 
 #define DBMAP_F_ITER_LOOSE		(1 << 0)	/* Requesting loose iteration */
 #define DBMAP_F_ITER_ALLKEYS	(1 << 1)	/* Want all keys */
-#define DBMAP_F_ITER_CHECKED	(1 << 2)	/* Copy must not skip unreadable data */
+#define DBMAP_F_ITER_CHECKED	(1 << 2)	/* Report unreadable values */
 
 enum dbmap_magic { DBMAP_MAGIC = 0x5890dc4fU };
 
@@ -1205,10 +1205,11 @@ struct foreach_ctx {
 	} u;
 	void *arg;
 	const dbmap_t *dm;		/* Used by SDBM and removal iterators */
+	dbmap_removed_t done;	/* Strict removal completion, if any */
 	size_t deleted;			/* Successful strict SDBM deletions */
 	int failure;			/* First strict deletion failure */
 	int ioerr;				/* First error before a nested callback */
-	bool checked;			/* Require a complete copy */
+	bool checked;			/* Detect incomplete traversal */
 };
 
 /**
@@ -1235,8 +1236,12 @@ dbmap_foreach_remove_trampoline(void *key, void *value, void *arg)
 
 	to_remove = (*ctx->u.cbr)(key, d, ctx->arg);
 
-	if (to_remove)
+	if (to_remove) {
+		/* Returning TRUE commits the removal from an in-memory map. */
+		if (ctx->done != NULL)
+			(*ctx->done)(TRUE, ctx->arg);
 		free_kv(key, d, deconstify_pointer(ctx->dm));
+	}
 
 	return to_remove;
 }
@@ -1312,15 +1317,44 @@ dbmap_foreach_remove_strict(const datum key, const datum value, void *arg)
 {
 	struct foreach_ctx *ctx = arg;
 	DBM *sdbm = ctx->dm->u.s.sdbm;
+	bool ok, report;
+
+	/*
+	 * A NULL datum can arrive without a recorded SDBM I/O error.
+	 * Mark the traversal incomplete even then.  There is no value to
+	 * offer to the predicate and no deletion to report to "done".
+	 */
+	if (NULL == value.dptr) {
+		if (!ctx->ioerr) {
+			ctx->ioerr = sdbm_get_ioerr(sdbm);
+			if (!ctx->ioerr)
+				ctx->ioerr = EIO;
+		}
+		return;
+	}
 
 	if (!dbmap_foreach_remove_sdbm(key, value, arg))
 		return;
 
 	errno = 0;
-	if (0 == sdbm_deletekey(sdbm)) {
+	ok = 0 == sdbm_deletekey(sdbm);
+	report = !ok && 0 == ctx->failure;
+
+	if (ok)
 		ctx->deleted++;
-	} else if (0 == ctx->failure) {
+	else if (report)
 		ctx->failure = errno ? errno : EIO;
+
+	/* The page may have moved.  Neither key nor value is usable here. */
+
+	if (ctx->done != NULL) {
+		/* Complete this removal request, including a failed deletion. */
+		if (0 == ctx->ioerr)
+			ctx->ioerr = sdbm_get_ioerr(sdbm);
+		(*ctx->done)(ok, ctx->arg);
+	}
+
+	if (report) {
 		s_critical("%s(): SDBM \"%s\": key deletion failed: %s (%s)",
 			G_STRFUNC, sdbm_name(sdbm),
 			symbolic_errno(ctx->failure), english_strerror(ctx->failure));
@@ -1417,14 +1451,15 @@ dbmap_loose_foreach(const dbmap_t *dm, bool all, dbmap_cb_t cb, void *arg)
  *
  * @param dm		the DBMAP object on which we're iterating
  * @param cbr		the callback to invoke for each item
+ * @param done		the optional notification callback to our caller
  * @param arg		additional callback argument
  * @param flags		flags for SDBM iterator
  *
  * @return the amount of items deleted
  */
 static size_t
-dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
-	int flags)
+dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
+	dbmap_removed_t done, void *arg, int flags)
 {
 	size_t deleted = 0;
 	struct foreach_ctx ctx;
@@ -1433,7 +1468,9 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 	g_assert(cbr);
 
 	ctx.u.cbr = cbr;
+	ctx.done = done;
 	ctx.arg = arg;
+	ctx.checked = 0 != (flags & DBMAP_F_ITER_CHECKED);
 
 	switch (dm->type) {
 	case DBMAP_MAP:
@@ -1467,7 +1504,13 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 			} else {
 				ctx.deleted = 0;
 				ctx.failure = 0;
-				sdbm_foreach(dm->u.s.sdbm, DBM_F_SKIP,
+
+				/*
+				 * Let the checked iterator see unreadable values so
+				 * DBMW can distinguish a skipped key from a cache-only
+				 * insertion when it visits untraversed dirty entries.
+				 */
+				sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
 					dbmap_foreach_remove_strict, &ctx);
 				deleted = ctx.deleted;
 				failure = ctx.failure;
@@ -1492,7 +1535,27 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 size_t
 dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
 {
-	return dbmap_foreach_remove_internal(dm, cbr, arg, 0);
+	return dbmap_foreach_remove_internal(dm, cbr, NULL, arg, 0);
+}
+
+/**
+ * Like dbmap_foreach_remove().
+ *
+ * Additionally, for each TRUE decision (removal of entry), call "done"
+ * exactly once, synchronously, before advancing the cursor.  The original
+ * key and value may already be invalid at the time the callback is issued.
+ * Do not re-enter the map from the "done" callback.
+ *
+ * Unreadable SDBM values invoke neither callback.  The caller can detect
+ * the incomplete traversal through dbmap_get_ioerr().
+ */
+size_t
+dbmap_foreach_remove_extended(const dbmap_t *dm, dbmap_cbr_t cbr,
+	dbmap_removed_t done, void *arg)
+{
+	g_assert(done != NULL);
+	return dbmap_foreach_remove_internal(dm, cbr, done, arg,
+		DBMAP_F_ITER_CHECKED);
 }
 
 /**
@@ -1515,7 +1578,7 @@ dbmap_loose_foreach_remove(const dbmap_t *dm,
 	if (all)
 		flags |= DBMAP_F_ITER_ALLKEYS;
 
-	return dbmap_foreach_remove_internal(dm, cbr, arg, flags);
+	return dbmap_foreach_remove_internal(dm, cbr, NULL, arg, flags);
 }
 
 /*
