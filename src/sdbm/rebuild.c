@@ -320,7 +320,7 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 	DBM *ndb;
 	char ext[INSTALL_EXT_SIZE];
 	char *dirname, *pagname, *datname;
-	int error = 0, result;
+	int error = 0;
 	datum key;
 	unsigned items = 0, skipped = 0, duplicate = 0;
 
@@ -329,8 +329,10 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 
 	sdbm_synchronize(db);
 
-	if (!sdbm_can_rebuild(db, async))
-		goto failed;		/* errno was already set */
+	if (!sdbm_can_rebuild(db, async)) {
+		error = errno;
+		goto failed;
+	}
 
 	str_bprintf(ARYLEN(ext), ".%08x%c", random_u32(), async ? '~' : '\0');
 	dirname = h_strconcat(db->dirname, ext, NULL_PTR);
@@ -439,6 +441,7 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 
 	for (key = sdbm_firstkey_safe(db); key.dptr; key = sdbm_nextkey(db)) {
 		const datum value = sdbm_value(db);
+		int status;
 
 		items++;
 
@@ -449,17 +452,17 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 			continue;
 		}
 
-		if (0 != sdbm_store(ndb, key, value, DBM_INSERT)) {
+		status = sdbm_store(ndb, key, value, DBM_INSERT);
+		if (1 == status) {
+			/* Duplicate key, that's bad, but we can survive */
+			duplicate++;
+			skipped++;
+			continue;
+		}
+		if (-1 == status) {
+			error = errno != 0 ? errno : EIO;
 			if (sdbm_error(db))
 				sdbm_clearerr(db);
-			if (EEXIST == errno) {
-				/* Duplicate key, that's bad, but we can survive */
-				duplicate++;
-				skipped++;
-				continue;
-			}
-			/* Other errors are fatal */
-			error = errno != 0 ? errno : EIO;
 			sdbm_endkey(db);		/* Finish iteration */
 			break;
 		}
@@ -494,10 +497,8 @@ error:
 	if (!db->rebuild_installing)
 		tmp_remove(db, ext);
 
-	if (0 != error) {
-		errno = error;
+	if (0 != error)
 		goto failed;
-	}
 
 	/*
 	 * Loudly warn if we skipped some values during the rebuilding process.
@@ -508,20 +509,26 @@ error:
 	 */
 
 	if (skipped != 0) {
+		/*
+		 * The original descriptor retains its delta.  Account for pairs
+		 * skipped during the synchronous copy only after installation.
+		 * validpage() already accounts for the pairs it removes.
+		 */
+
+		db->delta -= (long) skipped;
+
 		s_critical("sdbm: \"%s\": had to skip %u/%u item%s (%u duplicate%s)"
 			" during rebuild",
 			sdbm_name(db), skipped, items, 1 == skipped ? "" : "s",
 			duplicate, 1 == duplicate ? "" : "s");
 	}
 
-	result = 0;		/* OK, we rebuilt the database */
-
-done:
-	sdbm_return(db, result);
+	sdbm_return(db, 0);
 
 failed:
-	result = -1;
-	goto done;
+	sdbm_unsynchronize(db);
+	errno = error;
+	return -1;
 }
 
 /**
