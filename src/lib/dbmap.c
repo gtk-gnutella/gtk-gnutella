@@ -1205,7 +1205,8 @@ struct foreach_ctx {
 	} u;
 	void *arg;
 	const dbmap_t *dm;		/* Used by SDBM and removal iterators */
-	size_t deleted;			/* Used only by SDBM removal iterators */
+	size_t deleted;			/* Successful strict SDBM deletions */
+	int failure;			/* First strict deletion failure */
 	int ioerr;				/* First error before a nested callback */
 	bool checked;			/* Require a complete copy */
 };
@@ -1277,31 +1278,53 @@ dbmap_foreach_sdbm(const datum key, const datum value, void *arg)
 }
 
 /**
- * Trampoline to invoke the sdbm iterator and do the proper casts.
+ * Ask the caller whether to remove this item.  A TRUE result is only
+ * a request, for both strict and loose iteration.
  */
 static bool
 dbmap_foreach_remove_sdbm(const datum key, const datum value, void *arg)
 {
 	dbmap_datum_t d;
 	struct foreach_ctx *ctx = arg;
-	bool to_remove;
 
 	if (0 == ctx->ioerr)
 		ctx->ioerr = sdbm_get_ioerr(ctx->dm->u.s.sdbm);
 
-	if (dbmap_is_superkey(key) ||
-		dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
+	if (
+		dbmap_is_superkey(key) ||
+		dbmap_keylen(ctx->dm, key.dptr) != key.dsize
+	)
 		return FALSE;		/* Invalid key, corrupted file, keep it */
 
 	d.data = value.dptr;
 	d.len  = value.dsize;
 
-	to_remove = (*ctx->u.cbr)(deconstify_pointer(key.dptr), &d, ctx->arg);
+	return (*ctx->u.cbr)(deconstify_pointer(key.dptr), &d, ctx->arg);
+}
 
-	if (to_remove)
+/*
+ * sdbm_foreach_remove() counts callbacks returning FALSE and does not
+ * report which deletions succeeded.  Use the same locked cursor through
+ * sdbm_foreach() and delete the current key before advancing it.
+ */
+static void
+dbmap_foreach_remove_strict(const datum key, const datum value, void *arg)
+{
+	struct foreach_ctx *ctx = arg;
+	DBM *sdbm = ctx->dm->u.s.sdbm;
+
+	if (!dbmap_foreach_remove_sdbm(key, value, arg))
+		return;
+
+	errno = 0;
+	if (0 == sdbm_deletekey(sdbm)) {
 		ctx->deleted++;
-
-	return to_remove;
+	} else if (0 == ctx->failure) {
+		ctx->failure = errno ? errno : EIO;
+		s_critical("%s(): SDBM \"%s\": key deletion failed: %s (%s)",
+			G_STRFUNC, sdbm_name(sdbm),
+			symbolic_errno(ctx->failure), english_strerror(ctx->failure));
+	}
 }
 
 /**
@@ -1425,7 +1448,6 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 			int failure = 0;
 
 			ctx.dm = dm;
-			ctx.deleted = 0;
 			ctx.ioerr = 0;
 			dbmap_sdbm_begin(dm);
 
@@ -1443,10 +1465,12 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
 				deleted = stats.deletions
 					- (stats.deletion_refused + stats.deletion_errors);
 			} else {
-				sdbm_foreach_remove(
-					dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_remove_sdbm, &ctx);
-
+				ctx.deleted = 0;
+				ctx.failure = 0;
+				sdbm_foreach(dm->u.s.sdbm, DBM_F_SKIP,
+					dbmap_foreach_remove_strict, &ctx);
 				deleted = ctx.deleted;
+				failure = ctx.failure;
 			}
 			dbmap_sdbm_end(dm, failure, ctx.ioerr);
 		}
@@ -1462,7 +1486,8 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg,
  * Iterate over the map, invoking the callback on each item along with the
  * supplied argument and removing the item when the callback returns TRUE.
  *
- * @return the amount of items deleted
+ * @return the number of successful deletions.  Failed deletions are
+ * excluded even when the page changed before the failure.
  */
 size_t
 dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg)
