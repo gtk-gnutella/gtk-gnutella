@@ -1842,6 +1842,9 @@ dbmap_rebuild_async_stats(dbmap_t *dm, struct sdbm_loose_stats *stats)
 	dbmap_check(dm);
 	g_assert(stats != NULL);
 
+	/* No traversal for an in-memory map or an early SDBM failure. */
+	ZERO(stats);
+
 	switch (dm->type) {
 	case DBMAP_MAP:
 		return TRUE;
