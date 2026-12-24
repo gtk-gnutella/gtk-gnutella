@@ -2434,8 +2434,17 @@ dbmw_snapshot_try(dbmw_t *dw, bool *acquired)
 static bool
 dbmw_flush_cache_checked(dbmw_t *dw)
 {
+	int error;
+
 	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
 		return FALSE;
+
+	/* A page evicted during a successful update may have failed to flush. */
+	error = dbmw_get_ioerr(dw);
+	if (error) {
+		errno = error;
+		return FALSE;
+	}
 
 	if (0 != dbmw_dirty_count(dw)) {
 		errno = EBUSY;
@@ -5042,28 +5051,75 @@ dbmw_free_all_keys(const dbmw_t *dw, pslist_t *keys)
 	dbmap_free_all_keys(dw->dm, keys);
 }
 
+/*
+ * Serialize explicit volatility changes with in-place stores.  Do not
+ * hold the DBMW mutex across DBMAP calls, which can run callbacks.
+ */
+static bool
+dbmw_volatile_begin(dbmw_t *dw)
+{
+	DBMW_LOCK(dw);
+	if (dw->setting_volatile) {
+		DBMW_UNLOCK(dw);
+		errno = EBUSY;
+		return FALSE;
+	}
+	dw->setting_volatile = TRUE;
+	DBMW_UNLOCK(dw);
+	return TRUE;
+}
+
+static void
+dbmw_volatile_end(dbmw_t *dw, bool ok, bool is_volatile)
+{
+	DBMW_LOCK(dw);
+	if (ok)
+		dw->is_volatile = booleanize(is_volatile);
+	dw->setting_volatile = FALSE;
+	DBMW_UNLOCK(dw);
+}
+
 /**
- * Store DBMW map to disk in an SDBM database, at the specified base.
- * Two files are created (using suffixes .pag and .dir).
+ * Store the DBMW map in an SDBM database.  When persisting an SDBM
+ * in place, ignore base even on failure.  Otherwise the destination
+ * must be separate, as it is truncated and can be left incomplete.
  * Callers requiring a consistent snapshot must exclude concurrent updates.
  *
  * @param dw		the DBMW map to store
  * @param base		base path for the persistent database
  * @param inplace	if TRUE and map was an SDBM already, persist as itself
  *
- * @return TRUE on success.
+ * @return TRUE on success, FALSE with errno set on failure.
  */
 bool
 dbmw_store(dbmw_t *dw, const char *base, bool inplace)
 {
-	bool ok;
+	bool persist, ok;
+	int error;
 
 	dbmw_check(dw);
 
-	dbmw_traversal_begin(dw);
-	ok = dbmw_flush_cache_checked(dw) && dbmap_store(dw->dm, base, inplace);
-	dbmw_traversal_end(dw);
+	persist = inplace && DBMAP_SDBM == dbmw_map_type(dw);
+	if (persist && !dbmw_volatile_begin(dw))
+		return FALSE;
 
+	dbmw_traversal_begin(dw);
+	ok = dbmw_flush_cache_checked(dw);
+	if (ok) {
+		int ioerr;
+
+		ok = dbmap_store_extended(dw->dm, base, inplace, &ioerr);
+		error = errno;
+		dbmw_set_ioerr(dw, ioerr);
+	} else {
+		error = errno;
+	}
+	dbmw_traversal_end(dw);
+	if (persist)
+		dbmw_volatile_end(dw, ok, FALSE);
+
+	if (!ok)
+		errno = error ? error : EIO;
 	return ok;
 }
 
@@ -5077,10 +5133,10 @@ dbmw_prepare_copy_target(dbmw_t *dw)
 {
 	dbmw_assert_is_locked(dw);
 
-	if (-1 == dbmw_sync(dw, DBMW_SYNC_CACHE))
+	if (!dbmw_flush_cache_checked(dw))
 		return FALSE;
 
-	if (0 != dw->ndirty || dbmw_cache_is_busy(dw)) {
+	if (dbmw_cache_is_busy(dw)) {
 		errno = EBUSY;
 		return FALSE;
 	}
@@ -5098,16 +5154,17 @@ dbmw_prepare_copy_target(dbmw_t *dw)
  * Copying a DBMW object to itself is a no-op.
  * On contention return FALSE with EBUSY.  Release any caller-held locks
  * before retrying.  Direct access to the underlying maps is outside this
- * protocol.
+ * protocol.  A failed copy can leave the destination partially updated.
+ * Consult dbmw_get_ioerr() on each database for its own I/O status.
  *
- * @return TRUE on success.
+ * @return TRUE on success, FALSE with errno set on failure.
  */
 bool
 dbmw_copy(dbmw_t *from, dbmw_t *to)
 {
 	bool locked_from = FALSE, locked_to = FALSE, ok = FALSE;
 	const dbmw_t *busy = NULL;
-	int error;
+	int error = EBUSY;
 
 	dbmw_check(from);
 	dbmw_check(to);
@@ -5115,15 +5172,25 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 	if (from == to)
 		return TRUE;
 
+	/* Reject incompatible keys before flushing or clearing either cache. */
+	if (from->key_size != to->key_size || from->key_len != to->key_len) {
+		errno = EINVAL;
+		return FALSE;
+	}
+
 	if (!dbmw_snapshot_try(from, &locked_from)) {
 		busy = from;
 	} else if (!dbmw_exclusive_try(to, &locked_to)) {
 		busy = to;
 	} else if (dbmw_flush_cache_checked(from) && dbmw_prepare_copy_target(to)) {
 		ok = dbmap_copy(from->dm, to->dm);
+		error = errno;
+		dbmw_record_map_ioerr(from);
+		dbmw_record_map_ioerr(to);
+	} else {
+		error = errno;
 	}
 
-	error = errno;
 	if (locked_to)
 		DBMW_WRITE_UNLOCK(to);
 	if (locked_from)
@@ -5133,11 +5200,10 @@ dbmw_copy(dbmw_t *from, dbmw_t *to)
 		s_warning("%s(): %s DBMW \"%s\" busy copying \"%s\" to \"%s\" in %s",
 			G_STRFUNC, busy == from ? "source" : "destination", busy->name,
 			from->name, to->name, thread_name());
-		error = EBUSY;
 	}
 
 	if (!ok)
-		errno = error;
+		errno = error ? error : EIO;
 
 	return ok;
 }
@@ -5168,30 +5234,14 @@ dbmw_set_volatile(dbmw_t *dw, bool is_volatile)
 
 	dbmw_check(dw);
 
-	/*
-	 * Serialize setters without holding the DBMW mutex across DBMAP.
-	 * An iterator may call back into DBMW while holding the map lock.
-	 */
-
-	DBMW_LOCK(dw);
-	if (dw->setting_volatile) {
-		DBMW_UNLOCK(dw);
-		errno = EBUSY;
+	if (!dbmw_volatile_begin(dw))
 		return FALSE;
-	}
-	dw->setting_volatile = TRUE;
-	DBMW_UNLOCK(dw);
 
 	errno = 0;
 	ok = 0 == dbmap_set_volatile(dw->dm, is_volatile);
 	error = errno;
 
-	/* dbmw_destroy() relies on this flag to decide whether to flush. */
-	DBMW_LOCK(dw);
-	if (ok)
-		dw->is_volatile = booleanize(is_volatile);
-	dw->setting_volatile = FALSE;
-	DBMW_UNLOCK(dw);
+	dbmw_volatile_end(dw, ok, is_volatile);
 
 	if (!ok)
 		errno = error ? error : EIO;

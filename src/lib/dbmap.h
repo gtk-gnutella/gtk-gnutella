@@ -122,6 +122,8 @@ void dbmap_free_all_keys(const dbmap_t *dm, struct pslist *keys);
 struct dbg_config;
 
 bool dbmap_store(dbmap_t *dm, const char *base, bool inplace);
+bool dbmap_store_extended(dbmap_t *dm, const char *base, bool inplace,
+	int *ioerr);
 bool dbmap_copy(dbmap_t *from, dbmap_t *to);
 bool dbmap_shrink(dbmap_t *dm);
 bool dbmap_rebuild(dbmap_t *dm);

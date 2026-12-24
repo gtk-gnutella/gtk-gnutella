@@ -64,6 +64,7 @@
 
 #define DBMAP_F_ITER_LOOSE		(1 << 0)	/* Requesting loose iteration */
 #define DBMAP_F_ITER_ALLKEYS	(1 << 1)	/* Want all keys */
+#define DBMAP_F_ITER_CHECKED	(1 << 2)	/* Copy must not skip unreadable data */
 
 enum dbmap_magic { DBMAP_MAGIC = 0x5890dc4fU };
 
@@ -86,6 +87,7 @@ struct dbmap {
 		struct {
 			DBM *sdbm;
 			time_t last_check;		/**< When we last checked keys */
+			ssize_t delta;			/**< SDBM delta at the last count */
 			struct dbmap_io_status *errors;	/**< Allocated on first I/O error */
 		} s;
 	} u;
@@ -189,10 +191,28 @@ dbmap_sdbm_end(const dbmap_t *dm, int failure, int prior)
 }
 
 /**
- * Special key used by dbmap_store() and used by dbmap_retrieve() to
- * persist informations necessary to reconstruct a DB map object easily.
+ * Reserved SDBM key.  A read-only open leaves it in place, as does
+ * storing a live map in place.  Never pass it to a user key decoder.
  */
 static const char dbmap_superkey[] = "__dbmap_superkey__";
+
+static inline bool
+dbmap_is_superkey(datum key)
+{
+	return key.dsize == CONST_STRLEN(dbmap_superkey) &&
+		0 == memcmp(key.dptr, dbmap_superkey, key.dsize);
+}
+
+/*
+ * The caller holds the SDBM lock across counting and sampling the delta.
+ * The handle may belong to somebody else.  Do not reset its counter.
+ */
+static void
+dbmap_sdbm_set_count(dbmap_t *dm, size_t count)
+{
+	dm->count = count;
+	dm->u.s.delta = sdbm_delta(dm->u.s.sdbm);
+}
 
 #define DBMAP_SUPERKEY_VERSION	2U
 #define DBMAP_SDBM_CHECK_PERIOD	(30 * 86400)	/* 30 days */
@@ -232,13 +252,14 @@ dbmap_keylen(const dbmap_t *dm, const void *key)
  * @return TRUE on success.
  */
 static bool
-dbmap_sdbm_store_superblock(const dbmap_t *dm)
+dbmap_sdbm_store_superblock(dbmap_t *dm)
 {
 	datum key, value;
 	DBM *sdbm;
 	pmsg_t *mb;
 	uint32 flags = 0;
-	bool ok = TRUE;
+	size_t count;
+	int error;
 
 	dbmap_check(dm);
 	g_assert(DBMAP_SDBM == dm->type);
@@ -248,19 +269,19 @@ dbmap_sdbm_store_superblock(const dbmap_t *dm)
 	key.dptr = deconstify_pointer(dbmap_superkey);
 	key.dsize = CONST_STRLEN(dbmap_superkey);
 
+	mb = pmsg_new(PMSG_P_DATA, NULL, 512);
 	dbmap_sdbm_lock(dm);
+	count = dbmap_count(dm);
 	if (dm->had_ioerr)
 		flags |= DBMAP_SF_KEYCHECK;		/* Request check next time */
-	dbmap_sdbm_unlock(dm);
 
 	/*
 	 * Superblock stored in the superkey.
 	 */
 
-	mb = pmsg_new(PMSG_P_DATA, NULL, 512);
 	pmsg_write_u8(mb, DBMAP_SUPERKEY_VERSION);
 	pmsg_write_be32(mb, dm->key_size);
-	pmsg_write_be32(mb, dbmap_count(dm));
+	pmsg_write_be32(mb, count);
 	pmsg_write_be32(mb, flags);
 	pmsg_write_time(mb, dm->u.s.last_check);
 
@@ -270,12 +291,21 @@ dbmap_sdbm_store_superblock(const dbmap_t *dm)
 	value.dptr = deconstify_pointer(pmsg_start(mb));
 	value.dsize = pmsg_size(mb);
 
-	if (-1 == sdbm_store(sdbm, key, value, DBM_REPLACE)) {
-		ok = FALSE;
-	}
+	dbmap_sdbm_begin(dm);
+	error = 0 == sdbm_store(sdbm, key, value, DBM_REPLACE) ?
+		0 : (errno ? errno : EIO);
 
+	/*
+	 * Only metadata could change under this lock.  Even a failed write
+	 * may have changed the delta.  Keep the user count for a retry.
+	 */
+	dbmap_sdbm_set_count(dm, count);
+	dbmap_sdbm_end(dm, error, 0);
+	error = errno;
+	dbmap_sdbm_unlock(dm);
 	pmsg_free(mb);
-	return ok;
+	errno = error;
+	return 0 == error;
 }
 
 /**
@@ -343,44 +373,41 @@ dbmap_sdbm_strip_superblock(DBM *sdbm)
 	key.dptr = deconstify_pointer(dbmap_superkey);
 	key.dsize = CONST_STRLEN(dbmap_superkey);
 	
-	if (0 == sdbm_delete(sdbm, key)) {
-		sdbm_delta_reset(sdbm);		/* Do not count removal of superblock */
-		return TRUE;
-	}
-
-	s_warning("SDBM \"%s\": cannot strip superblock: %m", sdbm_name(sdbm));
-
-	return FALSE;
+	return 0 == sdbm_delete(sdbm, key);
 }
 
 /**
- * Helper routine to count keys in an opened SDBM database.
+ * Establish the initial user key count under the SDBM lock.  A failed
+ * scan must never supply a count or advance the validation timestamp.
+ *
+ * @return zero on success, an error number otherwise.
  */
-size_t
+static int
 dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 {
 	datum key;
 	size_t count = 0;
 	struct dbmap_superblock sblock;
-	DBM* sdbm;
+	DBM *sdbm;
+	bool found, readonly;
+	int error;
 
 	dbmap_check(dm);
 	g_assert(DBMAP_SDBM == dm->type);
 
 	sdbm = dm->u.s.sdbm;
+	readonly = sdbm_rdonly(sdbm);
+	dbmap_sdbm_begin(dm);
+	found = dbmap_sdbm_retrieve_superblock(sdbm, &sblock);
+	error = sdbm_get_ioerr(sdbm);
+	if (error)
+		return error;
 
 	/*
-	 * We're about to iterate over the SDBM database, we need to lock it
-	 * if the SDBM handle was marked thread-safe.
+	 * Only writable handles can strip the superblock or repair pages.
 	 */
 
-	dbmap_sdbm_lock(dm);
-
-	/*
-	 * If there is a superblock, use it to read key count, then strip it.
-	 */
-
-	if (dbmap_sdbm_retrieve_superblock(sdbm, &sblock)) {
+	if (found) {
 		if (common_dbg) {
 			s_debug("SDBM \"%s\": superblock has %u key%s%s, "
 				"last check done %s ago",
@@ -390,7 +417,25 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 				compact_time(delta_time(tm_time(), sblock.last_check)));
 		}
 
-		dbmap_sdbm_strip_superblock(sdbm);
+		if (!readonly) {
+			bool stripped = dbmap_sdbm_strip_superblock(sdbm);
+			int failure = errno;
+
+			error = sdbm_get_ioerr(sdbm);
+
+			if (!stripped) {
+				int status = error ? error : failure;
+				status = status ? status : EIO;
+				s_warning("SDBM \"%s\": cannot strip superblock: %s (%s)",
+					sdbm_name(sdbm),
+					symbolic_errno(status), english_strerror(status));
+			}
+
+			if (error)
+				return error;
+			if (!stripped)
+				return failure ? failure : EIO;
+		}
 		if (expect_superblock) {
 			time_delta_t d = delta_time(tm_time(), sblock.last_check);
 			if (d >= DBMAP_SDBM_CHECK_PERIOD) {
@@ -426,30 +471,62 @@ dbmap_sdbm_count_keys(dbmap_t *dm, bool expect_superblock)
 	/* FALL THROUGH */
 
 check_db:
-	for (key = sdbm_firstkey_safe(sdbm); key.dptr; key = sdbm_nextkey(sdbm)) {
-		datum value = sdbm_value(sdbm);
-		if (NULL == value.dptr)
-			continue;				/* Invalid value, do not count key */
+	key = readonly ? sdbm_firstkey(sdbm) : sdbm_firstkey_safe(sdbm);
+	for (; key.dptr != NULL; key = sdbm_nextkey(sdbm)) {
+		if (dbmap_is_superkey(key))
+			continue;
+		if (NULL == sdbm_value(sdbm).dptr) {
+			error = sdbm_get_ioerr(sdbm);
+			sdbm_endkey(sdbm);
+			return error ? error : EIO;
+		}
 		count++;
 	}
 
-	if (sdbm_error(sdbm)) {
-		s_warning("SDBM \"%s\": I/O error after key counting, clearing",
-			sdbm_name(sdbm));
-		sdbm_clearerr(sdbm);
-	} else if (common_dbg && expect_superblock) {
+	error = sdbm_get_ioerr(sdbm);
+	if (error)
+		return error;
+
+	if (common_dbg && expect_superblock) {
 		s_debug("SDBM \"%s\": found %zu key%s", sdbm_name(sdbm), PLURAL(count));
 	}
 
-	dm->validated = TRUE;
-	dm->u.s.last_check = tm_time();
+	if (!readonly) {
+		dm->validated = TRUE;
+		dm->u.s.last_check = tm_time();
+	}
 
 	/* FALL THROUGH */
 
 done:
-	dbmap_sdbm_unlock(dm);
+	dbmap_sdbm_set_count(dm, count);
+	return 0;
+}
 
-	return count;
+/*
+ * Both constructors own the wrapper.  Only the opener owns the handle
+ * on failure.  Preserve the diagnostic across unlocking and cleanup.
+ */
+static dbmap_t *
+dbmap_sdbm_finish_open(dbmap_t *dm, const char *name,
+	bool expect_superblock, bool owned)
+{
+	int error;
+
+	dbmap_sdbm_lock(dm);
+	error = dbmap_sdbm_count_keys(dm, expect_superblock);
+	if (0 == error && name != NULL)
+		sdbm_set_name(dm->u.s.sdbm, name);
+	dbmap_sdbm_unlock(dm);
+	if (error) {
+		if (owned)
+			dbmap_destroy(dm);
+		else
+			(void) dbmap_release(dm);
+		errno = error;
+		return NULL;
+	}
+	return dm;
 }
 
 /**
@@ -565,9 +642,10 @@ dbmap_count(const dbmap_t *dm)
 	if (DBMAP_MAP == dm->type)
 		return map_count(dm->u.m.map);
 
-	/* A clear resets the initial count and the SDBM delta together. */
+	/* Subtract in unsigned arithmetic, including for negative deltas. */
 	dbmap_sdbm_lock(dm);
-	count = dm->count + sdbm_delta(dm->u.s.sdbm);
+	count = dm->count + (size_t) sdbm_delta(dm->u.s.sdbm) -
+		(size_t) dm->u.s.delta;
 	dbmap_sdbm_unlock(dm);
 	return count;
 }
@@ -620,7 +698,8 @@ dbmap_create_hash(size_t key_size, dbmap_keylen_t key_len,
  * @param flags		opening flags
  * @param mode		file permissions
  *
- * @return the opened database, or NULL if an error occurred during opening.
+ * @return the opened database, or NULL with errno set if opening or
+ * establishing the initial count failed.
  */
 dbmap_t *
 dbmap_create_sdbm(size_t ksize, dbmap_keylen_t klen,
@@ -638,20 +717,15 @@ dbmap_create_sdbm(size_t ksize, dbmap_keylen_t klen,
 	dm->u.s.sdbm = sdbm_open(path, flags, mode);
 
 	if (!dm->u.s.sdbm) {
+		int error = errno;
+
 		WFREE(dm);
+		errno = error;
 		return NULL;
 	}
 
 	dm->magic = DBMAP_MAGIC;
-	if (flags & O_TRUNC)
-		dm->u.s.last_check = tm_time();
-
-	if (name)
-		sdbm_set_name(dm->u.s.sdbm, name);
-
-	dm->count = dbmap_sdbm_count_keys(dm, !(flags & O_TRUNC));
-
-	return dm;
+	return dbmap_sdbm_finish_open(dm, name, !(flags & O_TRUNC), TRUE);
 }
 
 /**
@@ -698,6 +772,9 @@ dbmap_create_from_map(size_t key_size, dbmap_keylen_t key_len, map_t *map)
  * @param key_size	expected constant key length of map
  * @param key_len	optional, computes serialized key length
  * @param sdbm		the already created SDBM handle (DB may contain data)
+ *
+ * @return the map, or NULL with errno set if counting failed.
+ * On failure the caller retains the open SDBM handle.
  */
 dbmap_t *
 dbmap_create_from_sdbm(const char *name,
@@ -708,18 +785,13 @@ dbmap_create_from_sdbm(const char *name,
 	g_assert(size_is_non_negative(key_size));
 	g_assert(sdbm);
 
-	if (name)
-		sdbm_set_name(sdbm, name);
-
 	WALLOC0(dm);
 	dm->magic = DBMAP_MAGIC;
 	dm->type = DBMAP_SDBM;
 	dm->key_size = key_size;
 	dm->key_len = key_len;
 	dm->u.s.sdbm = sdbm;
-	dm->count = dbmap_sdbm_count_keys(dm, FALSE);
-
-	return dm;
+	return dbmap_sdbm_finish_open(dm, name, FALSE, FALSE);
 }
 
 /**
@@ -1083,11 +1155,14 @@ dbmap_all_keys(const dbmap_t *dm)
 			/* firstkey and nextkey share a cursor for the entire walk. */
 			dbmap_sdbm_lock(dm);
 			dbmap_sdbm_begin(dm);
-			key = sdbm_firstkey_safe(sdbm);
+			key = sdbm_rdonly(sdbm) ?
+				sdbm_firstkey(sdbm) : sdbm_firstkey_safe(sdbm);
 			failure = NULL == key.dptr && ESTALE == errno ? ESTALE : 0;
 			for (; key.dptr != NULL; key = sdbm_nextkey(sdbm)) {
 				void *kdup;
 
+				if (dbmap_is_superkey(key))
+					continue;
 				if (dbmap_keylen(dm, key.dptr) != key.dsize)
 					continue;		/* Invalid key, corrupted file? */
 
@@ -1132,6 +1207,7 @@ struct foreach_ctx {
 	const dbmap_t *dm;		/* Used by SDBM and removal iterators */
 	size_t deleted;			/* Used only by SDBM removal iterators */
 	int ioerr;				/* First error before a nested callback */
+	bool checked;			/* Require a complete copy */
 };
 
 /**
@@ -1176,8 +1252,23 @@ dbmap_foreach_sdbm(const datum key, const datum value, void *arg)
 	if (0 == ctx->ioerr)
 		ctx->ioerr = sdbm_get_ioerr(ctx->dm->u.s.sdbm);
 
-	if (dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
-		return;		/* Invalid key, corrupted file? */
+	if (dbmap_is_superkey(key))
+		return;
+
+	if (ctx->checked) {
+		if (ctx->ioerr)
+			return;
+		if (NULL == value.dptr) {
+			ctx->ioerr = EIO;
+			return;
+		}
+	}
+
+	if (dbmap_keylen(ctx->dm, key.dptr) != key.dsize) {
+		if (ctx->checked)
+			ctx->ioerr = EIO;
+		return;
+	}
 
 	d.data = value.dptr;
 	d.len  = value.dsize;
@@ -1198,7 +1289,8 @@ dbmap_foreach_remove_sdbm(const datum key, const datum value, void *arg)
 	if (0 == ctx->ioerr)
 		ctx->ioerr = sdbm_get_ioerr(ctx->dm->u.s.sdbm);
 
-	if (dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
+	if (dbmap_is_superkey(key) ||
+		dbmap_keylen(ctx->dm, key.dptr) != key.dsize)
 		return FALSE;		/* Invalid key, corrupted file, keep it */
 
 	d.data = value.dptr;
@@ -1231,6 +1323,7 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 
 	ctx.u.cb = cb;
 	ctx.arg = arg;
+	ctx.checked = 0 != (flags & DBMAP_F_ITER_CHECKED);
 
 	switch (dm->type) {
 	case DBMAP_MAP:
@@ -1255,8 +1348,8 @@ dbmap_foreach_internal(const dbmap_t *dm, dbmap_cb_t cb, void *arg, int flags)
 					dbmap_foreach_sdbm, &ctx, &stats);
 				failure = stats.error;
 			} else {
-				sdbm_foreach(
-					dm->u.s.sdbm, DBM_F_SKIP, dbmap_foreach_sdbm, &ctx);
+				sdbm_foreach(dm->u.s.sdbm, ctx.checked ? 0 : DBM_F_SKIP,
+					dbmap_foreach_sdbm, &ctx);
 			}
 			dbmap_sdbm_end(dm, failure, ctx.ioerr);
 		}
@@ -1400,119 +1493,156 @@ dbmap_loose_foreach_remove(const dbmap_t *dm,
 	return dbmap_foreach_remove_internal(dm, cbr, arg, flags);
 }
 
-static void
-dbmap_store_entry(void *key, dbmap_datum_t *d, void *arg)
-{
-	dbmap_insert(arg, key, *d);
-}
-
-/**
- * Store DB map to disk in an SDBM database, at the specified base.
- * Two files are created (using suffixes .pag and .dir).
- *
- * If the map was already backed by an SDBM database and ``inplace'' is TRUE,
- * then the map is simply persisted as such.  It is marked non-volatile as
- * a side effect.
- *
- * @param dm		the DB map to store
- * @param base		base path for the persistent database
- * @param inplace	if TRUE and map was an SDBM already, persist as itself
- *
- * @return TRUE on success.
- */
-bool
-dbmap_store(dbmap_t *dm, const char *base, bool inplace)
-{
-	dbmap_t *ndm;
-	bool ok = TRUE;
-
-	dbmap_check(dm);
-
-	if (inplace && DBMAP_SDBM == dm->type) {
-		if (dbmap_sdbm_store_superblock(dm)) {
-			dbmap_set_volatile(dm, FALSE);
-			dbmap_sync(dm);
-			return ok;
-		}
-
-		s_warning("SDBM \"%s\": cannot store superblock: %m",
-			sdbm_name(dm->u.s.sdbm));
-
-		/* FALL THROUGH */
-	}
-
-	if (NULL == base)
-		return FALSE;
-
-	ndm = dbmap_create_sdbm(dm->key_size, dm->key_len, NULL, base,
-		O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
-
-	if (!ndm) {
-		s_warning("SDBM \"%s\": cannot store to %s: %m",
-			sdbm_name(dm->u.s.sdbm), base);
-		return FALSE;
-	}
-
-	dbmap_foreach(dm, dbmap_store_entry, ndm);
-
-	if (sdbm_error(ndm->u.s.sdbm)) {
-		s_warning("SDBM \"%s\": cannot store to %s: errors during dump",
-			sdbm_name(dm->u.s.sdbm), base);
-		ok = FALSE;
-		goto done;
-	}
-
-	dbmap_sdbm_store_superblock(ndm);
-
-	/* FALL THROUGH */
-done:
-	dbmap_destroy(ndm);
-	return ok;
-}
-
-/**
- * Copy context.
+/*
+ * A store and a copy must both account for the source traversal and
+ * the destination writes.  Save the first write error before continuing
+ * the iterator, which may change errno or encounter another error.
  */
 struct copy_context {
-	dbmap_t *to;		/**< Destination */
-	bool error;			/**< Whether an error occurred */
+	dbmap_t *to;
+	int error;
 };
 
 static void
 dbmap_copy_entry(void *key, dbmap_datum_t *d, void *arg)
 {
 	struct copy_context *ctx = arg;
+	bool ok;
+	int error, ioerr;
 
 	if (ctx->error)
-		return;				/* Do not continue after an error */
+		return;
 
-	if (!dbmap_insert(ctx->to, key, *d))
-		ctx->error = TRUE;
+	errno = 0;
+	ok = dbmap_insert(ctx->to, key, *d);
+	error = errno;
+	ioerr = dbmap_get_ioerr(ctx->to);
+	/* A successful insertion may have failed to flush another page. */
+	if (ioerr)
+		ctx->error = ioerr;
+	else if (!ok)
+		ctx->error = error ? error : EIO;
 }
 
 /**
- * Copy data from one DB map to another, replacing existing values (if the
- * destination was not empty and contained data for matching keys).
+ * Copy data from one DB map to another, replacing matching keys.
+ * A failed copy can leave the destination partially updated.
  *
- * @return TRUE on success.
+ * @return TRUE on success, FALSE with errno set on failure.
  */
 bool
 dbmap_copy(dbmap_t *from, dbmap_t *to)
 {
 	struct copy_context ctx;
+	int error;
 
 	dbmap_check(from);
 	dbmap_check(to);
 
-	if (from->key_size != to->key_size || from->key_len != to->key_len)
+	if (from->key_size != to->key_size || from->key_len != to->key_len) {
+		errno = EINVAL;
 		return FALSE;
+	}
+
+	if (dbmap_implementation(from) == dbmap_implementation(to))
+		return TRUE;
+
+	/* Even an empty source must supersede a previous write diagnostic. */
+	if (DBMAP_SDBM == to->type) {
+		dbmap_sdbm_begin(to);
+		dbmap_sdbm_end(to, 0, 0);
+	}
 
 	ctx.to = to;
-	ctx.error = FALSE;
+	ctx.error = 0;
+	dbmap_foreach_internal(from, dbmap_copy_entry, &ctx, DBMAP_F_ITER_CHECKED);
+	error = ctx.error ? ctx.error : dbmap_get_ioerr(from);
+	errno = error;
+	return 0 == error;
+}
 
-	dbmap_foreach(from, dbmap_copy_entry, &ctx);
+/**
+ * Store a DB map on disk.  An in-place SDBM store ignores base, even
+ * on failure.  An explicit export requires a separate destination.
+ *
+ * @return TRUE on success, FALSE with errno set on failure.
+ */
+bool
+dbmap_store(dbmap_t *dm, const char *base, bool inplace)
+{
+	return dbmap_store_extended(dm, base, inplace, NULL);
+}
 
-	return !ctx.error;
+/**
+ * Report the I/O error of either map to the caller, including failures
+ * on the temporary destination which is closed before returning.
+ */
+bool
+dbmap_store_extended(dbmap_t *dm, const char *base, bool inplace, int *ioerr)
+{
+	dbmap_t *out = dm;
+	int error = 0, io = 0;
+
+	dbmap_check(dm);
+
+	if (!inplace || DBMAP_SDBM != dm->type) {
+		if (NULL == base || '\0' == *base) {
+			error = EINVAL;
+			goto done;
+		}
+
+		errno = 0;
+		out = dbmap_create_sdbm(dm->key_size, dm->key_len, NULL, base,
+			O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
+		if (NULL == out) {
+			error = errno ? errno : EIO;
+			if (error != ENOMEM && error != EINVAL)
+				io = error;
+			goto done;
+		}
+
+		if (!dbmap_copy(dm, out)) {
+			error = errno;
+			io = dbmap_get_ioerr(out);
+			if (!io)
+				io = dbmap_get_ioerr(dm);
+			goto done;
+		}
+
+		/* Only this private destination has no unrelated writers. */
+		if (sdbm_error(out->u.s.sdbm)) {
+			error = io = EIO;
+			goto done;
+		}
+	}
+
+	/*
+	 * Keep the original volatility until the last fallible step.
+	 * In particular, never retry a failed in-place store with O_TRUNC.
+	 */
+	if (!dbmap_sdbm_store_superblock(out) || -1 == dbmap_sync(out) ||
+		dbmap_get_ioerr(out)) {
+		error = errno ? errno : EIO;
+		io = dbmap_get_ioerr(out);
+		goto done;
+	}
+
+	if (out == dm) {
+		dbmap_sdbm_begin(dm);
+		if (0 != dbmap_set_volatile(dm, FALSE)) {
+			error = errno ? errno : EIO;
+			dbmap_sdbm_end(dm, error, 0);
+			io = dbmap_get_ioerr(dm);
+		}
+	}
+
+done:
+	if (out != NULL && out != dm)
+		dbmap_destroy(out);
+	if (ioerr != NULL)
+		*ioerr = io;
+	errno = error;
+	return 0 == error;
 }
 
 /**
@@ -1669,8 +1799,10 @@ dbmap_clear_extended(dbmap_t *dm, bool *discarded)
 			dbmap_sdbm_lock(dm);
 			dbmap_sdbm_begin(dm);
 			ok = 0 == sdbm_clear_extended(dm->u.s.sdbm, &cleared);
-			if (cleared)
+			if (cleared) {
 				dm->count = 0;
+				dm->u.s.delta = 0;	/* SDBM reset its delta too */
+			}
 			dbmap_sdbm_end(dm, ok ? 0 : errno, 0);
 			error = errno;
 			dbmap_sdbm_unlock(dm);

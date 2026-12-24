@@ -111,6 +111,7 @@ sdbm_open(const char *file, int flags, int mode)
 	char *dirname = NULL;
 	char *pagname = NULL;
 	char *datname = NULL;
+	int error;
 
 	if (file == NULL || '\0' == file[0]) {
 		errno = EINVAL;
@@ -140,9 +141,11 @@ sdbm_open(const char *file, int flags, int mode)
 	/* FALL THROUGH */
 
 error:
+	error = errno;
 	HFREE_NULL(pagname);
 	HFREE_NULL(dirname);
 	HFREE_NULL(datname);
+	errno = error;
 
 	return db;
 }
@@ -295,6 +298,7 @@ sdbm_prep(const char *dirname, const char *pagname,
 	filestat_t dstat;
 	char ext[INSTALL_EXT_SIZE];
 	int recovered;
+	int error;
 
 	/*
 	 * Finish any committed rebuild before opening, creating or truncating
@@ -403,7 +407,9 @@ sdbm_prep(const char *dirname, const char *pagname,
 	}
 
 error:
+	error = errno;
 	sdbm_close(db);
+	errno = error;
 	return NULL;
 
 success:
@@ -1178,6 +1184,7 @@ sdbm_fetch(DBM *db, datum key)
 
 	if G_UNLIKELY(db->flags & DBM_BROKEN) {
 		errno = ESTALE;
+		ioerr(db, FALSE);
 		goto null;
 	}
 
@@ -1937,7 +1944,8 @@ iteration_done(DBM *db, bool completed)
 
 #ifdef BIGDATA
 	if (db->flags & DBM_KEYCHECK) {
-		size_t adj = big_check_end(db, completed);
+		/* A skipped page may still reference blocks in the .dat file. */
+		size_t adj = big_check_end(db, completed && !sdbm_get_ioerr(db));
 
 		if (adj != 0) {
 			s_warning("sdbm: \"%s\": database may have lost entries",
@@ -2029,8 +2037,6 @@ sdbm_in_concurrent_iteration(const DBM *db, const char *caller)
 datum
 sdbm_firstkey(DBM *db)
 {
-	datum value;
-
 	if G_UNLIKELY(db == NULL) {
 		errno = EINVAL;
 		return nullitem;
@@ -2038,6 +2044,13 @@ sdbm_firstkey(DBM *db)
 
 	sdbm_check(db);
 	sdbm_must_be_locked(db, G_STRFUNC);
+
+	/* A failed traversal must be distinguishable from an empty database. */
+	if G_UNLIKELY(db->flags & DBM_BROKEN) {
+		errno = ESTALE;
+		ioerr(db, FALSE);
+		return nullitem;
+	}
 
 #ifdef THREADS
 	if G_UNLIKELY(db->lock != NULL) {
@@ -2048,19 +2061,12 @@ sdbm_firstkey(DBM *db)
 			sdbm_in_concurrent_iteration(db, G_STRFUNC)
 		) {
 			errno = EPERM;
-			value = nullitem;
-			goto done;
+			return nullitem;
 		}
 
 		db->iterid = stid;
 	}
 #endif	/* THREADS */
-
-	if G_UNLIKELY(db->flags & DBM_BROKEN) {
-		errno = ESTALE;
-		value = nullitem;
-		goto done;
-	}
 
 	if G_UNLIKELY(db->flags & DBM_ITERATING) {
 		s_critical("%s(): recursive iteration on SDBM database \"%s\"",
@@ -2069,6 +2075,10 @@ sdbm_firstkey(DBM *db)
 
 	db->flags |= DBM_ITERATING;
 	db->pagtail = lseek(db->pagf, 0L, SEEK_END);
+	if G_UNLIKELY(db->pagtail < 0) {
+		ioerr(db, FALSE);
+		return iteration_done(db, FALSE);
+	}
 
 #ifdef LRU
 	if (db->cache != NULL) {
@@ -2086,11 +2096,6 @@ sdbm_firstkey(DBM *db)
 			db->pagtail = lrutail - 1;	/* This is the real database end */
 	}
 #endif	/* LRU */
-
-	if G_UNLIKELY(db->pagtail < 0) {
-		value = iteration_done(db, FALSE);
-		goto done;
-	}
 
 	/*
 	 * During the iteration we're going to traverse the .pag file sequentially.
@@ -2113,12 +2118,11 @@ sdbm_firstkey(DBM *db)
 		/* Skip faulty page */
 	}
 
-	value = getnext(db);
+	/* With no readable page, getnext() has no current page to inspect. */
+	if G_UNLIKELY(OFF_PAG(db->blkptr) > db->pagtail)
+		return iteration_done(db, FALSE);
 
-	/* FALL THROUGH */
-
-done:
-	return value;
+	return getnext(db);
 }
 
 /**
@@ -2296,6 +2300,7 @@ validpage(DBM *db, long pagb)
 	unsigned short *ino = (unsigned short *) pag;
 	int removed = 0;
 	int corrupted = 0;
+	ulong errors = db->read_errors + db->write_errors;
 
 	assert_sdbm_locked(db);
 
@@ -2308,8 +2313,19 @@ validpage(DBM *db, long pagb)
 		int k = (i + 1) / 2;
 
 		key = getnkey(db, pag, k);
+		if G_UNLIKELY(NULL == key.dptr) {
+			if (errors == db->read_errors + db->write_errors) {
+				errno = EIO;
+				ioerr(db, FALSE);
+			}
+			break;
+		}
 		hash = exhash(key);
 		kpag = getpageb(db, hash, FALSE);
+
+		/* An unreadable directory cannot establish that a key is misplaced. */
+		if G_UNLIKELY(errors != db->read_errors + db->write_errors)
+			break;
 
 		if G_UNLIKELY(kpag != pagb) {
 			if (delipair(db, pag, i, TRUE)) {
@@ -2321,6 +2337,8 @@ validpage(DBM *db, long pagb)
 					sdbm_name(db), k, n / 2, pagb);
 			}
 		} else if G_UNLIKELY(!chkipair(db, pag, i)) {
+			if G_UNLIKELY(errors != db->read_errors + db->write_errors)
+				break;
 			/* Don't delete big data here, bitmap will be fixed later */
 			if (delipair(db, pag, i, FALSE)) {
 				corrupted++;
@@ -2470,6 +2488,14 @@ getnext(DBM *db)
 		key = getnkey(db, db->pagbuf, db->keyptr);
 		if (key.dptr != NULL)
 			return key;
+
+		/* A missing key within the page is not a normal end of page. */
+		if G_UNLIKELY(db->keyptr <= paircount(db->pagbuf) &&
+			0 == sdbm_get_ioerr(db)
+		) {
+			errno = EIO;
+			ioerr(db, FALSE);
+		}
 
 		/*
 		 * we either run out, or there is nothing on this page..
@@ -2805,6 +2831,13 @@ sdbm_sync(DBM *db)
 #endif
 
 done:
+	if (-1 == npag) {
+		int error = errno ? errno : EIO;
+
+		sdbm_unsynchronize(db);
+		errno = error;
+		return -1;
+	}
 	sdbm_return(db, npag);
 }
 
