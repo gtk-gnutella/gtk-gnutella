@@ -423,6 +423,8 @@ dbstore_sdbm_show_stats(const struct sdbm_loose_stats *stats)
 static void
 dbstore_compact_internal(dbmw_t *dw, bool async)
 {
+	size_t cnt = dbmw_count(dw);
+
 	/*
 	 * If we retained no entries, issue a dbmw_clear() to restore underlying
 	 * SDBM files to their smallest possible value.  This is necessary because
@@ -434,7 +436,7 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 	 * between dbmw_count() and dbmw_clear().  Always rebuild in that case.
 	 */
 
-	if (!async && 0 == dbmw_count(dw)) {
+	if (!async && 0 == cnt) {
 		if (dbstore_debug > 1) {
 			g_debug("DBSTORE clearing database DBMW \"%s\"", dbmw_name(dw));
 		}
@@ -450,8 +452,8 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 		struct sdbm_loose_stats stats;
 
 		if (dbstore_debug > 1) {
-			g_debug("DBSTORE %srebuilding database DBMW \"%s\"",
-				async ? "concurrently " : "", dbmw_name(dw));
+			g_debug("DBSTORE %srebuilding database DBMW \"%s\" (%zu key%s)",
+				async ? "concurrently " : "", dbmw_name(dw), PLURAL(cnt));
 		}
 		if (async && dbstore_debug > 1) {
 			ok = dbmw_rebuild_async_stats(dw, &stats);
@@ -465,8 +467,13 @@ dbstore_compact_internal(dbmw_t *dw, bool async)
 		} else if (dbstore_debug) {
 			g_debug("DBSTORE database DBMW \"%s\" rebuilt%s",
 				dbmw_name(dw), async ? " concurrently" : "");
-			if (async && dbstore_debug > 1)
-				dbstore_sdbm_show_stats(&stats);
+			if (dbstore_debug > 1) {
+				if (async)
+					dbstore_sdbm_show_stats(&stats);
+				cnt = dbmw_count(dw);
+				g_debug("DBSTORE database DBMW \"%s\" now has %zu key%s",
+					dbmw_name(dw), PLURAL(cnt));
+			}
 		}
 	}
 }
