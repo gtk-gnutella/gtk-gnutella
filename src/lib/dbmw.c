@@ -1502,6 +1502,112 @@ enum dbmw_writeback {
 };
 
 /**
+ * Prepare the serialized datum for a write-back.
+ *
+ * The DBMW mutex is held, as is the cached entry lock when threaded.
+ * On ESTALE, return the computed CRC32 for reporting after releasing
+ * the DBMW mutex.
+ *
+ * @return zero on success, ERANGE on serialization failure, or ESTALE
+ * if the serialized value does not match the cached CRC32.
+ */
+static int
+dbmw_write_back_prepare(dbmw_t *dw, const struct cached *value,
+	const struct cached_threaded *ct, dbmap_datum_t *dval, uint32 *crc32,
+	const char *caller)
+{
+	if (value->absent) {
+		/* Key not present, value is null item */
+		dval->data = NULL;
+		dval->len = 0;
+		return 0;
+	}
+
+	if (!dbmw_serialize(dw, dw->mb, value, dval, caller))
+		return ERANGE;			/* Serialization too large */
+
+	/*
+	 * Do not flush a threaded cached value that has been tampered with.
+	 */
+
+	if (ct != NULL) {
+		*crc32 = crc32_update(DBMW_CRC32, dval->data, dval->len);
+
+		if G_UNLIKELY(*crc32 != ct->crc32)
+			return ESTALE;
+	}
+
+	return 0;
+}
+
+/**
+ * Perform the DBMAP operation and settle the dirty entry's accounting.
+ *
+ * The DBMW mutex is held, as is the cached entry lock when threaded.
+ * The serialized datum must remain valid until DBMAP has consumed it.
+ *
+ * @return zero on success, EIO on I/O error, or EFAULT on other errors
+ * from the DBMAP layer.
+ */
+static int
+dbmw_write_back_commit(dbmw_t *dw, const void *key, struct cached *value,
+	const dbmap_datum_t *dval, enum dbmw_writeback mode, int *ioerr,
+	const char *caller)
+{
+	int error, saved_errno, status = 0;
+	bool ok;
+
+	/*
+	 * If cached entry is absent, delete the key.
+	 * Otherwise store the serialized value.
+	 *
+	 * Dirty bit is cleared on success.
+	 */
+
+	if (
+		dbg_ds_debugging(dw->dbg, 1,
+			DBG_DSF_CACHING | DBG_DSF_UPDATE | DBG_DSF_INSERT | DBG_DSF_DELETE)
+	) {
+		dbg_ds_log(dw->dbg, dw, "%s: %s dirty value (%zu byte%s) key=%s",
+			caller, value->absent ? "deleting" : "flushing",
+			dval->len, plural(dval->len),
+			dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+	}
+
+	errno = 0;
+	ok = value->absent ?
+		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, *dval);
+	saved_errno = errno;
+	error = dbmap_get_ioerr(dw->dm);
+	dbmw_set_ioerr_locked(dw, error);
+	if (ioerr != NULL)
+		*ioerr = error;
+
+	if (!ok && mode != DBMW_WB_IMMEDIATE)
+		dbmw_forget_presence(dw, value);
+
+	if (ok) {
+		/* Retire this adjustment only after the DBMAP operation succeeds. */
+		if (mode != DBMW_WB_IMMEDIATE)
+			dbmw_account(dw, value, -1);
+		value->presence = value->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
+		value->dirty = FALSE;
+	} else if (error) {
+		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
+			dw->name, value->absent ? "deleting" : "flushing",
+			english_strerror(error));
+		status = EIO;
+	} else {
+		s_warning("DBMW \"%s\" error whilst %s dirty entry: %s",
+			dw->name, value->absent ? "deleting" : "flushing",
+			english_strerror(saved_errno ? saved_errno : EFAULT));
+		status = EFAULT;
+	}
+
+	return status;
+}
+
+/**
  * Write back cached value to disk.
  *
  * If ioerr is supplied, record the underlying I/O error there.  Keep
@@ -1516,17 +1622,17 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 	enum dbmw_writeback mode, int *ioerr)
 {
 	dbmap_datum_t dval;
-	int error, saved_errno, status = 0;
 	struct cached_threaded *ct = dbmw_cast_to_cached_threaded(value);
-	bool ok;
+	uint32 crc32 = 0;
+	int status;
 
 	/*
 	 * Need to lock the cache entry if it's a thread-protected one since
-	 * we're going to update the CRC32 value and we need exclusive access
+	 * we're going to verify its CRC32 value and we need exclusive access
 	 * to the data between the time it is serialized up to the time it
 	 * is being verified.
 	 *
-	 * Moreoever, we want to avoid flushing to disk data that would be
+	 * Moreover, we want to avoid flushing to disk data that would be
 	 * in the process of being modified possibly by another thread, since
 	 * it could result in flushing inconsistent entries.
 	 */
@@ -1555,86 +1661,17 @@ dbmw_write_back(dbmw_t *dw, const void *key, struct cached *value,
 
 	DBMW_LOCK(dw);
 
-	if (value->absent) {
-		/* Key not present, value is null item */
-		dval.data = NULL;
-		dval.len = 0;
-	} else {
-		if (!dbmw_serialize(dw, dw->mb, value, &dval, G_STRFUNC)) {
-			DBMW_UNLOCK(dw);
-			if (ct != NULL)
-				CACHED_UNLOCK(ct);
-			return ERANGE;			/* Serialization too large */
-		}
-
-		/*
-		 * If the cached entry is flagged thread-safe, verify its CRC32
-		 * to make sure it has not been tampered with.
-		 *
-		 * If the data has been tampered with, we do not flush it to
-		 * the disk to avoid corrupting the database.
-		 */
-
-		if (ct != NULL) {
-			uint32 crc32 = crc32_update(DBMW_CRC32, dval.data, dval.len);
-
-			if G_UNLIKELY(crc32 != ct->crc32) {
-				DBMW_UNLOCK(dw);
-				dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
-				CACHED_UNLOCK(ct);
-				return ESTALE;		/* Don't flush corrupted data */
-			}
-		}
-	}
-
-	/*
-	 * If cached entry is absent, delete the key.
-	 * Otherwise store the serialized value.
-	 *
-	 * Dirty bit is cleared on success.
-	 */
-
-	if (
-		dbg_ds_debugging(dw->dbg, 1,
-			DBG_DSF_CACHING | DBG_DSF_UPDATE | DBG_DSF_INSERT | DBG_DSF_DELETE)
-	) {
-		dbg_ds_log(dw->dbg, dw, "%s: %s dirty value (%zu byte%s) key=%s",
-			G_STRFUNC, value->absent ? "deleting" : "flushing",
-			dval.len, plural(dval.len),
-			dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-	}
-
-	errno = 0;
-	ok = value->absent ?
-		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, dval);
-	saved_errno = errno;
-	error = dbmap_get_ioerr(dw->dm);
-	dbmw_set_ioerr_locked(dw, error);
-	if (ioerr != NULL)
-		*ioerr = error;
-
-	if (!ok && mode != DBMW_WB_IMMEDIATE)
-		dbmw_forget_presence(dw, value);
-
-	if (ok) {
-		/* Retire this adjustment only after the DBMAP operation succeeds. */
-		if (mode != DBMW_WB_IMMEDIATE)
-			dbmw_account(dw, value, -1);
-		value->presence = value->absent ? DBMW_KEY_MISSING : DBMW_KEY_PRESENT;
-		value->dirty = FALSE;
-	} else if (error) {
-		s_warning("DBMW \"%s\" I/O error whilst %s dirty entry: %s",
-			dw->name, value->absent ? "deleting" : "flushing",
-			english_strerror(error));
-		status = EIO;
-	} else {
-		s_warning("DBMW \"%s\" error whilst %s dirty entry: %s",
-			dw->name, value->absent ? "deleting" : "flushing",
-			english_strerror(saved_errno ? saved_errno : EFAULT));
-		status = EFAULT;
+	status = dbmw_write_back_prepare(dw, value, ct, &dval, &crc32, G_STRFUNC);
+	if (0 == status) {
+		status = dbmw_write_back_commit(dw, key, value, &dval, mode,
+			ioerr, G_STRFUNC);
 	}
 
 	DBMW_UNLOCK(dw);
+
+	/* Report a bad CRC32 with only the cached entry lock held. */
+	if G_UNLIKELY(ESTALE == status)
+		dbmw_report_bad_crc32(dw, key, ct, crc32, G_STRFUNC);
 
 	if (ct != NULL)
 		CACHED_UNLOCK(ct);
