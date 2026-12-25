@@ -2653,9 +2653,106 @@ error:
 }
 
 /**
+ * Deserialize a DBMAP value into the current thread's return slot.
+ *
+ * Reuse the fixed-size container if one exists, releasing the allocations
+ * owned by its previous value before decoding.  On deserialization failure
+ * discard the incomplete container without invoking the value free routine.
+ *
+ * The caller has secured the thread-private return array and the raw datum
+ * as required by dbmw_thread_value().
+ *
+ * @return the deserialized value, or NULL for a zero-sized value or failure.
+ */
+static void *
+dbmw_thread_value_unpack(dbmw_t *dw, struct dbmw_returns *r,
+	const dbmap_datum_t *raw, size_t *lenptr)
+{
+	if G_LIKELY(r->len != 0) {
+		g_assert(r->len == dw->value_size);
+
+		/*
+		 * Free data allocated during the deserialization of the previous
+		 * value -- we're not freeing the container structure r->data,
+		 * since this is the place we're going to reuse for the main
+		 * value structure.  We only need to dispose of the allocated
+		 * data pointed at by that structure.
+		 */
+
+		if (dw->valfree != NULL)
+			(*dw->valfree)(r->data, r->len);
+	} else {
+		if (dw->value_size != 0) {
+			r->data = walloc(dw->value_size);
+			r->len = dw->value_size;
+		} else {
+			r->data = NULL;
+			r->len = 0;
+		}
+	}
+
+	if (!dbmw_deserialize(dw, raw->data, raw->len, r->data)) {
+		/*
+		 * As in dbmw_read_load(), discard the container without
+		 * calling valfree() on an incompletely decoded value.  Leave
+		 * the slot empty for the next private read or DBMW teardown.
+		 */
+
+		if (r->len != 0) {
+			WFREE_NULL(r->data, r->len);
+			r->len = 0;
+		}
+		if (lenptr != NULL)
+			*lenptr = 0;
+		return NULL;
+	}
+
+	if (lenptr != NULL)
+		*lenptr = dw->value_size;
+
+	return r->data;
+}
+
+/**
+ * Copy a raw DBMAP value into the current thread's return slot.
+ *
+ * Reuse the storage when its length matches, otherwise resize it,
+ * including releasing all storage for a zero-length value.
+ *
+ * The caller has secured the thread-private return array and the raw datum
+ * as required by dbmw_thread_value().
+ *
+ * @return the copied value, or NULL for a zero-length value.
+ */
+static void *
+dbmw_thread_value_raw(const dbmw_t *dw, struct dbmw_returns *r,
+	const dbmap_datum_t *raw, size_t *lenptr)
+{
+	g_assert(dw->value_size >= raw->len);
+
+	if (r->len != raw->len) {
+		if (r->len != 0)
+			WFREE_NULL(r->data, r->len);
+		r->len = raw->len;
+		if (raw->len != 0)
+			r->data = walloc(raw->len);
+	}
+
+	g_assert(r->len == raw->len);
+
+	if (r->len != 0)
+		memcpy(r->data, raw->data, r->len);
+
+	if (lenptr != NULL)
+		*lenptr = r->len;
+
+	return r->data;
+}
+
+/**
  * Compute a thread-private value from the raw DB value.
  *
- * The value is stored the DBMW object on a per-thread basis and is reclaimed
+ * The value is stored in the DBMW object on a per-thread basis and is reclaimed
  * each time a new value is requested by the thread (lazy collection), or when
  * the DBMW object is destroyed.
  *
@@ -2689,73 +2786,10 @@ dbmw_thread_value(dbmw_t *dw, const dbmap_datum_t *raw, size_t *lenptr)
 
 	r = &dmt->ret[stid];
 
-	/*
-	 * Deserialize data if needed.
-	 */
+	if (dw->unpack != NULL)
+		return dbmw_thread_value_unpack(dw, r, raw, lenptr);
 
-	if (dw->unpack != NULL) {
-		if G_LIKELY(r->len != 0) {
-			g_assert(r->len == dw->value_size);
-
-			/*
-			 * Free data allocated during the deserialization of the previous
-			 * value -- we're not freeing the container structure r->data,
-			 * since this is the place we're going to reuse for the main
-			 * value structure.  We only need to dispose of the allocated
-			 * data pointed at by that structure.
-			 */
-
-			if (dw->valfree != NULL)
-				(*dw->valfree)(r->data, r->len);
-		} else {
-			if (dw->value_size != 0) {
-				r->data = walloc(dw->value_size);
-				r->len = dw->value_size;
-			} else {
-				r->data = NULL;
-				r->len = 0;
-			}
-		}
-
-		if (!dbmw_deserialize(dw, raw->data, raw->len, r->data)) {
-			/*
-			 * As in dbmw_read_internal(), discard the container without
-			 * calling valfree() on an incompletely decoded value.  Leave
-			 * the slot empty for the next private read or DBMW teardown.
-			 */
-
-			if (r->len != 0) {
-				WFREE_NULL(r->data, r->len);
-				r->len = 0;
-			}
-			if (lenptr != NULL)
-				*lenptr = 0;
-			return NULL;
-		}
-
-		if (lenptr != NULL)
-			*lenptr = dw->value_size;
-	} else {
-		g_assert(dw->value_size >= raw->len);
-
-		if (r->len != raw->len) {
-			if (r->len != 0)
-				WFREE_NULL(r->data, r->len);
-			r->len = raw->len;
-			if (raw->len != 0)
-				r->data = walloc(raw->len);
-		}
-
-		g_assert(r->len == raw->len);
-
-		if (r->len != 0)
-			memcpy(r->data, raw->data, r->len);
-
-		if (lenptr != NULL)
-			*lenptr = r->len;
-	}
-
-	return r->data;
+	return dbmw_thread_value_raw(dw, r, raw, lenptr);
 }
 
 /**
