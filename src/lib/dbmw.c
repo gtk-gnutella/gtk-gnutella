@@ -2916,6 +2916,81 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
 }
 
 /**
+ * Look up the cache entry for a write or deletion.
+ *
+ * The cache is write-locked.  When the operation requires a user lock,
+ * check that the entry exists and that the caller owns its lock.  Log
+ * and account for a hit on an existing dirty entry before modifying it.
+ *
+ * @param dw			the DBMW object
+ * @param key			the key being modified
+ * @param require_lock	whether the caller must own the entry's user lock
+ * @param dbg_flags		operation-specific debugging flags
+ * @param api			public API name for the ownership diagnostics
+ * @param caller		calling routine for diagnostics
+ *
+ * @return the existing cache entry, or NULL if the key is not cached.
+ */
+static struct cached *
+dbmw_mutation_lookup(dbmw_t *dw, const void *key, bool require_lock,
+	uint dbg_flags, const char *api, const char *caller)
+{
+	struct cached *entry = map_lookup(dw->values, key);
+
+	/*
+	 * User-locked records cannot be removed from the cache, so an
+	 * operation requiring a user lock must find the entry there.
+	 */
+
+	g_assert_log(!require_lock || entry != NULL,
+		"%s(): value must be cached to call %s()", caller, api);
+
+	if (entry != NULL) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+		g_assert_log(!require_lock || dbmw_entry_is_user_owned(entry),
+			"%s(): thread must own the lock to call %s(), "
+			"owner is %s, current thread is %s",
+			caller, api, thread_id_name(usrlock_owner(ct->ulock)),
+			thread_name());
+
+		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | dbg_flags)) {
+			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
+				caller, entry->dirty ? "dirty" : "clean",
+				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+				entry->absent ? " (was absent)" : "");
+		}
+
+		if (entry->dirty)
+			AU64_INC(&dw->w_hits);
+	}
+
+	return entry;
+}
+
+/**
+ * Finish a write or deletion of an already cached key.
+ *
+ * The cache is write-locked.  Move the key to the end of the LRU list
+ * and, if requested, release one level of its user lock.
+ *
+ * An entry requiring a user unlock was already threaded at lookup time
+ * and cannot have been replaced by a threaded extension during the write.
+ */
+static void
+dbmw_mutation_done(dbmw_t *dw, const void *key, struct cached *entry,
+	bool unlock)
+{
+	hash_list_moveto_tail(dw->keys, key);
+
+	if (unlock) {
+		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
+
+		usrlock_unlock(ct->ulock);
+	}
+}
+
+/**
  * Flags for dbmw_write_internal().
  */
 #define DBMW_WRITE_F_UNLOCK	(1U << 0)	/**< Requests a value unlock */
@@ -2935,10 +3010,11 @@ dbmw_write_nocache(dbmw_t *dw, const void *key, void *value, size_t length)
  * @param value		the start of the value in memory
  * @param length	length of the value
  * @param flags		operating flags
+ * @param api		external API routine, for logging
  */
 static void
 dbmw_write_internal(dbmw_t *dw,
-	const void *key, void *value, size_t length, uint flags)
+	const void *key, void *value, size_t length, uint flags, const char *api)
 {
 	struct cached *entry;
 
@@ -2953,44 +3029,10 @@ dbmw_write_internal(dbmw_t *dw,
 	g_assert_log(!dbmw_is_thread_value(dw, value),
 		"%s(): cannot write a private value", G_STRFUNC);
 
-	entry = map_lookup(dw->values, key);
-
-	/*
-	 * When a thread requests a dbmw_write_unlock(), it must own the
-	 * record's lock. Since user-locked records cannot be removed from
-	 * the cache, it must be there.
-	 */
-
-	g_assert_log(0 == (flags & DBMW_WRITE_F_MT) || entry != NULL,
-		"%s(): value must be cached to call dbmw_write_%s()",
-		G_STRFUNC, (flags & DBMW_WRITE_F_LOCKED) ? "locked" : "unlock");
+	entry = dbmw_mutation_lookup(dw, key, 0 != (flags & DBMW_WRITE_F_MT),
+		DBG_DSF_UPDATE, api, G_STRFUNC);
 
 	if (entry != NULL) {
-		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
-
-		/*
-		 * When a thread requests a dbmw_write_unlock(), it must own the
-		 * record's lock.  We have already verified above that the entry
-		 * was locked, now we ensure it belongs to the calling thread..
-		 */
-
-		g_assert_log(
-			0 == (flags & DBMW_WRITE_F_MT) || dbmw_entry_is_user_owned(entry),
-			"%s(): thread must own the lock to call dbmw_write_%s(), "
-			"owner is %s, current thread is %s",
-			G_STRFUNC, (flags & DBMW_WRITE_F_LOCKED) ? "locked" : "unlock",
-			thread_id_name(usrlock_owner(ct->ulock)), thread_name());
-
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
-				G_STRFUNC, entry->dirty ? "dirty" : "clean",
-				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (was absent)" : "");
-		}
-
-		if (entry->dirty)
-			AU64_INC(&dw->w_hits);
-
 		if (entry->absent) {
 			/*
 			 * We need an extended cached entry if we are configured for
@@ -3011,10 +3053,8 @@ dbmw_write_internal(dbmw_t *dw,
 		}
 
 		dbmw_fill_entry(dw, entry, value, length, FALSE);
-		hash_list_moveto_tail(dw->keys, key);
-
-		if (flags & DBMW_WRITE_F_UNLOCK)
-			usrlock_unlock(ct->ulock);
+		dbmw_mutation_done(dw, key, entry,
+			0 != (flags & DBMW_WRITE_F_UNLOCK));
 
 	} else if (dw->max_cached > 1) {
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_UPDATE)) {
@@ -3066,7 +3106,7 @@ dbmw_write(dbmw_t *dw, const void *key, void *value, size_t length)
 			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
 	}
 
-	return dbmw_write_internal(dw, key, value, length, 0);
+	return dbmw_write_internal(dw, key, value, length, 0, G_STRFUNC);
 }
 
 /**
@@ -3102,7 +3142,8 @@ dbmw_write_unlock(dbmw_t *dw, const void *key, void *value, size_t length)
 	 * Continuing here means we are dealing with a multi-threaded DBMW.
 	 */
 
-	return dbmw_write_internal(dw, key, value, length, DBMW_WRITE_F_UNLOCK);
+	return dbmw_write_internal(dw, key, value, length,
+		DBMW_WRITE_F_UNLOCK, G_STRFUNC);
 }
 
 /**
@@ -3138,7 +3179,8 @@ dbmw_write_locked(dbmw_t *dw, const void *key, void *value, size_t length)
 	 * Continuing here means we are dealing with a multi-threaded DBMW.
 	 */
 
-	return dbmw_write_internal(dw, key, value, length, DBMW_WRITE_F_LOCKED);
+	return dbmw_write_internal(dw, key, value, length,
+		DBMW_WRITE_F_LOCKED, G_STRFUNC);
 }
 
 /**
@@ -3383,6 +3425,30 @@ null:
 }
 
 /**
+ * Install a new clean cache entry recording that a key is absent.
+ *
+ * The cache is write-locked and the key is not cached yet.  This routine
+ * does not take a user lock: the caller decides whether one is needed.
+ *
+ * @return the newly installed cache entry.
+ */
+static struct cached *
+dbmw_cache_absent(dbmw_t *dw, const void *key, const char *caller)
+{
+	struct cached *entry = dbmw_alloc_cached(dw->mt != NULL);
+
+	entry->absent = TRUE;
+	(void) dbmw_allocate_entry(dw, key, entry);
+
+	if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
+		dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
+			caller, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+	}
+
+	return entry;
+}
+
+/**
  * Record a negative lookup from DBMAP.
  *
  * The cache is write-locked.  A non-NULL entry is the pinned unloaded
@@ -3397,14 +3463,7 @@ dbmw_read_absent(dbmw_t *dw, const void *key, struct cached *entry,
 		entry->absent = TRUE;
 		entry->presence = DBMW_KEY_MISSING;
 	} else if (0 == dw->value_size || (flags & DBMW_READ_F_LOCK)) {
-		entry = dbmw_alloc_cached(dw->mt != NULL);
-		entry->absent = TRUE;
-		(void) dbmw_allocate_entry(dw, key, entry);
-
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
-			dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
-				caller, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-		}
+		entry = dbmw_cache_absent(dw, key, caller);
 
 		/*
 		 * There should be no contention here since we just allocated
@@ -4052,14 +4111,59 @@ dbmw_exists_lock(dbmw_t *dw, const void *key)
 #define DBMW_DELETE_F_UNLOCK	(1U << 0)	/**< Requests key unlock */
 
 /**
+ * Delete a key that has no cached entry, directly from DBMAP.
+ *
+ * The cache is write-locked.  On failure there is no entry to retry, so
+ * account for the lost operation without recording the key as absent.
+ * On success cache the negative lookup only for a search table.
+ */
+static void
+dbmw_delete_uncached(dbmw_t *dw, const void *key, const char *caller)
+{
+	if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_DELETE)) {
+		dbg_ds_log(dw->dbg, dw, "%s: removing key=%s",
+			caller, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
+	}
+
+	errno = 0;
+	if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
+		int saved_errno = errno;
+		int error = dbmw_record_map_ioerr(dw);
+
+		/* No entry to retry.  Do not cache the key as absent. */
+		AU64_INC(&dw->lost_flush);
+		s_warning("DBMW \"%s\" %serror whilst deleting key: %s",
+			dw->name, error ? "I/O " : "",
+			english_strerror(error ? error :
+				(saved_errno ? saved_errno : EFAULT)));
+		return;
+	}
+	dbmw_record_map_ioerr(dw);
+
+	/*
+	 * If the maximum value length of the DB is 0, then it is used as a
+	 * "search table" only, meaning there will be no read to get values,
+	 * only existence checks.
+	 *
+	 * Therefore, it makes sense to cache that the key is no longer valid.
+	 * Otherwise, possibly pushing a value out of the cache to record
+	 * a deletion is not worth it.
+	 */
+
+	if (0 == dw->value_size)
+		(void) dbmw_cache_absent(dw, key, caller);
+}
+
+/**
  * Delete key from database.
  *
  * @param dw		the DBM wrapper
  * @param key		the key (constant-width, determined at open time)
  * @param flags		operating flags
+ * @param caller	calling routine
  */
 static void
-dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
+dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags, const char *caller)
 {
 	struct cached *entry;
 
@@ -4069,91 +4173,16 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags)
 	AU64_INC(&dw->w_access);
 	DBMW_WRITE_LOCK(dw);
 
-	entry = map_lookup(dw->values, key);
-
-	/*
-	 * When a thread requests a dbmw_delete_unlock(), it must own the
-	 * record's lock. Since user-locked records cannot be removed from
-	 * the cache, it must be present.
-	 */
-
-	g_assert_log(0 == (flags & DBMW_DELETE_F_UNLOCK) || entry != NULL,
-		"%s(): value must be cached to call dbmw_delete_unlock()", G_STRFUNC);
+	entry = dbmw_mutation_lookup(dw, key, 0 != (flags & DBMW_DELETE_F_UNLOCK),
+		DBG_DSF_DELETE, caller, G_STRFUNC);
 
 	if (entry != NULL) {
-		struct cached_threaded *ct = dbmw_cast_to_cached_threaded(entry);
-
-		/*
-		 * When a thread requests a dbmw_delete_unlock(), it must own the
-		 * record's lock.  We have already verified above that the entry
-		 * was locked, now we ensure it belongs to the calling thread..
-		 */
-
-		g_assert_log(
-			0 == (flags & DBMW_DELETE_F_UNLOCK) || dbmw_entry_is_user_owned(entry),
-			"%s(): thread must own the lock to call dbmw_delete_unlock(), "
-			"owner is %s, current thread is %s",
-			G_STRFUNC, thread_id_name(usrlock_owner(ct->ulock)), thread_name());
-
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING | DBG_DSF_DELETE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: %s key=%s%s",
-				G_STRFUNC, entry->dirty ? "dirty" : "clean",
-				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (was absent)" : "");
-		}
-
-		if (entry->dirty)
-			AU64_INC(&dw->w_hits);
-
 		if (!entry->absent)
 			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
-		hash_list_moveto_tail(dw->keys, key);
-
-		if (flags & DBMW_DELETE_F_UNLOCK)
-			usrlock_unlock(ct->ulock);
-
+		dbmw_mutation_done(dw, key, entry,
+			0 != (flags & DBMW_DELETE_F_UNLOCK));
 	} else {
-		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_DELETE)) {
-			dbg_ds_log(dw->dbg, dw, "%s: removing key=%s",
-				G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-		}
-
-		errno = 0;
-		if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
-			int saved_errno = errno;
-			int error = dbmw_record_map_ioerr(dw);
-
-			/* No entry to retry.  Do not cache the key as absent. */
-			AU64_INC(&dw->lost_flush);
-			s_warning("DBMW \"%s\" %serror whilst deleting key: %s",
-				dw->name, error ? "I/O " : "",
-				english_strerror(error ? error :
-					(saved_errno ? saved_errno : EFAULT)));
-			DBMW_WRITE_UNLOCK(dw);
-			return;
-		}
-		dbmw_record_map_ioerr(dw);
-
-		/*
-		 * If the maximum value length of the DB is 0, then it is used as a
-		 * "search table" only, meaning there will be no read to get values,
-		 * only existence checks.
-		 *
-		 * Therefore, it makes sense to cache that the key is no longer valid.
-		 * Otherwise, possibly pushing a value out of the cache to record
-		 * a deletion is not worth it.
-		 */
-
-		if (0 == dw->value_size) {
-			entry = dbmw_alloc_cached(dw->mt != NULL);
-			entry->absent = TRUE;
-			(void) dbmw_allocate_entry(dw, key, entry);
-
-			if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
-				dbg_ds_log(dw->dbg, dw, "%s: cached absent key=%s",
-					G_STRFUNC, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
-			}
-		}
+		dbmw_delete_uncached(dw, key, caller);
 	}
 
 	DBMW_WRITE_UNLOCK(dw);
@@ -4179,7 +4208,7 @@ dbmw_delete(dbmw_t *dw, const void *key)
 			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
 	}
 
-	return dbmw_delete_internal(dw, key, 0);
+	return dbmw_delete_internal(dw, key, 0, G_STRFUNC);
 }
 
 /**
@@ -4206,7 +4235,7 @@ dbmw_delete_unlock(dbmw_t *dw, const void *key)
 	 * Continuing here means we are dealing with a multi-threaded DBMW.
 	 */
 
-	return dbmw_delete_internal(dw, key, DBMW_DELETE_F_UNLOCK);
+	return dbmw_delete_internal(dw, key, DBMW_DELETE_F_UNLOCK, G_STRFUNC);
 }
 
 /**
