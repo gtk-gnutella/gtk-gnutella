@@ -4818,120 +4818,59 @@ dbmw_foreach_warn_skipped(const dbmw_t *dw,
 }
 
 /**
- * Iterate over the DB.
+ * Strict traversal: hold the cache write lock from the initial flush
+ * through the DBMAP and cache-only passes.
  *
- * This is the common part for a foreach or a foreach_remove operation
- * where we iterate the DB first, then perform a cache traversal.
- *
- * @return the amount of pruned items, 0 if simply traversing.
+ * @return the number of items pruned from DBMAP.
  */
 static size_t
-dbmw_iterate(struct foreach_ctx *ctx,
-	bool removing, enum dbmw_itertype type, const char *caller)
+dbmw_iterate_strict(struct foreach_ctx *ctx, bool removing,
+	struct cache_foreach_ctx *fctx, int *ioerr, const char *caller)
 {
 	dbmw_t *dw = ctx->dw;
-	struct cache_foreach_ctx fctx;
 	size_t pruned;
-	int ioerr;
-	int sync_flags = DBMW_SYNC_CACHE;
-	func_ptr_t cb = removing ?
-		func_cast(func_ptr_t, ctx->u.cbr) : func_cast(func_ptr_t, ctx->u.cb);
 
-	dbmw_check(dw);
+	DBMW_WRITE_LOCK(dw);
+	/* A recursive strict traversal would reset the outer traversal marks. */
+	g_assert_log(!dw->iterating,
+		"%s(): recursive strict iteration", caller);
 
-	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
-		dbg_ds_log(dw->dbg, dw, "%s: starting %s iteration with %s(%p)",
-			caller, dbmw_itertype_str(type),
-			stacktrace_function_name(cb), ctx->arg);
-	}
+	dw->iterating = TRUE;
 
 	/*
-	 * Before iterating we flush the deleted keys we know about in the cache
-	 * and whose deletion was deferred, so that the underlying map will
-	 * not have to iterate on them.
+	 * Flush deferred deletions so DBMAP need not iterate on them.
+	 * Other dirty entries are handled during traversal.
+	 */
+
+	dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_DELETED_ONLY);
+	*ioerr = dbmw_get_ioerr(dw);
+
+	/*
+	 * Some values may be present only in the cache.  Hence we clear all
+	 * marks in the cache and each traversed value that happens to be
+	 * present in the cache will be marked as "traversed".
 	 *
-	 * If we are loosely iterating, we flush everything because there will
-	 * not be a second pass on the cache afterwards.
-	 *
-	 * Keep the strict iterator's cache lock from the flush through the
-	 * cache-only pass.  A recursive strict traversal would reset the
-	 * marks of the outer one.
+	 * We flushed deleted keys above, but that does not remove them from
+	 * the cache structure.  We don't need to traverse these after
+	 * iterating on the map, so we make sure they are artificially set to
+	 * "traversed".
 	 */
 
-	dbmw_traversal_begin(dw);
-	if (DBMW_ITER_STRICT == type) {
-		DBMW_WRITE_LOCK(dw);
-		g_assert_log(!dw->iterating,
-			"%s(): recursive strict iteration", caller);
+	map_foreach(dw->values, cache_reset_before_traversal, NULL);
 
-		dw->iterating = TRUE;
-		sync_flags |= DBMW_DELETED_ONLY;
+	if (removing) {
+		ctx->map_pass = TRUE;
+		pruned = dbmap_foreach_remove_extended(dw->dm,
+			dbmw_foreach_remove_trampoline, dbmw_foreach_removed, ctx);
+		ctx->map_pass = FALSE;
 	} else {
-		/*
-		 * Loosely iterating over a DBMW object that would only have a
-		 * single reference or which was not marked thread-safe is most
-		 * probably an application mistake.
-		 *
-		 * However it does not prevent us from doing the iteration, so we
-		 * loudly warn but do not cause a crash.
-		 */
-
-		dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
+		dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
+		pruned = 0;
 	}
+	if (!*ioerr)
+		*ioerr = dbmap_get_ioerr(dw->dm);
 
-	dbmw_sync(dw, sync_flags);
-	ioerr = dbmw_get_ioerr(dw);
-
-	/*
-	 * The DB traversal.
-	 */
-
-	if (DBMW_ITER_STRICT != type) {
-		bool all = DBMW_ITER_LOOSE_ALL == type;
-
-		pruned = dbmap_loose_foreach_guarded(dw->dm, all,
-			removing ? NULL : dbmw_loose_foreach_trampoline,
-			removing ? dbmw_loose_foreach_remove_trampoline : NULL,
-			ctx, dw->mt != NULL ? dbmw_loose_guard : NULL);
-
-		if (!ioerr)
-			ioerr = dbmap_get_ioerr(dw->dm);
-	} else {
-		/*
-		 * Some values may be present only in the cache.  Hence we clear all
-		 * marks in the cache and each traversed value that happens to be
-		 * present in the cache will be marked as "traversed".
-		 *
-		 * We flushed deleted keys above, but that does not remove them from
-		 * the cache structure.  We don't need to traverse these after
-		 * iterating on the map, so we make sure they are artifically set to
-		 * "traversed".
-		 */
-
-		map_foreach(dw->values, cache_reset_before_traversal, NULL);
-
-		if (removing) {
-			ctx->map_pass = TRUE;
-			pruned = dbmap_foreach_remove_extended(dw->dm,
-				dbmw_foreach_remove_trampoline, dbmw_foreach_removed, ctx);
-			ctx->map_pass = FALSE;
-		} else {
-			dbmap_foreach(dw->dm, dbmw_foreach_trampoline, ctx);
-			pruned = 0;
-		}
-		if (!ioerr)
-			ioerr = dbmap_get_ioerr(dw->dm);
-	}
-
-	/*
-	 * When loosely iterating, we do not care about possibly skipped
-	 * entries that would lie only in the cache currently.
-	 */
-
-	ZERO(&fctx);
-
-	if (DBMW_ITER_STRICT != type)
-		goto finished;
+	ZERO(fctx);
 
 	/*
 	 * Continue traversal with all the cached entries that were not traversed
@@ -4941,15 +4880,15 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	 * replace the per-entry adjustments maintained for dbmw_count().
 	 */
 
-	fctx.removing = removing;
-	fctx.incomplete = 0 != ioerr;
-	fctx.foreach = ctx;
+	fctx->removing = removing;
+	fctx->incomplete = 0 != *ioerr;
+	fctx->foreach = ctx;
 	if (removing)
-		fctx.u.cbr = dbmw_foreach_remove_trampoline;
+		fctx->u.cbr = dbmw_foreach_remove_trampoline;
 	else
-		fctx.u.cb = dbmw_foreach_trampoline;
+		fctx->u.cb = dbmw_foreach_trampoline;
 
-	map_foreach(dw->values, cache_finish_traversal, &fctx);
+	map_foreach(dw->values, cache_finish_traversal, fctx);
 
 	/*
 	 * DBMAP removals have already been settled.  Only cache-only entries
@@ -4962,9 +4901,84 @@ dbmw_iterate(struct foreach_ctx *ctx,
 	dw->iterating = FALSE;			/* We're done iterating strictly */
 	DBMW_WRITE_UNLOCK(dw);
 
-	/* FALL THROUGH */
+	return pruned;
+}
 
-finished:
+/**
+ * Loose traversal: flush the cache, then let DBMAP drive the guarding
+ * of its callbacks.  There is no cache-only traversal afterwards.
+ *
+ * @return the number of items pruned from DBMAP.
+ */
+static size_t
+dbmw_iterate_loose(struct foreach_ctx *ctx, bool removing,
+	enum dbmw_itertype type, int *ioerr, const char *caller)
+{
+	dbmw_t *dw = ctx->dw;
+	bool all = DBMW_ITER_LOOSE_ALL == type;
+	size_t pruned;
+
+	/*
+	 * Loosely iterating over a DBMW object that would only have a
+	 * single reference or which was not marked thread-safe is most
+	 * probably an application mistake.
+	 *
+	 * However it does not prevent us from doing the iteration, so we
+	 * loudly warn but do not cause a crash.
+	 */
+
+	dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
+
+	dbmw_sync(dw, DBMW_SYNC_CACHE);
+	*ioerr = dbmw_get_ioerr(dw);
+
+	pruned = dbmap_loose_foreach_guarded(dw->dm, all,
+		removing ? NULL : dbmw_loose_foreach_trampoline,
+		removing ? dbmw_loose_foreach_remove_trampoline : NULL,
+		ctx, dw->mt != NULL ? dbmw_loose_guard : NULL);
+
+	if (!*ioerr)
+		*ioerr = dbmap_get_ioerr(dw->dm);
+
+	return pruned;
+}
+
+/**
+ * Iterate over the DB.
+ *
+ * This is the common part for a foreach or a foreach_remove operation
+ * where we iterate the DB first, then perform a cache traversal if strict.
+ *
+ * @return the amount of pruned items, 0 if simply traversing.
+ */
+static size_t
+dbmw_iterate(struct foreach_ctx *ctx,
+	bool removing, enum dbmw_itertype type, const char *caller)
+{
+	dbmw_t *dw = ctx->dw;
+	struct cache_foreach_ctx fctx;
+	size_t pruned;
+	int ioerr;
+	func_ptr_t cb = removing ?
+		func_cast(func_ptr_t, ctx->u.cbr) : func_cast(func_ptr_t, ctx->u.cb);
+
+	dbmw_check(dw);
+
+	if (dbg_ds_debugging(dw->dbg, 1, DBG_DSF_ITERATOR)) {
+		dbg_ds_log(dw->dbg, dw, "%s: starting %s iteration with %s(%p)",
+			caller, dbmw_itertype_str(type),
+			stacktrace_function_name(cb), ctx->arg);
+	}
+
+	dbmw_traversal_begin(dw);
+
+	if (DBMW_ITER_STRICT == type) {
+		pruned = dbmw_iterate_strict(ctx, removing, &fctx, &ioerr, caller);
+	} else {
+		pruned = dbmw_iterate_loose(ctx, removing, type, &ioerr, caller);
+		ZERO(&fctx);		/* No cache-only traversal */
+	}
+
 	dbmw_traversal_end(dw);
 	/* A cache callback may have performed another operation on this map. */
 	if (ioerr)
