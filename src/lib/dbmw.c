@@ -3754,133 +3754,70 @@ dbmw_presence_unresolved(const struct cached *entry)
 }
 
 /**
- * Is key present in the database?
+ * Return the resolved presence of a cached entry.
  *
- * @param dw	the DBM wrapper
- * @param key	the key (constant-width, determined at open time)
- * @param flags	operating flags
+ * The cache is read-locked on entry and unlocked upon return.  If a
+ * user lock was requested, it has already been taken on the entry.
  */
 static bool
-dbmw_exists_internal(dbmw_t *dw, const void *key, uint flags)
+dbmw_exists_cached(dbmw_t *dw, const void *key, struct cached *entry)
 {
-	struct cached *entry, *pending = NULL;
-	uint64 gen;
-	bool ret, wlock = FALSE;
-	int error;
+	bool present;
 
-	dbmw_check(dw);
-	g_assert(key);
+	AU64_INC(&dw->r_hits);
+	present = !entry->absent;
 
-	AU64_INC(&dw->r_access);
-	DBMW_READ_LOCK(dw);
+	dbmw_verify_crc32_entry(dw, key, entry, FALSE);
 
-	entry = map_lookup(dw->values, key);
-
-found:
-	/* At this point, we only hold a read lock on the cache */
-
-	if (entry != NULL) {
-		bool present;
-
-		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
-			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s",
-				G_STRFUNC, entry->dirty ? "dirty" : "clean",
-				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
-				entry->absent ? " (absent)" : "");
-		}
-
-		if (flags & DBMW_EXISTS_F_LOCK)
-			dbmw_entry_lock(dw, entry, wlock);
-
-		/* Recheck after waiting.  Pin the slot only for a locking probe. */
-		if (dbmw_presence_unresolved(entry)) {
-			if (flags & DBMW_EXISTS_F_LOCK)
-				pending = entry;
-			goto probe;
-		}
-
-		AU64_INC(&dw->r_hits);
-		present = !entry->absent;
-
-		dbmw_verify_crc32_entry(dw, key, entry, FALSE);
-
-		DBMW_RW_UNLOCK(dw, wlock);
-
-		if (!present)
-			errno = 0;
-		return present;
-	}
-
-	/*
-	 * To prevent deadlocks with loose iterations concurrently done in another
-	 * thread, we need to access the DBMAP without any lock, meaning we only
-	 * grab the write cache lock afterwards.  This requires another check
-	 * for cache presence.
-	 */
-
-probe:
-	gen = dw->remove_gen;
-	dbmw_map_enter(dw);
 	DBMW_READ_UNLOCK(dw);
 
+	if (!present)
+		errno = 0;
+	return present;
+}
+
+/**
+ * Probe DBMAP for the presence of a key, recording any I/O error.
+ *
+ * @return zero on success or an errno value on I/O error (logged).
+ */
+static int
+dbmw_exists_probe(dbmw_t *dw, const void *key, bool *present)
+{
+	int error;
+
 	errno = 0;
-	ret = dbmap_contains(dw->dm, key);
+	*present = dbmap_contains(dw->dm, key);
 	error = dbmw_record_map_ioerr(dw);
 
 	if (error) {
 		s_warning("DBMW \"%s\" I/O error whilst checking key existence: %s",
 			dw->name, english_strerror(error));
-		if (!(flags & DBMW_EXISTS_F_LOCK)) {
-			dbmw_map_leave(dw);
-			errno = error;
-			return FALSE;
-		}
 	}
 
-	DBMW_WRITE_LOCK(dw);
-	dbmw_map_leave(dw);
+	return error;
+}
 
-	wlock = TRUE;
-	entry = map_lookup(dw->values, key);
-
-	if (NULL == pending && !error && gen != dw->remove_gen &&
-		(NULL == entry || dbmw_presence_unresolved(entry))
-	) {
-		DBMW_DOWNGRADE_LOCK(dw);
-		wlock = FALSE;
-		goto probe;
-	}
-
-	if (pending != NULL) {
-		g_assert(entry == pending);
-		g_assert(dbmw_presence_unresolved(entry));
-	} else if (entry != NULL &&
-		((flags & DBMW_EXISTS_F_LOCK) || !dbmw_presence_unresolved(entry))
-	) {
-		/* A concurrent insertion wins.  Lock it before deciding to retry. */
-		AU64_INC(&dw->spurious_access);
-		DBMW_DOWNGRADE_LOCK(dw);
-		wlock = FALSE;
-		goto found;
-	}
-
-	if (error) {
-		if (NULL == entry)
-			dbmw_lock_unknown(dw, key);
-		ret = FALSE;
-		goto done;
-	}
-
+/**
+ * Record the result of a successful DBMAP presence probe.
+ *
+ * The cache is write-locked.  A pinned entry is already user-locked by
+ * the caller of dbmw_exists_lock().
+ */
+static void
+dbmw_exists_resolve(dbmw_t *dw, const void *key, struct cached *entry,
+	bool pinned, bool present, uint flags, const char *caller)
+{
 	if (entry != NULL) {
 		/* A plain probe must not disturb another thread's pinned read. */
-		if (pending != NULL || !dbmw_entry_is_busy(entry)) {
-			entry->presence = ret ? DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
-			entry->absent = !ret;
-			entry->unloaded = ret && 0 != dw->value_size;
-			if (ret && !entry->unloaded)
+		if (pinned || !dbmw_entry_is_busy(entry)) {
+			entry->presence = present ? DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
+			entry->absent = !present;
+			entry->unloaded = present && 0 != dw->value_size;
+			if (present && !entry->unloaded)
 				dbmw_update_crc32_entry(dw, entry);
 		}
-		goto done;
+		return;
 	}
 
 	/*
@@ -3900,10 +3837,10 @@ probe:
 	 * possible value we defer fetching it until the first read.
 	 */
 
-	if (0 == dw->value_size || !ret || (flags & DBMW_EXISTS_F_LOCK)) {
+	if (0 == dw->value_size || !present || (flags & DBMW_EXISTS_F_LOCK)) {
 		entry = dbmw_alloc_cached(dw->mt != NULL);
-		entry->absent = !ret;
-		entry->unloaded = ret && 0 != dw->value_size;
+		entry->absent = !present;
+		entry->unloaded = present && 0 != dw->value_size;
 
 		if (flags & DBMW_EXISTS_F_LOCK)
 			dbmw_entry_lock(dw, entry, TRUE);
@@ -3912,12 +3849,113 @@ probe:
 
 		if (dbg_ds_debugging(dw->dbg, 2, DBG_DSF_CACHING)) {
 			dbg_ds_log(dw->dbg, dw, "%s: cached %s key=%s",
-				G_STRFUNC, entry->absent ? "absent" : "present",
+				caller, entry->absent ? "absent" : "present",
 				dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 		}
 	}
+}
 
-done:
+/**
+ * Is key present in the database?
+ *
+ * @param dw	the DBM wrapper
+ * @param key	the key (constant-width, determined at open time)
+ * @param flags	operating flags
+ */
+static bool
+dbmw_exists_internal(dbmw_t *dw, const void *key, uint flags)
+{
+	struct cached *entry, *pending = NULL;
+	uint64 gen;
+	bool ret;
+	int error;
+
+	dbmw_check(dw);
+	g_assert(key);
+
+	AU64_INC(&dw->r_access);
+	DBMW_READ_LOCK(dw);
+
+	entry = map_lookup(dw->values, key);
+
+found:
+	/* At this point, we only hold a read lock on the cache */
+
+	if (entry != NULL) {
+		if (dbg_ds_debugging(dw->dbg, 5, DBG_DSF_CACHING | DBG_DSF_ACCESS)) {
+			dbg_ds_log(dw->dbg, dw, "%s: read cache hit on %s key=%s%s",
+				G_STRFUNC, entry->dirty ? "dirty" : "clean",
+				dbg_ds_keystr(dw->dbg, key, (size_t) -1),
+				entry->absent ? " (absent)" : "");
+		}
+
+		if (flags & DBMW_EXISTS_F_LOCK)
+			dbmw_entry_lock(dw, entry, FALSE);
+
+		/* Recheck after waiting.  Pin the slot only for a locking probe. */
+		if (!dbmw_presence_unresolved(entry))
+			return dbmw_exists_cached(dw, key, entry);
+
+		if (flags & DBMW_EXISTS_F_LOCK)
+			pending = entry;
+	}
+
+	/*
+	 * To prevent deadlocks with loose iterations concurrently done in another
+	 * thread, we need to access the DBMAP without any lock, meaning we only
+	 * grab the write cache lock afterwards.  This requires another check
+	 * for cache presence.
+	 */
+
+probe:
+	gen = dw->remove_gen;
+	dbmw_map_enter(dw);
+	DBMW_READ_UNLOCK(dw);
+
+	error = dbmw_exists_probe(dw, key, &ret);
+
+	if (error && !(flags & DBMW_EXISTS_F_LOCK)) {
+		dbmw_map_leave(dw);
+		errno = error;
+		return FALSE;
+	}
+
+	DBMW_WRITE_LOCK(dw);
+	dbmw_map_leave(dw);
+
+	entry = map_lookup(dw->values, key);
+
+	if (NULL == pending && !error && gen != dw->remove_gen &&
+		(NULL == entry || dbmw_presence_unresolved(entry))
+	) {
+		/* Retry the probe directly, without revisiting the cache hit path. */
+		DBMW_DOWNGRADE_LOCK(dw);
+		goto probe;
+	}
+
+	if (pending != NULL) {
+		g_assert(entry == pending);
+		g_assert(dbmw_presence_unresolved(entry));
+	} else if (entry != NULL &&
+		((flags & DBMW_EXISTS_F_LOCK) || !dbmw_presence_unresolved(entry))
+	) {
+		/* A concurrent insertion wins.  Lock it before deciding to retry. */
+		AU64_INC(&dw->spurious_access);
+		DBMW_DOWNGRADE_LOCK(dw);
+		goto found;
+	}
+
+	/* We now hold the cache write lock. */
+
+	if (error) {
+		if (NULL == entry)
+			dbmw_lock_unknown(dw, key);
+		ret = FALSE;
+	} else {
+		dbmw_exists_resolve(dw, key, entry, pending != NULL, ret,
+			flags, G_STRFUNC);
+	}
+
 	DBMW_WRITE_UNLOCK(dw);
 
 	if (!ret)
