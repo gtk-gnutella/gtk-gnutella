@@ -919,6 +919,14 @@ struct dbmw_count_ctx {
 	size_t n;
 };
 
+/**
+ * Map iterator collecting keys with unresolved backing presence.
+ *
+ * The cache read lock and the DBMW mutex are held, so the set of dirty
+ * entries of unknown presence and its size (dw->unknown) are stable.
+ * Copy the keys themselves, not the cache entries, since the latter may
+ * change or disappear while consulting DBMAP.
+ */
 static void
 dbmw_count_collect(void *key, void *value, void *data)
 {
@@ -932,6 +940,129 @@ dbmw_count_collect(void *key, void *value, void *data)
 }
 
 /**
+ * Capture the generation and keys needed to resolve the count adjustment.
+ *
+ * The cache read lock and DBMW mutex must both be held.  The context has
+ * been initialized with an empty key array.  Allocate space for exactly
+ * the unresolved dirty keys, if any; known adjustments need no probes.
+ *
+ * @return the generation against which the snapshot must be validated.
+ */
+static uint64
+dbmw_count_snapshot(struct dbmw_count_ctx *ctx)
+{
+	dbmw_t *dw = ctx->dw;
+	uint64 gen = dw->count_gen;
+
+	if (dw->unknown != 0) {
+		WALLOC0_ARRAY(ctx->keys, dw->unknown);
+		map_foreach(dw->values, dbmw_count_collect, ctx);
+		g_assert(ctx->n == dw->unknown);
+	}
+
+	return gen;
+}
+
+/**
+ * Probe the backing map for the presence of the copied keys, then count
+ * the physical keys in DBMAP, even if a presence probe fails.
+ *
+ * No cache lock or DBMW mutex acquired by dbmw_count() is held here:
+ * the copied keys remain valid independently of concurrent cache changes.
+ * Stop on the first presence-probe I/O error; the caller will ignore the
+ * unresolved adjustments in that case.
+ *
+ * @param ctx		snapshot to populate with the observed presence
+ * @param error	where to record the first probe error, or zero
+ *
+ * @return the number of keys reported by DBMAP.
+ */
+static size_t
+dbmw_count_probe(struct dbmw_count_ctx *ctx, int *error)
+{
+	dbmw_t *dw = ctx->dw;
+	size_t i;
+
+	*error = 0;
+
+	for (i = 0; i < ctx->n; i++) {
+		errno = 0;
+		ctx->keys[i].present =
+			booleanize(dbmap_contains(dw->dm, ctx->keys[i].key));
+		*error = dbmap_get_ioerr(dw->dm);
+		if G_UNLIKELY(*error)
+			break;
+	}
+
+	return dbmap_count(dw->dm);
+}
+
+/**
+ * Reconcile a successfully probed snapshot with the logical cache state.
+ *
+ * The caller must hold the cache lock and the DBMW mutex and must have
+ * verified that the generation has not changed.  The snapshot keys must
+ * still be dirty and unresolved.  For each, the net change is the logical
+ * presence in cache minus the observed physical presence in DBMAP.
+ *
+ * If publish is TRUE, the cache must be write-locked: transfer each
+ * unresolved adjustment into the known accounting by recording the
+ * observed presence.  Otherwise only compute the adjustment for this call.
+ *
+ * @param ctx		successfully probed and validated snapshot
+ * @param delta	known net adjustment, captured before publication
+ * @param publish	whether to update the cached presence information
+ *
+ * @return the net adjustment including the successfully probed keys.
+ */
+static ssize_t
+dbmw_count_reconcile(const struct dbmw_count_ctx *ctx, ssize_t delta,
+	bool publish)
+{
+	dbmw_t *dw = ctx->dw;
+	size_t i;
+
+	for (i = 0; i < ctx->n; i++) {
+		const struct dbmw_count_key *k = &ctx->keys[i];
+		struct cached *entry = map_lookup(dw->values, k->key);
+
+		g_assert(entry != NULL && entry->dirty);
+		g_assert(DBMW_KEY_UNKNOWN == entry->presence);
+		delta += !entry->absent - k->present;
+		if (publish) {
+			dbmw_account(dw, entry, -1);
+			entry->presence = k->present ?
+				DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
+			dbmw_account(dw, entry, +1);
+		}
+	}
+
+	return delta;
+}
+
+/**
+ * Release the snapshot's copied keys and key array.
+ *
+ * The cache locks acquired by dbmw_count() are no longer held.  Nothing
+ * in the snapshot is owned by the cache, so disposal needs no cache lock.
+ * This is done for every attempt, including an invalidated snapshot.
+ */
+static void
+dbmw_count_dispose(struct dbmw_count_ctx *ctx)
+{
+	dbmw_t *dw = ctx->dw;
+	size_t i;
+
+	for (i = 0; i < ctx->n; i++) {
+		void *key = ctx->keys[i].key;
+
+		wfree(key, dbmw_keylen(dw, key));
+	}
+	if (ctx->keys != NULL)
+		WFREE_ARRAY_NULL(ctx->keys, ctx->n);
+}
+
+/**
  * Count logical keys without flushing values or waiting for their user locks.
  * Copy only unresolved keys, since the cache can change during DBMAP calls.
  * Retry if a flush or edit changed the adjustment in the meantime.
@@ -942,7 +1073,7 @@ size_t
 dbmw_count(dbmw_t *dw)
 {
 	struct dbmw_count_ctx ctx;
-	size_t count, i;
+	size_t count;
 	ssize_t delta;
 	bool retry;
 
@@ -951,67 +1082,44 @@ dbmw_count(dbmw_t *dw)
 	do {
 		uint64 gen;
 		bool publish;
-		int error = 0;
+		int error;
 
+		/* Capture the unresolved keys and register the unlocked lookup. */
 		ZERO(&ctx);
 		ctx.dw = dw;
 		DBMW_READ_LOCK(dw);
 		DBMW_LOCK(dw);
-		gen = dw->count_gen;
-		if (dw->unknown != 0) {
-			WALLOC0_ARRAY(ctx.keys, dw->unknown);
-			map_foreach(dw->values, dbmw_count_collect, &ctx);
-			g_assert(ctx.n == dw->unknown);
-		}
+		gen = dbmw_count_snapshot(&ctx);
 		DBMW_UNLOCK(dw);
 		dbmw_map_enter(dw);
 		DBMW_READ_UNLOCK(dw);
 
-		for (i = 0; i < ctx.n; i++) {
-			errno = 0;
-			ctx.keys[i].present =
-				booleanize(dbmap_contains(dw->dm, ctx.keys[i].key));
-			error = dbmap_get_ioerr(dw->dm);
-			if G_UNLIKELY(error)
-				break;
-		}
-		count = dbmap_count(dw->dm);
+		count = dbmw_count_probe(&ctx, &error);
 
 		/* If the upgrade fails, use the result just for this call. */
 		DBMW_READ_LOCK(dw);
 		dbmw_map_leave(dw);
 		publish = ctx.n != 0 && !error && DBMW_UPGRADE_LOCK_TRY(dw);
 		DBMW_LOCK(dw);
+
+		/*
+		 * A changed generation means the observed presence may no longer
+		 * correspond to the current adjustment.  Discard and try again.
+		 */
+
 		retry = gen != dw->count_gen;
 		delta = dw->cached;
+
 		/* Keep unresolved keys for retry on I/O error. */
 		if (!retry && ctx.n != 0)
 			dbmw_set_ioerr_locked(dw, error);
-		if (!retry && !error) {
-			for (i = 0; i < ctx.n; i++) {
-				struct dbmw_count_key *k = &ctx.keys[i];
-				struct cached *entry = map_lookup(dw->values, k->key);
+		if (!retry && !error)
+			delta = dbmw_count_reconcile(&ctx, delta, publish);
 
-				g_assert(entry != NULL && entry->dirty);
-				g_assert(DBMW_KEY_UNKNOWN == entry->presence);
-				delta += !entry->absent - k->present;
-				if (publish) {
-					dbmw_account(dw, entry, -1);
-					entry->presence = k->present ?
-						DBMW_KEY_PRESENT : DBMW_KEY_MISSING;
-					dbmw_account(dw, entry, +1);
-				}
-			}
-		}
 		DBMW_UNLOCK(dw);
 		DBMW_RW_UNLOCK(dw, publish);
 
-		for (i = 0; i < ctx.n; i++) {
-			void *key = ctx.keys[i].key;
-			wfree(key, dbmw_keylen(dw, key));
-		}
-		if (ctx.keys != NULL)
-			WFREE_ARRAY_NULL(ctx.keys, ctx.n);
+		dbmw_count_dispose(&ctx);
 	} while (retry);
 
 	if (delta < 0)
