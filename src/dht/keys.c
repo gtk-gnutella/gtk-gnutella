@@ -785,13 +785,21 @@ keys_has(const kuid_t *id, const kuid_t *cid, bool store)
  * Remove value from a key, discarding the association between the creator ID
  * and the 64-bit DB key.
  *
- * The keys is known to hold the value already.
+ * Only detach the value if the association still matches the supplied
+ * primary key, creator and DB key.  An expiration candidate may have
+ * become stale since it was collected.
+ *
+ * The main thread is the sole writer of the key association and its
+ * keyinfo.  No value or raw data DBMW is locked here.
  *
  * @param id		the primary key
  * @param cid		the secondary key (creator's ID)
- * @param dbkey		the 64-bit DB key (informational, for assertions)
+ * @param dbkey		the 64-bit DB key expected under the secondary key
+ *
+ * @return TRUE if the association was removed, FALSE if it no longer
+ * matches or the keydata could not be retrieved.
  */
-void
+bool
 keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 {
 	struct keyinfo *ki;
@@ -800,20 +808,21 @@ keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 
 	ki = hikset_lookup(keys, id);
 
-	g_assert(ki);
+	if (NULL == ki || !get_keydata(id, &kd))
+		return FALSE;
 
-	if (!get_keydata(id, &kd))
-		return;
-
-	g_assert(kd.values != 0);
 	g_assert(kd.values <= MAX_VALUES);
 	g_assert_log(ki->values == kd.values,
 		"ki->values=%u, kd->values=%u", ki->values, kd.values);
 
 	idx = lookup_secondary_idx(&kd, cid);
 
-	g_assert(idx >= 0 && idx < kd.values);
-	g_assert(dbkey == kd.dbkeys[idx]);
+	if (idx < 0)
+		return FALSE;
+
+	g_assert(idx < kd.values);
+	if (dbkey != kd.dbkeys[idx])
+		return FALSE;
 
 	ARRAY_REMOVE(kd.creators, idx, kd.values);
 	ARRAY_REMOVE(kd.dbkeys,   idx, kd.values);
@@ -852,6 +861,8 @@ keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 			kuid_to_hex_string(id), ki->values, MAX_VALUES, plural(ki->values),
 			compact_time(delta_time(ki->next_expire, tm_time())));
 	}
+
+	return TRUE;
 }
 
 /**

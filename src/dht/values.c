@@ -1005,14 +1005,42 @@ values_db_delete(dbmw_t *dw, const uint64 *dbkey)
 }
 
 /**
- * Physically remove the entry, updating the statistics.
+ * Forget an expiration candidate, releasing the atom held by the set.
  *
- * @param dbkey			the 64-bit DB key
- * @param vd			the valuedata object
+ * Only called from the main thread, outside an iteration of the
+ * expiration set.  The iteration itself handles removal of its entry.
+ *
+ * @return TRUE if there was a candidate for this DB key.
  */
-static void
-delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd)
+static bool
+values_forget_expired(uint64 dbkey)
 {
+	const void *key;
+
+	if (!hset_contains_extended(expired, &dbkey, &key))
+		return FALSE;
+
+	hset_remove(expired, &dbkey);
+	atom_uint64_free(key);
+	return TRUE;
+}
+
+/**
+ * Logically remove a value by detaching its current key association
+ * and updating the accounting and expiration history.
+ *
+ * Only the main thread can do this.  If the association does not match,
+ * leave the accounting and the databases alone: the candidate may be
+ * stale, or keydata may be temporarily inaccessible.
+ *
+ * @return TRUE if the DB key is now logically detached and can be deleted.
+ */
+static bool
+values_detach(uint64 dbkey, const struct valuedata *vd, bool has_expired)
+{
+	if (!keys_remove_value(&vd->id, &vd->cid, dbkey))
+		return FALSE;
+
 	g_assert(values_managed > 0);
 
 	values_managed--;
@@ -1020,58 +1048,106 @@ delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd)
 	acct_net_update(values_per_ip, vd->addr, NET_IPv4_MASK, -1);
 	gnet_stats_dec_general(GNR_DHT_VALUES_HELD);
 
-	keys_remove_value(&vd->id, &vd->cid, dbkey);
+	if (has_expired)
+		kuid_pair_has_expired(&vd->id, &vd->cid);
 
-	values_db_delete(db_rawdata, &dbkey);
-	values_db_delete(db_valuedata, &dbkey);
+	return TRUE;
 }
 
 /**
- * Delete valuedata from the database.
+ * Physically delete a DB key which the main thread has already detached.
  *
- * @param dbkey			the 64-bit DB key
- * @param has_expired	whether deletion happens because value expired
+ * No keyinfo, quota, expiration or statistics bookkeeping is done here.
+ * Each DBMW is locked separately.  The DB key must never be reused by
+ * another value in either of these databases.
  */
 static void
-delete_valuedata(uint64 dbkey, bool has_expired)
+values_delete_detached(dbmw_t *value, dbmw_t *raw, uint64 dbkey)
+{
+	values_db_delete(raw, &dbkey);
+	values_db_delete(value, &dbkey);
+}
+
+/**
+ * Remove a live value from the local store.
+ *
+ * For now, the two stages (logical detachment and physical deletion)
+ * are both performed in the main thread.  A non-expiration removal
+ * must also forget any previously recorded expiration candidate, so it
+ * cannot be reclaimed again.  When reclaiming an expiration candidate,
+ * the caller is iterating over the set and will remove that candidate.
+ *
+ * @return TRUE if the value was logically removed.
+ */
+static bool
+delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd,
+	bool has_expired)
+{
+	if (!values_detach(dbkey, vd, has_expired))
+		return FALSE;
+
+	if (!has_expired)
+		values_forget_expired(dbkey);
+
+	values_delete_detached(db_valuedata, db_rawdata, dbkey);
+	return TRUE;
+}
+
+/**
+ * Delete a value voluntarily, using its current metadata.
+ *
+ * @return TRUE if the value was logically removed.
+ */
+static bool
+delete_valuedata(uint64 dbkey)
 {
 	struct valuedata vd;
 
 	if (!get_valuedata(dbkey, &vd))
-		return;			/* I/O error or corrupted data */
+		return FALSE;		/* I/O error or corrupted data */
 
-	if (has_expired)
-		kuid_pair_has_expired(&vd.id, &vd.cid);
-
-	delete_valuedata_at_key(dbkey, &vd);
+	return delete_valuedata_at_key(dbkey, &vd, FALSE);
 }
 
 /**
  * Hash table iterator callback to reclaim an expired DB key.
+ *
+ * Re-read the current metadata and check the expiration time before
+ * detaching the value.  We only have an expiration candidate, not an
+ * authorization to delete the value.
+ *
+ * Always discard the candidate, as before: if an I/O failure prevented
+ * removal, subsequent expiration checks can discover the value again.
  */
 static bool
 reclaim_dbkey(const void *key, void *u_data)
 {
 	const uint64 *dbatom = key;
+	const time_t *now = u_data;
+	struct valuedata vd;
 
-	(void) u_data;
-
-	delete_valuedata(*dbatom, TRUE);
-
-	if (GNET_PROPERTY(dht_storage_debug) > 2)
-		g_debug("DHT value DB-key %s reclaimed", uint64_to_string(*dbatom));
+	if (
+		get_valuedata(*dbatom, &vd) &&
+		delta_time(*now, vd.expire) >= 0 &&
+		delete_valuedata_at_key(*dbatom, &vd, TRUE)
+	) {
+		if (GNET_PROPERTY(dht_storage_debug) > 2)
+			g_debug("DHT value DB-key %s reclaimed", uint64_to_string(*dbatom));
+	}
 
 	atom_uint64_free(dbatom);
 	return TRUE;
 }
 
 /**
- * Reclaim all expired entries from the database.
+ * Revalidate and reclaim all recorded expiration candidates.
  */
 void
 values_reclaim_expired(void)
 {
-	hset_foreach_remove(expired, reclaim_dbkey, NULL);
+	time_t now = tm_time();
+
+	hset_foreach_remove(expired, reclaim_dbkey, &now);
 }
 
 /**
@@ -1137,8 +1213,9 @@ log_expired_value_stats(uint64 dbkey, const struct valuedata *vd)
 /**
  * Remember that a value has expired, if we did not already know about it.
  *
- * The recorded keys are deleted asynchronously in the background regularily,
- * to avoid perturbation in the caller's data structures.
+ * Reconsider recorded candidates at reclamation time, rather than
+ * perturbing the caller's data structures.  Only the main thread
+ * records or reclaims candidates for now.
  */
 static void
 values_expire(uint64 dbkey, const struct valuedata *vd)
@@ -1161,32 +1238,26 @@ values_expire(uint64 dbkey, const struct valuedata *vd)
 /**
  * Un-expire a value which was recorded as being expired.
  *
- * This can happen when we detect a value has expired and then it is republished
- * before it could be physically deleted from the database, since deletion
- * happens asynchronously.
+ * This can happen when we detect a value has expired and then it is
+ * republished before it could be logically detached from the key.
+ * Once detached, its DB key cannot be reused.
  */
 static void
 values_unexpire(uint64 dbkey)
 {
-	const void *key;
-
-	if (hset_contains_extended(expired, &dbkey, &key)) {
-		const uint64 *dbatom = key;
-
-		hset_remove(expired, &dbkey);
-		atom_uint64_free(dbatom);
-
-		if (GNET_PROPERTY(dht_storage_debug) > 2)
-			g_debug("DHT value DB-key %s un-expired", uint64_to_string(dbkey));
-	}
+	if (
+		values_forget_expired(dbkey) &&
+		GNET_PROPERTY(dht_storage_debug) > 2
+	)
+		g_debug("DHT value DB-key %s un-expired", uint64_to_string(dbkey));
 }
 
 /**
  * Check whether a value identified by its 64-bit DB key has expired.
  * If it has, mark it for deletion.
  *
- * @return TRUE if value has expired and will be reclaimed the next time
- * values_reclaim_expired() is called.
+ * @return TRUE if the value has expired and is a candidate for reclamation
+ * the next time values_reclaim_expired() is called.
  * The actual expiration time is returned through `expire', if not NULL.
  */
 bool
@@ -1533,8 +1604,8 @@ values_remove(const knode_t *kn, const dht_value_t *v)
 		}
 	}
 
-	delete_valuedata(dbkey, FALSE);		/* Voluntarily deleted */
-	gnet_stats_inc_general(GNR_DHT_REMOVED);
+	if (delete_valuedata(dbkey))		/* Voluntary removal */
+		gnet_stats_inc_general(GNR_DHT_REMOVED);
 
 done:
 	if (reason && GNET_PROPERTY(dht_storage_debug))
@@ -1800,7 +1871,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 				G_STRFUNC
 			);
 
-			delete_valuedata_at_key(dbkey, &vd);
+			delete_valuedata_at_key(dbkey, &vd, FALSE);
 			return STORE_SC_DB_IO;		/* I/O error or corrupted DB */
 		}
 
@@ -2044,7 +2115,7 @@ values_get(uint64 dbkey, dht_value_type_t type)
 				G_STRFUNC
 			);
 
-			delete_valuedata_at_key(dbkey, &vd);
+			delete_valuedata_at_key(dbkey, &vd, FALSE);
 			return NULL;
 		}
 
