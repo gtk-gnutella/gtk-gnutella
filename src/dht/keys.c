@@ -279,6 +279,8 @@ enum superblock_state {
 	DHT_SB_CLOSED				/**< No further publication allowed */
 };
 
+enum dht_sb_magic { DHT_SUPERBLOCK_MAGIC = 0x0c04e102 };
+
 /**
  * DHT storage session, with ownership shared by the main thread and jq jobs.
  * The lock protects state, references, range, and unpublished DB pointers.
@@ -286,6 +288,7 @@ enum superblock_state {
  * across an I/O operation or a DBMW call.
  */
 struct dht_superblock {
+	enum dht_sb_magic magic;		/**< Magic number */
 	char *dir;
 	char *path;
 	bool incore;
@@ -297,6 +300,13 @@ struct dht_superblock {
 	dbmw_t *keys;					/**< Unpublished key database */
 	struct values_storage values;	/**< Unpublished value databases */
 };
+
+static inline void
+dht_superblock_check(const struct dht_superblock * const sb)
+{
+	g_assert(sb != NULL);
+	g_assert(DHT_SUPERBLOCK_MAGIC == sb->magic);
+}
 
 static spinlock_t dht_sb_lck = SPINLOCK_INIT;
 static struct dht_superblock *dht_sb;
@@ -2167,6 +2177,8 @@ keys_superblock_start(struct dht_superblock *sb)
 	uint64 start, high;
 	unsigned slot;
 
+	dht_superblock_check(sb);
+
 	status = keys_superblock_read(sb->path, &high, &slot);
 	if (DHT_SB_ERROR == status)
 		goto failed;
@@ -2275,6 +2287,8 @@ keys_superblock_job(void *arg)
 	uint64 high;
 	unsigned slot;
 
+	dht_superblock_check(sb);
+
 	spinlock(&dht_sb_lck);
 	g_assert(dht_sb_owner == sb);
 	state = sb->state;
@@ -2316,6 +2330,8 @@ keys_superblock_unref(struct dht_superblock *sb)
 {
 	bool last;
 
+	dht_superblock_check(sb);
+
 	spinlock(&dht_sb_lck);
 	g_assert(sb->refs > 0);
 	last = 0 == --sb->refs;
@@ -2334,6 +2350,7 @@ keys_superblock_unref(struct dht_superblock *sb)
 
 		HFREE_NULL(sb->dir);
 		HFREE_NULL(sb->path);
+		sb->magic = 0;
 		WFREE(sb);
 	}
 }
@@ -2366,7 +2383,7 @@ keys_storage_compact(const dbmw_t *dw)
 	struct dht_superblock *sb = dht_sb;
 	bool active;
 
-	g_assert(sb != NULL);
+	dht_superblock_check(sb);
 
 	spinlock(&dht_sb_lck);
 	active = DHT_SB_ACTIVE == sb->state;
@@ -2396,6 +2413,8 @@ static void
 keys_superblock_schedule(struct dht_superblock *sb)
 {
 	bool need;
+
+	dht_superblock_check(sb);
 
 	spinlock(&dht_sb_lck);
 	if (DHT_SB_STARTING == sb->state && NULL == dht_sb_owner)
@@ -2440,7 +2459,7 @@ keys_allocate_dbkey(void)
 	bool refill;
 
 	g_assert(keys_db_active);
-	g_assert(sb != NULL);
+	dht_superblock_check(sb);
 
 	spinlock(&dht_sb_lck);
 	g_assert(DHT_SB_ACTIVE == sb->state);
@@ -2472,9 +2491,10 @@ keys_superblock_periodic(void *unused)
 	dbmw_t *kd = NULL;
 	uint64 start = 0;
 
+	dht_superblock_check(sb);
+
 	(void) unused;
 	ZERO(&vs);
-	g_assert(sb != NULL);
 
 	spinlock(&dht_sb_lck);
 	if (DHT_SB_OPENED == sb->state) {
@@ -2529,6 +2549,7 @@ keys_superblock_init(void)
 	g_assert(!keys_db_active);
 
 	WALLOC0(sb);
+	sb->magic = DHT_SUPERBLOCK_MAGIC;
 	sb->refs = 1;
 	sb->dir = h_strdup(settings_dht_db_dir());
 	sb->path = make_pathname(sb->dir, "dht_superblock");
@@ -2553,7 +2574,7 @@ keys_superblock_close(void)
 {
 	struct dht_superblock *sb = dht_sb;
 
-	g_assert(sb != NULL);
+	dht_superblock_check(sb);
 
 	cq_periodic_remove(&dht_sb_ev);
 
@@ -2762,6 +2783,8 @@ keys_close(void)
 {
 	bool persist = keys_db_active;
 	struct dht_superblock *sb = keys_superblock_close();
+
+	dht_superblock_check(sb);
 
 	values_close(persist);
 
