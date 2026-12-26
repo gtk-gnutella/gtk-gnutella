@@ -15,6 +15,13 @@ struct dbm_returns {
 	datum value;		/* the value returned */
 };
 
+#ifdef THREADS
+struct dbm_io_status {
+	uint64 generation;	/* successive users of the same small thread ID */
+	int error;			/* last recorded I/O error, or zero */
+};
+#endif
+
 struct DBM {
 	enum sdbm_magic magic;		/* magic number */
 	char *name;			/* database name, for logging */
@@ -47,6 +54,7 @@ struct DBM {
 	int dirf;			/* directory file descriptor */
 	int pagf;			/* page file descriptor */
 	int flags;			/* status/error and DBM_SYNC flags */
+	int io_error;		/* last shared I/O error code, or zero */
 	int keyptr;			/* current key in page for nextkey */
 	int openflags;		/* open() flags used for sdbm_open() */
 	int openmode;		/* File creation mode for database files */
@@ -81,6 +89,7 @@ struct DBM {
 #endif
 #ifdef THREADS
 	struct dbm_returns *returned;	/* per-thread returned values */
+	struct dbm_io_status *errors;	/* per-thread I/O errors, allocated lazily */
 	uint iterid;		/* thread small ID for iterating */
 #endif
 };
@@ -163,16 +172,28 @@ OFF_DIR(unsigned long off)
 	return off * DBM_DBLKSIZ;
 }
 
+#ifdef THREADS
+void sdbm_set_thread_ioerr(DBM *db, int error);
+#endif
+
 static inline void
 ioerr(DBM *db, bool on_write)
 {
+	int saved_errno = errno;
+
 	db->flags |= DBM_IOERR;
+	db->io_error = saved_errno != 0 ? saved_errno : EIO;
+#ifdef THREADS
+	if (db->lock != NULL)
+		sdbm_set_thread_ioerr(db, db->io_error);
+#endif
 	if (on_write) {
 		db->flags |= DBM_IOERR_W;
 		db->write_errors++;
 	} else {
 		db->read_errors++;
 	}
+	errno = saved_errno;
 }
 
 /*
@@ -182,6 +203,7 @@ ioerr(DBM *db, bool on_write)
 void sdbm_rebuild_fail(DBM *db, int error);
 void sdbm_return_free(struct dbm_returns *r);
 datum *sdbm_datum_copy(datum *v, struct dbm_returns *r);
+void sdbm_initialize(DBM *db);
 
 void sdbm_close_internal(DBM *, bool, bool);
 void sdbm_free_null(DBM **);

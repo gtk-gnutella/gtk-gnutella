@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013 Raphael Manfredi
+ * Copyright (c) 2013, 2016 Raphael Manfredi
  *
  *----------------------------------------------------------------------
  * This file is part of gtk-gnutella.
@@ -45,6 +45,7 @@
 #include "lib/str.h"
 #include "lib/stringify.h"
 #include "lib/tm.h"
+#include "lib/tpool.h"
 
 #include "lib/override.h"		/* Must be the last header included */
 
@@ -279,6 +280,54 @@ shell_exec_lib_show_files(struct gnutella_shell *sh,
 }
 
 static enum shell_reply
+shell_exec_lib_show_tpool(struct gnutella_shell *sh,
+	int argc, const char *argv[])
+{
+	pslist_t *info, *sl;
+	str_t *s;
+
+	shell_check(sh);
+	g_assert(argv);
+	g_assert(argc > 0);
+
+	shell_write(sh, "100~\n");
+	shell_write(sh,
+		"Count Watch Check Min Max Busy Pending Spawned Jobs_run Name"
+		"\n");
+
+	info = tpool_info_list();
+	s = str_new(80);
+
+	PSLIST_FOREACH(info, sl) {
+		tpool_info_t *tpi = sl->data;
+
+		tpool_info_check(tpi);
+
+		str_reset(s);
+		str_catf(s, "%5u ", tpi->count);
+		str_catf(s, "%5s ", compact_time(tpi->watch));
+		str_catf(s, "%5s ", TIME_DELTA_T_MAX == tpi->next_check ?
+			"-" : compact_time(tpi->next_check));
+		str_catf(s, "%3u ", tpi->min);
+		str_catf(s, "%3u ", tpi->max);
+		str_catf(s, "%4u ", tpi->busy);
+		str_catf(s, "%7zu ", tpi->pending);
+		str_catf(s, "%7zu ", tpi->spawn);
+		str_catf(s, "%8zu ", tpi->run);
+		str_catf(s, "\"%s\"", tpi->name);
+		str_putc(s, '\n');
+		shell_write(sh, str_2c(s));
+	}
+
+	str_destroy_null(&s);
+	tpool_info_list_free_null(&info);
+	shell_write(sh, ".\n");
+
+	return REPLY_READY;
+}
+
+
+static enum shell_reply
 shell_exec_lib_show(struct gnutella_shell *sh,
 	int argc, const char *argv[])
 {
@@ -296,6 +345,7 @@ shell_exec_lib_show(struct gnutella_shell *sh,
 
 	CMD(callout);
 	CMD(files);
+	CMD(tpool);
 
 #undef CMD
 
@@ -346,7 +396,9 @@ shell_help_lib(int argc, const char *argv[])
 			if (2 == argc) {
 				return
 					"lib show callout      # display callout queues\n"
-					"lib show files [-duw] # display open files\n";
+					"lib show files [-duw] # display open files\n"
+					"lib show tpool        # display thread pools\n"
+					;
 			} else {
 				if (0 == ascii_strcasecmp(argv[2], "callout")) {
 					return "lib show callout\n"
@@ -359,11 +411,15 @@ shell_help_lib(int argc, const char *argv[])
 						"-u: show one entry per file path "
 							"(ignoring -w if supplied)\n"
 						"-w: show where files were opened\n";
+				} else
+				if (0 == ascii_strcasecmp(argv[2], "tpool")) {
+					return "lib show tpool\n"
+						"display information about all the thread pools\n";
 				}
 			}
 		}
 	} else {
-		return "lib show callout|files\n";
+		return "lib show callout|files|tpool\n";
 	}
 	return NULL;
 }

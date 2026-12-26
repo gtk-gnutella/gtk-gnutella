@@ -97,16 +97,32 @@ dbmw_t *dbmw_create(dbmap_t *dm, const char *name,
 	size_t value_size, size_t value_data_size,
 	dbmw_serialize_t pack, dbmw_deserialize_t unpack, dbmw_free_t valfree,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func);
+void dbmw_thread_safe(dbmw_t *dw);
+dbmw_t *dbmw_ref(const dbmw_t *dw);
+void dbmw_unref(dbmw_t **dw_ptr);
+void dbmw_lock(dbmw_t *dw);
+void dbmw_unlock(dbmw_t *dw);
 void dbmw_destroy(dbmw_t *dw, bool close_sdbm);
 ssize_t dbmw_sync(dbmw_t *dw, int which);
+void dbmw_key_unlock(dbmw_t *dw, const void *key);
 void dbmw_write(dbmw_t *dw, const void *key, void *value, size_t length);
+void dbmw_write_locked(dbmw_t *dw, const void *key, void *value, size_t length);
+void dbmw_write_unlock(dbmw_t *dw, const void *key, void *value, size_t length);
 void dbmw_write_nocache(
 	dbmw_t *dw, const void *key, void *value, size_t length);
 void *dbmw_read(dbmw_t *dw, const void *key, size_t *lenptr);
+void *dbmw_read_lock(dbmw_t *dw, const void *key, size_t *lenptr);
+void *dbmw_read_private(dbmw_t *dw, const void *key, size_t *lenptr);
 bool dbmw_exists(dbmw_t *dw, const void *key);
+bool dbmw_exists_lock(dbmw_t *dw, const void *key);
 void dbmw_delete(dbmw_t *dw, const void *key);
+void dbmw_delete_unlock(dbmw_t *dw, const void *key);
 enum dbmap_type dbmw_map_type(const dbmw_t *dw);
+const dbmap_t *dbmw_map(const dbmw_t *dw);
+uint64 dbmw_lost_writes(const dbmw_t *dw);
+size_t dbmw_dirty_count(const dbmw_t *dw);
 size_t dbmw_count(dbmw_t *dw);
+int dbmw_get_ioerr(const dbmw_t *dw);
 bool dbmw_has_ioerr(const dbmw_t *dw);
 const char *dbmw_name(const dbmw_t *dw);
 bool dbmw_set_map_cache(dbmw_t *dw, long pages);
@@ -114,6 +130,8 @@ bool dbmw_set_volatile(dbmw_t *dw, bool is_volatile);
 void dbmw_set_debugging(dbmw_t *dw, const struct dbg_config *dbg);
 bool dbmw_shrink(dbmw_t *dw);
 bool dbmw_rebuild(dbmw_t *dw);
+bool dbmw_rebuild_async(dbmw_t *dw);
+bool dbmw_rebuild_async_stats(dbmw_t *dw, struct sdbm_loose_stats *stats);
 bool dbmw_clear(dbmw_t *dw);
 const char *dbmw_strerror(const dbmw_t *dw);
 
@@ -122,6 +140,9 @@ void dbmw_free_all_keys(const dbmw_t *dw, struct pslist *keys);
 
 void dbmw_foreach(dbmw_t *dw, dbmw_cb_t cb, void *arg);
 size_t dbmw_foreach_remove(dbmw_t *dw, dbmw_cbr_t cbr, void *arg);
+
+void dbmw_loose_foreach(dbmw_t *, bool all, dbmw_cb_t cb, void *arg);
+size_t dbmw_loose_foreach_remove(dbmw_t *, bool all, dbmw_cbr_t cbr, void *arg);
 
 bool dbmw_store(dbmw_t *dw, const char *base, bool inplace);
 bool dbmw_copy(dbmw_t *from, dbmw_t *to);

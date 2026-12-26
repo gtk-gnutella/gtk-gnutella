@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009, Raphael Manfredi
+ * Copyright (c) 2009, 2016 Raphael Manfredi
  *
  *----------------------------------------------------------------------
  * This file is part of gtk-gnutella.
@@ -61,7 +61,7 @@
  * its latest known security token.
  *
  * @author Raphael Manfredi
- * @date 2009
+ * @date 2009, 2016
  */
 
 #include "common.h"
@@ -78,14 +78,16 @@
 
 #include "lib/atoms.h"
 #include "lib/cq.h"
-#include "lib/debug.h"
-#include "lib/map.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
+#include "lib/debug.h"
+#include "lib/jq.h"
+#include "lib/map.h"
 #include "lib/misc.h"
-#include "lib/tm.h"
 #include "lib/stringify.h"
+#include "lib/tm.h"
 #include "lib/walloc.h"
+
 #include "lib/override.h"		/* Must be the last header included */
 
 #define TOK_DB_CACHE_SIZE	4096	/**< Cached amount of tokens */
@@ -140,13 +142,16 @@ tcache_debugging_changed(void)
 
 /**
  * Get tokdata from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct tokdata *
 get_tokdata(const kuid_t *id)
 {
 	struct tokdata *td;
 
-	td = dbmw_read(db_tokdata, id, NULL);
+	td = dbmw_read_lock(db_tokdata, id, NULL);
 
 	if (NULL == td) {
 		if (dbmw_has_ioerr(db_tokdata)) {
@@ -165,7 +170,9 @@ get_tokdata(const kuid_t *id)
 static void
 delete_tokdata(const kuid_t *id)
 {
-	dbmw_delete(db_tokdata, id);
+	/* Entry must have been read and locked */
+
+	dbmw_delete_unlock(db_tokdata, id);
 	gnet_stats_dec_general(GNR_DHT_CACHED_TOKENS_HELD);
 
 	if (GNET_PROPERTY(dht_tcache_debug) > 2)
@@ -256,10 +263,17 @@ record_token(void *key, void *value, void *unused_u)
 	 * will be freed via free_tokdata() when the cached entry is released.
 	 */
 
-	if (!dbmw_exists(db_tokdata, id->v))
+	if (!dbmw_exists_lock(db_tokdata, id->v)) {
+		if (errno != 0) {
+			/* Unknown presence.  Leave the database and count alone. */
+			dbmw_key_unlock(db_tokdata, id->v);
+			free_tokdata(VARLEN(td));
+			return;
+		}
 		gnet_stats_inc_general(GNR_DHT_CACHED_TOKENS_HELD);
+	}
 
-	dbmw_write(db_tokdata, id->v, VARLEN(td));
+	dbmw_write_unlock(db_tokdata, id->v, VARLEN(td));
 
 	if (GNET_PROPERTY(dht_tcache_debug_flags) & DBG_DSF_USR1) {
 		g_debug("DHT TCACHE %s: stats=%s, count=%zu, id=%s",
@@ -302,8 +316,10 @@ tcache_get(const kuid_t *id,
 
 	td = get_tokdata(id);
 
-	if (NULL == td)
+	if (NULL == td) {
+		dbmw_key_unlock(db_tokdata, id);
 		return FALSE;
+	}
 
 	if (delta_time(tm_time(), td->last_update) > token_life) {
 		delete_tokdata(id);
@@ -322,6 +338,7 @@ tcache_get(const kuid_t *id,
 			compact_time(delta_time(tm_time(), td->last_update)));
 	}
 
+	dbmw_key_unlock(db_tokdata, id);
 	gnet_stats_inc_general(GNR_DHT_CACHED_TOKENS_HITS);
 
 	return TRUE;
@@ -335,8 +352,10 @@ tcache_get(const kuid_t *id,
 bool
 tcache_remove(const kuid_t *id)
 {
-	if (!dbmw_exists(db_tokdata, id))
+	if (!dbmw_exists_lock(db_tokdata, id)) {
+		dbmw_key_unlock(db_tokdata, id);
 		return FALSE;
+	}
 
 	delete_tokdata(id);
 	return TRUE;
@@ -374,23 +393,66 @@ tk_prune_old(void *key, void *value, size_t u_len, void *u_data)
 
 /**
  * Prune the database, removing expired tokens.
+ *
+ * This runs in a separate thread and is using loose iterative methods
+ * and asynchronous thread rebuilding so that we do not have to halt
+ * the main processing whilst this potentially time-consuming operation
+ * is performed.
+ *
+ * We rely on the job queue layer to avoid launching this processing multiple
+ * times concurrently to itself.
+ */
+static void *
+tcache_prune_old_thread(void *arg)
+{
+	dbmw_t *dw = arg;	/* This is db_tokdata */
+	size_t pruned;
+
+	if (GNET_PROPERTY(dht_tcache_debug))
+		g_debug("DHT TCACHE pruning expired tokens (%zu)", dbmw_count(dw));
+
+	pruned = dbmw_loose_foreach_remove(dw, FALSE, tk_prune_old, NULL);
+	gnet_stats_set_general(GNR_DHT_CACHED_TOKENS_HELD, dbmw_count(dw));
+
+	if (GNET_PROPERTY(dht_tcache_debug)) {
+		g_debug("DHT TCACHE pruned expired tokens (%zu pruned, %zu remaining)",
+			pruned, dbmw_count(dw));
+	}
+
+	dbstore_compact_background(dw);
+	dbmw_unref(&dw);
+
+	return NULL;
+}
+
+/**
+ * Prune the database, removing expired tokens.
  */
 static void
 tcache_prune_old(void)
 {
-	size_t pruned;
+	dbmw_t *dw = dbmw_ref(db_tokdata);
 
-	if (GNET_PROPERTY(dht_tcache_debug)) {
-		g_debug("DHT TCACHE pruning expired tokens (%zu)",
-			dbmw_count(db_tokdata));
-	}
+	/*
+	 * Pruning is time consuming because we have to loop over the whole
+	 * database and then we also need to iterate again to compact the
+	 * file on disk.
+	 *
+	 * To avoid main processing from stalling, we run these operations in
+	 * a separate thread, using the new loose iteration support and
+	 * asynchronous database reconstruction features.
+	 *
+	 * The job queue will ensure that we do not enqueue a processing if
+	 * an identical one is still present, waiting to be run.
+	 *
+	 *		--RAM, 2016-10-28
+	 */
 
-	pruned = dbmw_foreach_remove(db_tokdata, tk_prune_old, NULL);
-	gnet_stats_set_general(GNR_DHT_CACHED_TOKENS_HELD, dbmw_count(db_tokdata));
-
-	if (GNET_PROPERTY(dht_tcache_debug)) {
-		g_debug("DHT TCACHE pruned expired tokens (%zu pruned, %zu remaining)",
-			pruned, dbmw_count(db_tokdata));
+	if (!jq_insert(dbstore_job_queue(), tcache_prune_old_thread, dw)) {
+		if (GNET_PROPERTY(dht_tcache_debug)) {
+			g_warning("DHT TCACHE %s(): cannot insert job", G_STRFUNC);
+		}
+		dbmw_unref(&dw);	/* Not given to new thread finally */
 	}
 }
 
@@ -426,6 +488,7 @@ tcache_init(void)
 
 	dbmw_set_map_cache(db_tokdata, TOK_MAP_CACHE_SIZE);
 	dbmw_set_debugging(db_tokdata, &tcache_dbmw_dbg);
+	dbmw_thread_safe(db_tokdata);
 
 	token_life = MIN(TOK_LIFE, token_lifetime());
 

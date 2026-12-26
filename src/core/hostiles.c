@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2011, 2013 Raphael Manfredi
+ * Copyright (c) 2004-2011, 2013, 2016 Raphael Manfredi
  * Copyright (c) 2003 Markus Goetz
  *
  *----------------------------------------------------------------------
@@ -33,7 +33,7 @@
  * @author Markus Goetz
  * @date 2003
  * @author Raphael Manfredi
- * @date 2004-2011, 2013
+ * @date 2004-2011, 2013, 2016
  */
 
 #include "common.h"
@@ -56,6 +56,7 @@
 #include "lib/halloc.h"
 #include "lib/hashing.h"
 #include "lib/iprange.h"
+#include "lib/jq.h"
 #include "lib/parse.h"
 #include "lib/path.h"
 #include "lib/random.h"
@@ -522,6 +523,8 @@ hostiles_dynamic_expire4(bool forced)
 {
 	uint32 now = tm_relative_time();
 
+	hash_list_lock(hl_dynamic_ipv4);
+
 	for (;;) {
 		struct hostiles_dynamic_entry4 *entry;
 
@@ -546,12 +549,16 @@ hostiles_dynamic_expire4(bool forced)
 		hostiles_dynamic_free4(&entry);
 		gnet_stats_dec_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
 	}
+
+	hash_list_unlock(hl_dynamic_ipv4);
 }
 
 static void
 hostiles_dynamic_expire6(bool forced)
 {
 	unsigned long now = tm_relative_time();
+
+	hash_list_lock(hl_dynamic_ipv6);
 
 	for (;;) {
 		struct hostiles_dynamic_entry6 *entry;
@@ -575,6 +582,8 @@ hostiles_dynamic_expire6(bool forced)
 		hostiles_dynamic_free6(&entry);
 		gnet_stats_dec_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
 	}
+
+	hash_list_unlock(hl_dynamic_ipv6);
 }
 
 /**
@@ -596,25 +605,34 @@ static hostiles_flags_t
 hostiles_dynamic_add_ipv4(uint32 ipv4, hostiles_flags_t flags)
 {
 	struct hostiles_dynamic_entry4 *entry;
+	hostiles_flags_t nflags;
+
+	hash_list_lock(hl_dynamic_ipv4);
 
 	if (hash_list_find(hl_dynamic_ipv4, &ipv4, cast_to_void_ptr(&entry))) {
-		if (GNET_PROPERTY(ban_debug)) {
-			hostiles_flags_t added = flags & ~entry->he4_flags;
+		hostiles_flags_t added = flags & ~entry->he4_flags;
 
-			if (added != 0) {
-				char buf[HOST_ADDR_BUFLEN];
-				host_addr_to_string_buf(host_addr_get_ipv4(ipv4), ARYLEN(buf));
-				g_info("dynamically added hostile flags: %s (%s)", buf,
-					hostiles_flags_to_string(added));
-			}
-		}
+		nflags = entry->he4_flags | flags;
+
 		entry->relative_time = tm_relative_time();
-		entry->he4_flags |= flags;
+		entry->he4_flags = nflags;
 		hash_list_moveto_tail(hl_dynamic_ipv4, entry);
-		entropy_harvest_single(VARLEN(entry->he4_flags));
+		hash_list_unlock(hl_dynamic_ipv4);
+
+		if (GNET_PROPERTY(ban_debug) && added != 0) {
+			char buf[HOST_ADDR_BUFLEN];
+			host_addr_to_string_buf(host_addr_get_ipv4(ipv4), ARYLEN(buf));
+			g_info("dynamically added hostile flags: %s (%s)", buf,
+				hostiles_flags_to_string(added));
+		}
+
+		entropy_harvest_single(VARLEN(nflags));
 	} else {
 		entry = hostiles_dynamic_new4(ipv4, flags);
 		hash_list_append(hl_dynamic_ipv4, entry);
+		hash_list_unlock(hl_dynamic_ipv4);
+
+		nflags = flags;
 
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_IP);
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
@@ -630,30 +648,39 @@ hostiles_dynamic_add_ipv4(uint32 ipv4, hostiles_flags_t flags)
 		}
 	}
 
-	return entry->he4_flags;
+	return nflags;
 }
 
 static hostiles_flags_t
 hostiles_dynamic_add_ipv6(const uint8 *ipv6, hostiles_flags_t flags)
 {
 	struct hostiles_dynamic_entry6 *entry;
+	hostiles_flags_t nflags;
+
+	hash_list_lock(hl_dynamic_ipv6);
 
 	if (hash_list_find(hl_dynamic_ipv6, ipv6, cast_to_void_ptr(&entry))) {
-		if (GNET_PROPERTY(ban_debug)) {
-			hostiles_flags_t added = flags & ~entry->he6_flags;
+		hostiles_flags_t added = flags & ~entry->he6_flags;
 
-			if (added != 0) {
-				g_info("dynamically added hostile flags: %s (%s)",
-					ipv6_to_string(ipv6), hostiles_flags_to_string(added));
-			}
-		}
+		nflags = entry->he6_flags | flags;
+
 		entry->relative_time = tm_relative_time();
-		entry->he6_flags |= flags;
+		entry->he6_flags = nflags;
 		hash_list_moveto_tail(hl_dynamic_ipv6, entry);
-		entropy_harvest_single(VARLEN(entry->he6_flags));
+		hash_list_unlock(hl_dynamic_ipv6);
+
+		if (GNET_PROPERTY(ban_debug) && added != 0) {
+			g_info("dynamically added hostile flags: %s (%s)",
+				ipv6_to_string(ipv6), hostiles_flags_to_string(added));
+		}
+
+		entropy_harvest_single(VARLEN(nflags));
 	} else {
 		entry = hostiles_dynamic_new6(ipv6, flags);
 		hash_list_append(hl_dynamic_ipv6, entry);
+		hash_list_unlock(hl_dynamic_ipv6);
+
+		nflags = flags;
 
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_IP);
 		gnet_stats_inc_general(GNR_SPAM_CAUGHT_HOSTILE_HELD);
@@ -666,7 +693,7 @@ hostiles_dynamic_add_ipv6(const uint8 *ipv6, hostiles_flags_t flags)
 		}
 	}
 
-	return entry->he6_flags;
+	return nflags;
 }
 
 static hostiles_flags_t
@@ -754,34 +781,48 @@ static inline hostiles_flags_t
 hostiles_dynamic_check_ipv4(uint32 ipv4)
 {
 	const struct hostiles_dynamic_entry4 *entry;
+	hostiles_flags_t v;
 
 	/**
 	 * We could check relative_time here but entries are sufficiently
 	 * frequently expired and the timeout is arbitrary anyway.
 	 */
 
+	hash_list_lock(hl_dynamic_ipv4);
+
 	entry = hash_list_lookup(hl_dynamic_ipv4, &ipv4);
 	if G_LIKELY(NULL == entry)
-		return HSTL_CLEAN;
+		v = HSTL_CLEAN;
+	else
+		v = entry->he4_flags;
 
-	return entry->he4_flags;
+	hash_list_unlock(hl_dynamic_ipv4);
+
+	return v;
 }
 
 static inline hostiles_flags_t
 hostiles_dynamic_check_ipv6(const uint8 *ipv6)
 {
 	const struct hostiles_dynamic_entry6 *entry;
+	hostiles_flags_t v;
 
 	/**
 	 * We could check relative_time here but entries are sufficiently
 	 * frequently expired and the timeout is arbitrary anyway.
 	 */
 
+	hash_list_lock(hl_dynamic_ipv6);
+
 	entry = hash_list_lookup(hl_dynamic_ipv6, ipv6);
 	if G_LIKELY(NULL == entry)
-		return HSTL_CLEAN;
+		v = HSTL_CLEAN;
+	else
+		v = entry->he6_flags;
 
-	return entry->he6_flags;
+	hash_list_unlock(hl_dynamic_ipv6);
+
+	return v;
 }
 
 /**
@@ -821,13 +862,16 @@ hostiles_check(const host_addr_t ha)
 
 /**
  * Get spamdata from database, returning NULL if not found.
+ *
+ * The value is locked and the caller must either call dbmw_write_unlock()
+ * to flush a modified value or dbmw_key_unlock() if no change is necessary.
  */
 static struct spamdata *
 get_spamdata(const gnet_host_t *host)
 {
 	struct spamdata *sd;
 
-	sd = dbmw_read(db_spam, host, NULL);
+	sd = dbmw_read_lock(db_spam, host, NULL);
 
 	if (NULL == sd) {
 		if (dbmw_has_ioerr(db_spam)) {
@@ -922,14 +966,16 @@ hostiles_spam_add(const host_addr_t addr, uint16 port)
 		sd->last_time = tm_time();
 	}
 
-	dbmw_write(db_spam, &host, PTRLEN(sd));
+	dbmw_write_unlock(db_spam, &host, PTRLEN(sd));
 }
 
 /**
  * Remove the given port entry from the spamdata structure and commit
  * change to database.
+ *
+ * @return TRUE if we found the port.
  */
-static void
+static bool
 spam_remove_port(struct spamdata *sd, const host_addr_t addr, uint16 port)
 {
 	int i;
@@ -950,10 +996,12 @@ spam_remove_port(struct spamdata *sd, const host_addr_t addr, uint16 port)
 			}
 
 			gnet_host_set(&host, addr, 0);
-			dbmw_write(db_spam, &host, PTRLEN(sd));
-			break;
+			dbmw_write_unlock(db_spam, &host, PTRLEN(sd));
+			return TRUE;
 		}
 	}
+
+	return FALSE;
 }
 
 /**
@@ -966,6 +1014,7 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 	gnet_host_t host;
 	int i;
 	unsigned c;
+	bool unlocked = FALSE;
 
 	/*
 	 * For convenience reasons, our keys are gnet_host_t objects but we
@@ -975,8 +1024,10 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 	gnet_host_set(&host, addr, 0);
 	sd = get_spamdata(&host);
 
-	if (NULL == sd)
+	if (NULL == sd) {
+		dbmw_key_unlock(db_spam, &host);
 		return FALSE;
+	}
 
 	/*
 	 * Look whether we get an exact match for the port.
@@ -1016,12 +1067,20 @@ hostiles_spam_check(const host_addr_t addr, uint16 port)
 		}
 
 		if (expired) {
-			spam_remove_port(sd, addr, port);
+			if (!spam_remove_port(sd, addr, port)) {
+				dbmw_key_unlock(db_spam, &host);	/* Should not happen */
+				g_soft_assert(FALSE);				/* So warn if it does */
+			}
+			unlocked = TRUE;
 			break;
 		} else {
+			dbmw_key_unlock(db_spam, &host);
 			return TRUE;		/* We have a match on IP and port */
 		}
 	}
+
+	if (!unlocked)
+		dbmw_key_unlock(db_spam, &host);
 
 	/*
 	 * If we can contact the host, then it's not a spamming host.
@@ -1090,19 +1149,54 @@ spam_prune_old(void *key, void *value, size_t u_len, void *u_data)
 /**
  * Prune the database, removing expired hosts.
  */
+static void *
+hostiles_spam_prune_old_thread(void *arg)
+{
+	dbmw_t *dw = arg;		/* This is db_spam */
+
+	if (GNET_PROPERTY(spam_debug))
+		g_debug("SPAM pruning expired hosts (%zu)", dbmw_count(dw));
+
+	dbmw_loose_foreach_remove(dw, FALSE, spam_prune_old, NULL);
+	gnet_stats_set_general(GNR_SPAM_IP_HELD, dbmw_count(dw));
+
+	if (GNET_PROPERTY(spam_debug))
+		g_debug("SPAM pruned expired hosts (%zu remaining)", dbmw_count(dw));
+
+	dbstore_compact_background(dw);
+	dbmw_unref(&dw);
+
+	return NULL;
+}
+
+/**
+ * Prune the database, removing expired hosts.
+ */
 static void
 hostiles_spam_prune_old(void)
 {
-	if (GNET_PROPERTY(spam_debug)) {
-		g_debug("SPAM pruning expired hosts (%zu)", dbmw_count(db_spam));
-	}
+	dbmw_t *dw = dbmw_ref(db_spam);		/* About to pass it to other thread */
 
-	dbmw_foreach_remove(db_spam, spam_prune_old, NULL);
-	gnet_stats_set_general(GNR_SPAM_IP_HELD, dbmw_count(db_spam));
+	/*
+	 * Pruning is time consuming because we have to loop over the whole
+	 * database and then we also need to iterate again to compact the
+	 * file on disk.
+	 *
+	 * To avoid main processing from stalling, we run these operations in
+	 * a separate thread, using the new loose iteration support and
+	 * asynchronous database reconstruction features.
+	 *
+	 * The job queue will ensure that we do not enqueue a processing if
+	 * an identical one is still present, waiting to be run.
+	 *
+	 *		--RAM, 2016-10-28
+	 */
 
-	if (GNET_PROPERTY(spam_debug)) {
-		g_debug("SPAM pruned expired hosts (%zu remaining)",
-			dbmw_count(db_spam));
+	if (!jq_insert(dbstore_job_queue(), hostiles_spam_prune_old_thread, dw)) {
+		if (GNET_PROPERTY(spam_debug)) {
+			g_warning("SPAM %s(): cannot insert job", G_STRFUNC);
+		}
+		dbmw_unref(&dw);	/* Not given to new thread finally */
 	}
 }
 
@@ -1159,6 +1253,8 @@ hostiles_init(void)
 		db_spam_base, kv, packing, SPAM_DB_CACHE_SIZE,
 		gnet_host_hash, gnet_host_equal, FALSE);
 
+	dbmw_thread_safe(db_spam);
+
 	hostiles_spam_prune_old();
 
 	hostiles_spam_prune_ev = cq_periodic_main_add(
@@ -1168,6 +1264,9 @@ hostiles_init(void)
 
 	hl_dynamic_ipv4 = hash_list_new(uint32_hash, uint32_eq);
 	hl_dynamic_ipv6 = hash_list_new(hostiles_ipv6_hash, hostiles_ipv6_eq);
+
+	hash_list_thread_safe(hl_dynamic_ipv4);
+	hash_list_thread_safe(hl_dynamic_ipv6);
 
 	cq_periodic_main_add(
 		HOSTILES_DYNAMIC_PERIOD_MS, hostiles_dynamic_timer, NULL);

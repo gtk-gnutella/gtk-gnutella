@@ -135,6 +135,7 @@
 #include "lib/htable.h"
 #include "lib/inputevt.h"
 #include "lib/iso3166.h"
+#include "lib/jq.h"
 #include "lib/launch.h"
 #include "lib/logfilter.h"
 #include "lib/log.h"
@@ -169,6 +170,7 @@
 #include "lib/tigertree.h"
 #include "lib/tmalloc.h"
 #include "lib/tm.h"
+#include "lib/tpool.h"
 #include "lib/utf8.h"
 #include "lib/vendors.h"
 #include "lib/vmea.h"
@@ -743,6 +745,8 @@ gtk_gnutella_exit(int exit_code)
 	DO_BOOL(dht_close, TRUE);
 	DO(ipp_cache_save_all);
 	DO(bg_close);
+	DO(jq_close);
+	DO(tpool_close);
 
 	/*
 	 * When coming from atexit(), there is a sense of urgency.
@@ -2531,6 +2535,8 @@ main(int argc, char **argv)
 	mime_type_init();
 
 	bg_init();
+	tpool_init();
+	jq_init();
 	upnp_init();
 	udp_init();
 	urpc_init();

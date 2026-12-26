@@ -70,6 +70,7 @@ typedef size_t (*dbmap_keylen_t)(const void *key);
  */
 typedef void (*dbmap_cb_t)(void *key, dbmap_datum_t *value, void *u);
 typedef bool (*dbmap_cbr_t)(void *key, dbmap_datum_t *value, void *u);
+typedef void (*dbmap_removed_t)(bool success, void *u);
 
 /**
  * Creation interface.
@@ -99,12 +100,23 @@ void dbmap_destroy(dbmap_t *dm);
 size_t dbmap_key_size(const dbmap_t *dm);
 dbmap_keylen_t dbmap_key_length(const dbmap_t *dm);
 bool dbmap_has_ioerr(const dbmap_t *dm);
+int dbmap_get_ioerr(const dbmap_t *dm);
 const char *dbmap_strerror(const dbmap_t *dm);
 enum dbmap_type dbmap_type(const dbmap_t *dm);
 size_t dbmap_count(const dbmap_t *dm);
 
 void dbmap_foreach(const dbmap_t *dm, dbmap_cb_t cb, void *arg);
 size_t dbmap_foreach_remove(const dbmap_t *dm, dbmap_cbr_t cbr, void *arg);
+size_t dbmap_foreach_remove_extended(const dbmap_t *dm, dbmap_cbr_t cbr,
+	dbmap_removed_t done, void *arg);
+
+typedef void (*dbmap_iter_guard_t)(bool lock, void *arg);
+size_t dbmap_loose_foreach_guarded(const dbmap_t *dm, bool all,
+	dbmap_cb_t cb, dbmap_cbr_t cbr, void *arg, dbmap_iter_guard_t guard);
+void dbmap_loose_foreach(const dbmap_t *dm,
+	bool all, dbmap_cb_t cb, void *arg);
+size_t dbmap_loose_foreach_remove(const dbmap_t *dm,
+	bool all, dbmap_cbr_t cbr, void *arg);
 
 /**
  * Key snapshot utilities.
@@ -116,15 +128,24 @@ void dbmap_free_all_keys(const dbmap_t *dm, struct pslist *keys);
 struct dbg_config;
 
 bool dbmap_store(dbmap_t *dm, const char *base, bool inplace);
+bool dbmap_store_extended(dbmap_t *dm, const char *base, bool inplace,
+	int *ioerr);
 bool dbmap_copy(dbmap_t *from, dbmap_t *to);
 bool dbmap_shrink(dbmap_t *dm);
 bool dbmap_rebuild(dbmap_t *dm);
+bool dbmap_rebuild_async(dbmap_t *dm);
+bool dbmap_rebuild_async_stats(dbmap_t *dm, struct sdbm_loose_stats *stats);
 bool dbmap_clear(dbmap_t *dm);
+bool dbmap_clear_extended(dbmap_t *dm, bool *discarded);
 ssize_t dbmap_sync(dbmap_t *dm);
 int dbmap_set_cachesize(dbmap_t *dm, long pages);
 int dbmap_set_deferred_writes(dbmap_t *dm, bool on);
 int dbmap_set_volatile(dbmap_t *dm, bool is_volatile);
 void dbmap_set_debugging(dbmap_t *dm, const struct dbg_config *dbg);
+void dbmap_thread_safe(dbmap_t *dm);
+void dbmap_ref(const dbmap_t *dm);
+void dbmap_unref(dbmap_t *dm);
+DBM *dbmap_sdbm_ref(const dbmap_t *dm);
 
 #endif	/* _dbmap_h_ */
 

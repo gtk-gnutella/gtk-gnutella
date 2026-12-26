@@ -855,6 +855,9 @@ src/lib/iso3166.h
 src/lib/istream.c
 src/lib/istream.h
 src/lib/Jmakefile
+src/lib/jq.c
+src/lib/jq.h
+src/lib/launch-test.c
 src/lib/launch.c
 src/lib/launch.h
 src/lib/launch-test.c
@@ -898,6 +901,8 @@ src/lib/mutex.c
 src/lib/mutex.h
 src/lib/nid.c
 src/lib/nid.h
+src/lib/nolock.c
+src/lib/nolock.h
 src/lib/nv.c
 src/lib/nv.h
 src/lib/offtime.c
@@ -1037,6 +1042,8 @@ src/lib/tm.c
 src/lib/tm.h
 src/lib/tokenizer.c
 src/lib/tokenizer.h
+src/lib/tpool.c
+src/lib/tpool.h
 src/lib/tqsort.c
 src/lib/tqsort.h
 src/lib/trie.c
@@ -1051,6 +1058,8 @@ src/lib/url.c
 src/lib/url.h
 src/lib/urn.c
 src/lib/urn.h
+src/lib/usrlock.c
+src/lib/usrlock.h
 src/lib/utf8.c
 src/lib/utf8.h
 src/lib/utf8_tables.h

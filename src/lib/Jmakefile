@@ -175,6 +175,7 @@ LSRC = \
 	ipset.c \
 	iso3166.c \
 	istream.c \
+	jq.c \
 	launch.c \
 	leak.c \
 	list.c \
@@ -195,6 +196,7 @@ LSRC = \
 	mtwist.c \
 	mutex.c \
 	nid.c \
+	nolock.c \
 	nv.c \
 	offtime.c \
 	ohash_table.c \
@@ -257,12 +259,14 @@ LSRC = \
 	tmalloc.c \
 	tm.c \
 	tokenizer.c \
+	tpool.c \
 	tqsort.c \
 	trie.c \
 	trie_fmt.c \
 	tsig.c \
 	url.c \
 	urn.c \
+	usrlock.c \
 	utf8.c \
 	vector.c \
 	vendors.c \

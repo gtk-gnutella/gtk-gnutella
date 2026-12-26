@@ -5,6 +5,12 @@
  * status: public domain.
  *
  * core routines
+ *
+ * I/O errors are sticky.  sdbm_error() reports the database-wide flags.
+ * On a thread-safe handle, sdbm_get_ioerr() reports the last I/O error
+ * recorded by the calling thread.  Use sdbm_clear_ioerr() before an
+ * operation to isolate its diagnostic without lifting a write restriction.
+ * Only sdbm_clearerr() clears the shared flags as well.
  */
 
 #include "common.h"
@@ -105,6 +111,7 @@ sdbm_open(const char *file, int flags, int mode)
 	char *dirname = NULL;
 	char *pagname = NULL;
 	char *datname = NULL;
+	int error;
 
 	if (file == NULL || '\0' == file[0]) {
 		errno = EINVAL;
@@ -134,19 +141,26 @@ sdbm_open(const char *file, int flags, int mode)
 	/* FALL THROUGH */
 
 error:
+	error = errno;
 	HFREE_NULL(pagname);
 	HFREE_NULL(dirname);
 	HFREE_NULL(datname);
+	errno = error;
 
 	return db;
 }
 
-static inline DBM *
-sdbm_alloc(void)
+/**
+ * Initialize empty DBM descriptor.
+ *
+ * @note
+ * This is a "protected" routine, which is made visible to other files in
+ * this package but which must remain undocumented and invisible to the user.
+ */
+void
+sdbm_initialize(DBM *db)
 {
-	DBM *db;
-
-	WALLOC0(db);
+	ZERO(db);
 	db->magic = SDBM_MAGIC;
 	db->pagf = -1;
 	db->dirf = -1;
@@ -155,6 +169,18 @@ sdbm_alloc(void)
 	db->iterid = THREAD_INVALID_ID;
 	db->refcnt = 1;
 #endif	/* THREADS */
+}
+
+/**
+ * Allocate and initialize empty DBM descriptor.
+ */
+static inline DBM *
+sdbm_alloc(void)
+{
+	DBM *db;
+
+	WALLOC(db);
+	sdbm_initialize(db);
 
 	return db;
 }
@@ -272,6 +298,7 @@ sdbm_prep(const char *dirname, const char *pagname,
 	filestat_t dstat;
 	char ext[INSTALL_EXT_SIZE];
 	int recovered;
+	int error;
 
 	/*
 	 * Finish any committed rebuild before opening, creating or truncating
@@ -380,7 +407,9 @@ sdbm_prep(const char *dirname, const char *pagname,
 	}
 
 error:
+	error = errno;
 	sdbm_close(db);
+	errno = error;
 	return NULL;
 
 success:
@@ -473,6 +502,8 @@ sdbm_thread_safe(DBM *db, bool on)
 				G_STRFUNC, sdbm_name(db), db->refcnt);
 		}
 		sdbm_returns_free_null(&db->returned);
+		if (db->errors != NULL)
+			WFREE_ARRAY_NULL(db->errors, THREAD_MAX);
 		qlock_destroy(db->lock);
 		WFREE0(db->lock);
 		db->lock = NULL;
@@ -918,14 +949,14 @@ flush_dirbuf(DBM *db)
 		return TRUE;
 	}
 
+	if (w >= 0)
+		errno = EIO;		/* Also return EIO on partial writes */
+	ioerr(db, TRUE);
+
 	s_critical("sdbm: \"%s\": cannot flush dir block #%ld: %s",
 		sdbm_name(db), db->dirbno,
 		-1 == w ? english_strerror(errno) : "Partial write");
-
-	if (w >= 0)
-		errno = EIO;		/* Also return EIO on partial writes */
-
-	ioerr(db, TRUE);
+	errno = db->io_error;
 	return FALSE;
 }
 
@@ -1153,6 +1184,7 @@ sdbm_fetch(DBM *db, datum key)
 
 	if G_UNLIKELY(db->flags & DBM_BROKEN) {
 		errno = ESTALE;
+		ioerr(db, FALSE);
 		goto null;
 	}
 
@@ -1229,10 +1261,26 @@ rebuild_delete(DBM *db, datum key)
 	errno = saved_errno;
 }
 
+/*
+ * Return the original diagnostic across the unlock.  In particular,
+ * retrying a deletion after a failed page flush may find the key already
+ * gone.  The caller relies on errno remaining zero in that case.
+ */
+static int
+sdbm_update_failed(DBM *db, int error)
+{
+	if (error != 0)
+		sdbm_rebuild_fail(db, error);
+	sdbm_unsynchronize(db);
+	errno = error;
+	return -1;
+}
+
 /**
  * Delete key from the database.
  *
- * @return -1 on error with errno set, 0 if OK.
+ * @return 0 on success, -1 with errno zero for a missing key, or -1
+ * with errno set on error.
  */
 int
 sdbm_delete(DBM *db, datum key)
@@ -1299,8 +1347,8 @@ sdbm_delete(DBM *db, datum key)
 	/* FALL THROUGH */
 
 done:
-	if (-1 == status && errno != 0)
-		sdbm_rebuild_fail(db, errno);
+	if (-1 == status)
+		return sdbm_update_failed(db, errno);
 	sdbm_return(db, status);
 }
 
@@ -1516,11 +1564,8 @@ sdbm_store(DBM *db, datum key, datum val, int flags)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, flags, NULL);
-	if (-1 == r) {
-		if (0 == errno)
-			errno = EIO;
-		sdbm_rebuild_fail(db, errno);
-	}
+	if (-1 == r)
+		return sdbm_update_failed(db, errno ? errno : EIO);
 
 	sdbm_return(db, r);
 }
@@ -1545,13 +1590,24 @@ sdbm_replace(DBM *db, datum key, datum val, bool *existed)
 
 	SDBM_WARN_ITERATING(db);
 	r = storepair(db, key, val, DBM_REPLACE, existed);
-	if (-1 == r) {
-		if (0 == errno)
-			errno = EIO;
-		sdbm_rebuild_fail(db, errno);
-	}
+	if (-1 == r)
+		return sdbm_update_failed(db, errno ? errno : EIO);
 
 	sdbm_return(db, r);
+}
+
+/* A short write need not set errno.  Never record a stale error code. */
+static bool
+write_split_page(DBM *db, const char *page, long num)
+{
+	ssize_t w = compat_pwrite(db->pagf, page, DBM_PBLKSIZ, OFF_PAG(num));
+
+	if (DBM_PBLKSIZ == w)
+		return TRUE;
+	if (w >= 0)
+		errno = EIO;
+	ioerr(db, TRUE);
+	return FALSE;
 }
 
 /*
@@ -1712,16 +1768,10 @@ makroom(DBM *db, long int hash, size_t need)
 			}
 		}
 #endif	/* LRU */
-		else if G_UNLIKELY(
-			(
-				db->pagwrite++,
-				DBM_PBLKSIZ !=
-					compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
-			)
-		) {
+		else if G_UNLIKELY((db->pagwrite++, !write_split_page(db, New, newp))) {
 			s_warning("sdbm: \"%s\": cannot flush new page #%ld: %m",
 				sdbm_name(db), newp);
-			ioerr(db, TRUE);
+			errno = db->io_error;
 			memcpy(pag, cur, DBM_PBLKSIZ);	/* Undo split */
 			db->spl_errors++;
 			goto aborted;
@@ -1868,13 +1918,10 @@ restore:
 		lru_invalidate(db, newp);	/* We're about to commit a newer version */
 #endif
 		memset(New, 0, DBM_PBLKSIZ);
-		if (
-			DBM_PBLKSIZ !=
-				compat_pwrite(db->pagf, New, DBM_PBLKSIZ, OFF_PAG(newp))
-		) {
+		if (!write_split_page(db, New, newp)) {
 			s_critical("sdbm: \"%s\": cannot zero-back new split page #%ld: %m",
 				sdbm_name(db), newp);
-			ioerr(db, TRUE);
+			errno = db->io_error;
 			db->spl_errors++;
 			db->spl_corrupt++;
 		}
@@ -1897,7 +1944,8 @@ iteration_done(DBM *db, bool completed)
 
 #ifdef BIGDATA
 	if (db->flags & DBM_KEYCHECK) {
-		size_t adj = big_check_end(db, completed);
+		/* A skipped page may still reference blocks in the .dat file. */
+		size_t adj = big_check_end(db, completed && !sdbm_get_ioerr(db));
 
 		if (adj != 0) {
 			s_warning("sdbm: \"%s\": database may have lost entries",
@@ -1989,8 +2037,6 @@ sdbm_in_concurrent_iteration(const DBM *db, const char *caller)
 datum
 sdbm_firstkey(DBM *db)
 {
-	datum value;
-
 	if G_UNLIKELY(db == NULL) {
 		errno = EINVAL;
 		return nullitem;
@@ -1998,6 +2044,13 @@ sdbm_firstkey(DBM *db)
 
 	sdbm_check(db);
 	sdbm_must_be_locked(db, G_STRFUNC);
+
+	/* A failed traversal must be distinguishable from an empty database. */
+	if G_UNLIKELY(db->flags & DBM_BROKEN) {
+		errno = ESTALE;
+		ioerr(db, FALSE);
+		return nullitem;
+	}
 
 #ifdef THREADS
 	if G_UNLIKELY(db->lock != NULL) {
@@ -2008,19 +2061,12 @@ sdbm_firstkey(DBM *db)
 			sdbm_in_concurrent_iteration(db, G_STRFUNC)
 		) {
 			errno = EPERM;
-			value = nullitem;
-			goto done;
+			return nullitem;
 		}
 
 		db->iterid = stid;
 	}
 #endif	/* THREADS */
-
-	if G_UNLIKELY(db->flags & DBM_BROKEN) {
-		errno = ESTALE;
-		value = nullitem;
-		goto done;
-	}
 
 	if G_UNLIKELY(db->flags & DBM_ITERATING) {
 		s_critical("%s(): recursive iteration on SDBM database \"%s\"",
@@ -2029,6 +2075,10 @@ sdbm_firstkey(DBM *db)
 
 	db->flags |= DBM_ITERATING;
 	db->pagtail = lseek(db->pagf, 0L, SEEK_END);
+	if G_UNLIKELY(db->pagtail < 0) {
+		ioerr(db, FALSE);
+		return iteration_done(db, FALSE);
+	}
 
 #ifdef LRU
 	if (db->cache != NULL) {
@@ -2046,11 +2096,6 @@ sdbm_firstkey(DBM *db)
 			db->pagtail = lrutail - 1;	/* This is the real database end */
 	}
 #endif	/* LRU */
-
-	if G_UNLIKELY(db->pagtail < 0) {
-		value = iteration_done(db, FALSE);
-		goto done;
-	}
 
 	/*
 	 * During the iteration we're going to traverse the .pag file sequentially.
@@ -2073,12 +2118,11 @@ sdbm_firstkey(DBM *db)
 		/* Skip faulty page */
 	}
 
-	value = getnext(db);
+	/* With no readable page, getnext() has no current page to inspect. */
+	if G_UNLIKELY(OFF_PAG(db->blkptr) > db->pagtail)
+		return iteration_done(db, FALSE);
 
-	/* FALL THROUGH */
-
-done:
-	return value;
+	return getnext(db);
 }
 
 /**
@@ -2230,11 +2274,15 @@ getpage(DBM *db, long int hash)
 
 	pagb = getpageb(db, hash, TRUE);
 
-	if (errors != db->read_errors + db->write_errors)
+	if G_UNLIKELY(
+		errors != db->read_errors + db->write_errors ||
+		!fetch_pagbuf(db, pagb)
+	) {
+		/* Logging or LRU cleanup may have changed errno before propagation. */
+		if (errors != db->read_errors + db->write_errors)
+			errno = db->io_error;
 		return FALSE;
-
-	if G_UNLIKELY(!fetch_pagbuf(db, pagb))
-		return FALSE;
+	}
 
 	return TRUE;
 }
@@ -2252,6 +2300,7 @@ validpage(DBM *db, long pagb)
 	unsigned short *ino = (unsigned short *) pag;
 	int removed = 0;
 	int corrupted = 0;
+	ulong errors = db->read_errors + db->write_errors;
 
 	assert_sdbm_locked(db);
 
@@ -2264,8 +2313,19 @@ validpage(DBM *db, long pagb)
 		int k = (i + 1) / 2;
 
 		key = getnkey(db, pag, k);
+		if G_UNLIKELY(NULL == key.dptr) {
+			if (errors == db->read_errors + db->write_errors) {
+				errno = EIO;
+				ioerr(db, FALSE);
+			}
+			break;
+		}
 		hash = exhash(key);
 		kpag = getpageb(db, hash, FALSE);
+
+		/* An unreadable directory cannot establish that a key is misplaced. */
+		if G_UNLIKELY(errors != db->read_errors + db->write_errors)
+			break;
 
 		if G_UNLIKELY(kpag != pagb) {
 			if (delipair(db, pag, i, TRUE)) {
@@ -2277,6 +2337,8 @@ validpage(DBM *db, long pagb)
 					sdbm_name(db), k, n / 2, pagb);
 			}
 		} else if G_UNLIKELY(!chkipair(db, pag, i)) {
+			if G_UNLIKELY(errors != db->read_errors + db->write_errors)
+				break;
 			/* Don't delete big data here, bitmap will be fixed later */
 			if (delipair(db, pag, i, FALSE)) {
 				corrupted++;
@@ -2331,9 +2393,10 @@ fetch_dirbuf(DBM *db, long dirb)
 			if (got > 0)
 				errno = EIO;
 			db->dirbno = -1;
+			ioerr(db, FALSE);
 			s_critical("sdbm: \"%s\": could not read dir page #%ld: %m",
 				sdbm_name(db), dirb);
-			ioerr(db, FALSE);
+			errno = db->io_error;
 			return FALSE;
 		}
 
@@ -2425,6 +2488,14 @@ getnext(DBM *db)
 		key = getnkey(db, db->pagbuf, db->keyptr);
 		if (key.dptr != NULL)
 			return key;
+
+		/* A missing key within the page is not a normal end of page. */
+		if G_UNLIKELY(db->keyptr <= paircount(db->pagbuf) &&
+			0 == sdbm_get_ioerr(db)
+		) {
+			errno = EIO;
+			ioerr(db, FALSE);
+		}
 
 		/*
 		 * we either run out, or there is nothing on this page..
@@ -2760,6 +2831,13 @@ sdbm_sync(DBM *db)
 #endif
 
 done:
+	if (-1 == npag) {
+		int error = errno ? errno : EIO;
+
+		sdbm_unsynchronize(db);
+		errno = error;
+		return -1;
+	}
 	sdbm_return(db, npag);
 }
 
@@ -3345,7 +3423,22 @@ error:
 int
 sdbm_clear(DBM *db)
 {
-	int result;
+	return sdbm_clear_extended(db, NULL);
+}
+
+/**
+ * Like sdbm_clear(), also reporting whether the records were discarded.
+ * Once the page file is truncated, a later error cannot undo that step.
+ *
+ * @param discarded		if non-NULL, set even on failure
+ */
+int
+sdbm_clear_extended(DBM *db, bool *discarded)
+{
+	int error;
+
+	if (discarded != NULL)
+		*discarded = FALSE;
 
 	if G_UNLIKELY(db == NULL) {
 		errno = EINVAL;
@@ -3366,7 +3459,10 @@ sdbm_clear(DBM *db)
 	/* Clearing invalidates the traversal cursor; retain the original only. */
 	sdbm_rebuild_fail(db, EBUSY);
 	if G_UNLIKELY(-1 == ftruncate(db->pagf, 0))
-		goto error;
+		goto io_error;
+
+	if (discarded != NULL)
+		*discarded = TRUE;
 	db->delta = 0;
 	db->pagbno = -1;
 	db->pagtail = 0L;
@@ -3375,7 +3471,7 @@ sdbm_clear(DBM *db)
 	db->pagbuf = NULL;
 #endif
 	if G_UNLIKELY(-1 == ftruncate(db->dirf, 0))
-		goto error;
+		goto io_error;
 	db->dirbno = -1;
 #ifdef LRU
 	db->dirbuf_dirty = FALSE;
@@ -3385,19 +3481,21 @@ sdbm_clear(DBM *db)
 	db->hmask = 0;
 	db->blkptr = 0;
 	db->keyptr = 0;
-	sdbm_clearerr(db);
 #ifdef BIGDATA
 	if G_UNLIKELY(db->big != NULL && !big_clear(db))
-		goto error;
+		goto io_error;
 #endif
-	result = 0;
+	sdbm_clearerr(db);
+	sdbm_return(db, 0);
 
-done:
-	sdbm_return(db, result);
+io_error:
+	ioerr(db, TRUE);
 
 error:
-	result = -1;
-	goto done;
+	error = errno ? errno : EIO;
+	sdbm_unsynchronize(db);
+	errno = error;
+	return -1;
 }
 
 /**
@@ -3583,14 +3681,101 @@ sdbm_error(const DBM *db)
 	sdbm_return(db, error);
 }
 
+#ifdef THREADS
+/**
+ * Record or clear the calling thread's diagnostic under the database lock.
+ * Small IDs are recycled, so tag each error with the thread generation.
+ */
+void
+sdbm_set_thread_ioerr(DBM *db, int error)
+{
+	struct dbm_io_status *s;
+
+	assert_sdbm_locked(db);
+	g_assert(db->lock != NULL);
+
+	if G_UNLIKELY(NULL == db->errors) {
+		if (0 == error)
+			return;
+		WALLOC0_ARRAY(db->errors, THREAD_MAX);
+	}
+
+	s = &db->errors[thread_small_id()];
+	if (error != 0)
+		s->generation = thread_generation();
+	s->error = error;
+}
+#endif	/* THREADS */
+
+/**
+ * @return the last I/O error recorded by this thread on this database,
+ * or zero.  On a plain handle, return the shared code.  Successful calls
+ * leave the diagnostic unchanged, as they do for sdbm_error().
+ */
+int
+sdbm_get_ioerr(const DBM *db)
+{
+	int saved_errno = errno;
+	int error = 0;
+
+	sdbm_check(db);
+	sdbm_synchronize(db);
+#ifdef THREADS
+	if (db->lock != NULL) {
+		if (db->errors != NULL) {
+			const struct dbm_io_status *s = &db->errors[thread_small_id()];
+
+			if (s->error && s->generation == thread_generation())
+				error = s->error;
+		}
+	} else
+#endif
+		error = db->io_error;
+	sdbm_unsynchronize(db);
+
+	errno = saved_errno;
+	return error;
+}
+
+/**
+ * Clear the caller's diagnostic, leaving the database error flags alone.
+ */
+void
+sdbm_clear_ioerr(DBM *db)
+{
+	int saved_errno = errno;
+
+	sdbm_check(db);
+	sdbm_synchronize(db);
+#ifdef THREADS
+	if (db->lock != NULL)
+		sdbm_set_thread_ioerr(db, 0);
+	else
+#endif
+		db->io_error = 0;
+	sdbm_unsynchronize(db);
+	errno = saved_errno;
+}
+
+/**
+ * Clear the database-wide flags and the caller's diagnostic.  Other
+ * threads may still need to retrieve their own errors.
+ */
 void
 sdbm_clearerr(DBM *db)
 {
-	sdbm_check(db);
+	int saved_errno = errno;
 
+	sdbm_check(db);
 	sdbm_synchronize(db);
 	db->flags &= ~(DBM_IOERR | DBM_IOERR_W);
+	db->io_error = 0;
+#ifdef THREADS
+	if (db->lock != NULL)
+		sdbm_set_thread_ioerr(db, 0);
+#endif
 	sdbm_unsynchronize(db);
+	errno = saved_errno;
 }
 
 int

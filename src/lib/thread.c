@@ -388,6 +388,7 @@ struct thread_element {
 	thread_qid_t high_sig_qid;		/**< The highest possible QID on sigstack*/
 	hash_table_t *pht;				/**< Private hash table */
 	unsigned stid;					/**< Small thread ID */
+	uint64 generation;				/**< Successive users of this small ID */
 	time_t last_seen;				/**< Last seen time for discovered thread */
 	const void *last_sp;			/**< Last stack pointer seen */
 	const void *top_sp;				/**< Highest stack pointer seen */
@@ -2401,6 +2402,24 @@ thread_element_reset(struct thread_element *te)
 }
 
 /**
+ * Prepare a slot for a created or discovered thread.  The element persists
+ * across reuses of its small ID.  Advance its generation before the new
+ * thread can find the element, preserving zero for uninitialized slots.
+ *
+ * A plain reset after fork() does not assign a new thread to the slot.
+ */
+static void
+thread_element_prepare(struct thread_element *te)
+{
+	assert_mutex_is_owned(&thread_insert_mtx);
+
+	thread_element_reset(te);
+	te->generation++;
+	if G_UNLIKELY(0 == te->generation)
+		te->generation = 1;
+}
+
+/**
  * Make sure we have only one item in the tstid[] array that maps to
  * the thread_t.
  *
@@ -2988,7 +3007,7 @@ thread_instantiate(struct thread_element *te, thread_t t)
 
 	THREAD_STATS_INC(discovered);
 	thread_cleanup(te);
-	thread_element_reset(te);
+	thread_element_prepare(te);
 	te->discovered = TRUE;
 	te->detached = TRUE;		/* Cannot join with a thread we discovered */
 	te->ptid = pthread_self();
@@ -3225,6 +3244,7 @@ thread_main_element(thread_t t)
 	qid = thread_quasi_id_fast(&t);
 	te = &te_main;
 	te->magic = THREAD_ELEMENT_MAGIC;
+	te->generation = 1;
 	te->last_qid = qid;
 	te->wfd[0] = te->wfd[1] = INVALID_FD;
 	te->discovered = TRUE;
@@ -3431,14 +3451,11 @@ thread_find_element(void)
 
 done:
 	/*
-	 * Reset the element whilst we hold the mutex.  It's not really required,
-	 * but discovered threads can also call thread_element_reset() from a
-	 * path where the mutex is held, so this gives us more consistency.
-	 *		--RAM, 2015-03-06
+	 * Prepare the slot under the same mutex used for discovered threads.
 	 */
 
 	if (te != NULL)
-		thread_element_reset(te);
+		thread_element_prepare(te);
 
 	mutex_unlock_fast(&thread_insert_mtx);
 
@@ -4683,6 +4700,22 @@ thread_small_id(void)
 
 	thread_panic_mode = TRUE;
 	s_error("cannot compute thread small ID");
+}
+
+/**
+ * Get the generation of the calling thread's small ID.
+ *
+ * The generation is non-zero and remains constant for the lifetime of
+ * the thread.  When caching data indexed by thread_small_id(), record
+ * this number with the data and ignore the entry if it no longer matches.
+ * Different small IDs can have the same generation.
+ */
+uint64
+thread_generation(void)
+{
+	const struct thread_element *te = thread_get_element();
+
+	return te->generation;
 }
 
 /**

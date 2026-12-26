@@ -83,6 +83,8 @@ DBM *sdbm_prep(const char *, const char *, const char *, int, int);
 long sdbm_hash(const char *, size_t) G_PURE;
 bool sdbm_rdonly(const DBM *);
 bool sdbm_error(const DBM *);
+int sdbm_get_ioerr(const DBM *);
+void sdbm_clear_ioerr(DBM *);
 void sdbm_clearerr(DBM *);
 int sdbm_dirfno(DBM *);
 int sdbm_pagfno(DBM *);
@@ -102,6 +104,7 @@ ssize_t sdbm_count(const DBM *db);
 ssize_t sdbm_delta(const DBM *db);
 void sdbm_delta_reset(DBM *db);
 int sdbm_clear(DBM *db);
+int sdbm_clear_extended(DBM *db, bool *discarded);
 void sdbm_unlink(DBM *);
 int sdbm_rename(DBM *, const char *);
 int sdbm_rename_files(DBM *, const char *, const char *, const char *);
@@ -221,10 +224,14 @@ size_t sdbm_loose_foreach_remove(DBM *, int, sdbm_cbr_t, void *);
  * Undocumented calls (not listed in sdbm.3) -- RAM, 2015-09-23
  */
 
+typedef void (*sdbm_loose_guard_t)(bool lock, void *arg);
+size_t sdbm_loose_foreach_guarded(DBM *, int, sdbm_cb_t, sdbm_cbr_t,
+	void *, struct sdbm_loose_stats *, sdbm_loose_guard_t, void *);
 size_t sdbm_loose_foreach_stats(DBM *, int, sdbm_cb_t, void *,
 	struct sdbm_loose_stats *);
 size_t sdbm_loose_foreach_remove_stats(DBM *, int, sdbm_cbr_t, void *,
 	struct sdbm_loose_stats *);
+int sdbm_rebuild_async_stats(DBM *, struct sdbm_loose_stats *);
 
 #endif /* _sdbm_h_ */
 

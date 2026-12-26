@@ -45,16 +45,25 @@
 #include "dbmap.h"
 #include "dbmw.h"
 #include "file.h"
+#include "getcpucount.h"
 #include "halloc.h"
 #include "hstrfn.h"
+#include "jq.h"
 #include "log.h"
+#include "once.h"
 #include "path.h"
 #include "stringify.h"
+#include "tpool.h"
 
 #include "override.h"		/* Must be the last header included */
 
+#define DBSTORE_POOL_WATCH	60		/* Dispose of inactive threads after 60 s */
+
 static const mode_t STORAGE_FILE_MODE = S_IRUSR | S_IWUSR; /* 0600 */
 static unsigned dbstore_debug;
+
+static once_flag_t dbstore_jq_inited;
+static jqueue_t *dbstore_jq;
 
 /**
  * Set debugging level.
@@ -63,6 +72,37 @@ void
 dbstore_set_debug(unsigned level)
 {
 	dbstore_debug = level;
+}
+
+/**
+ * Initialize a job queue used to run background DB compaction and other
+ * possibly long loose DB iterations on our DBMW objects created here.
+ */
+static void
+dbstore_jq_init(void)
+{
+	tpool_t *tp;
+
+	/*
+	 * We limit this pool to just one single thread to make sure background
+	 * DB compaction is smooth and stays almost invisible.  Having concurrent
+	 * operations can slow down the machine due to the multiple I/Os and also
+	 * increases opportunities for lock contention.
+	 */
+
+	tp = tpool_create("dbstore", 0, 1, DBSTORE_POOL_WATCH);
+	dbstore_jq = jq_make("dbstore", tp);
+}
+
+/**
+ * @return the job queue to be used for asynchronous DB operations.
+ */
+jqueue_t *
+dbstore_job_queue(void)
+{
+	once_flag_run(&dbstore_jq_inited, dbstore_jq_init);
+
+	return dbstore_jq;
 }
 
 /**
@@ -331,29 +371,72 @@ dbstore_close(dbmw_t *dw, const char *dir, const char *base)
 void
 dbstore_delete(dbmw_t *dw)
 {
-	if (dw)
-		dbmw_destroy(dw, TRUE);
+	dbmw_unref(&dw);
+}
+
+/**
+ * Dump sdbm loose traversal statistics.
+ */
+static void
+dbstore_sdbm_show_stats(const struct sdbm_loose_stats *stats)
+{
+#define SHOW(f) if (stats->f != 0) s_debug("\t" #f " = %zu", stats->f)
+
+	SHOW(pages);
+	SHOW(restarted);
+	SHOW(traversals);
+	SHOW(locked);
+	SHOW(avoided);
+	SHOW(empty);
+	SHOW(items);
+	SHOW(big_keys);
+	SHOW(big_values);
+
+	if (
+		stats->deletions != 0 ||
+		stats->deletion_refused != 0 ||
+		stats->deletion_errors != 0
+	) {
+		SHOW(kept);
+		SHOW(deletions);
+		SHOW(deletion_errors);
+		SHOW(deletion_refused);
+	}
+
+	SHOW(thread_yields);
+	SHOW(thread_sleeps);
+
+#undef SHOW
 }
 
 /**
  * Attempt to clear / rebuild the DBMW database.
  *
- * The aim is to reduce the disk size of the database since it can grow very
- * large after many insertions and deletions, with most pages being empty or
- * holding only a few keys.
+ * Optionally the rebuild can happen asynchronously, from a separate thread
+ * (i.e. distinct from the application), allowing concurrent operations on
+ * the database to occur, therefore preventing normal processing from stalling
+ * whilst a large database is being compacted.
+ *
+ * @param dw	the DBMW object to rebuild
+ * @param async	whether to use asynchronous operations
  */
-void
-dbstore_compact(dbmw_t *dw)
+static void
+dbstore_compact_internal(dbmw_t *dw, bool async)
 {
+	size_t cnt = dbmw_count(dw);
+
 	/*
 	 * If we retained no entries, issue a dbmw_clear() to restore underlying
 	 * SDBM files to their smallest possible value.  This is necessary because
 	 * the database is persistent and it can grow very large on disk, but still
 	 * holding only a few values per page.  Being able to get a fresh start
 	 * occasionally is a plus.
+	 *
+	 * When compacting asynchronously, another thread could insert a key
+	 * between dbmw_count() and dbmw_clear().  Always rebuild in that case.
 	 */
 
-	if (0 == dbmw_count(dw)) {
+	if (!async && 0 == cnt) {
 		if (dbstore_debug > 1) {
 			g_debug("DBSTORE clearing database DBMW \"%s\"", dbmw_name(dw));
 		}
@@ -365,18 +448,116 @@ dbstore_compact(dbmw_t *dw)
 			g_debug("DBSTORE database DBMW \"%s\" cleared", dbmw_name(dw));
 		}
 	} else {
+		bool ok;
+		struct sdbm_loose_stats stats;
+
 		if (dbstore_debug > 1) {
-			g_debug("DBSTORE rebuilding database DBMW \"%s\"", dbmw_name(dw));
+			g_debug("DBSTORE %srebuilding database DBMW \"%s\" (%zu key%s)",
+				async ? "concurrently " : "", dbmw_name(dw), PLURAL(cnt));
 		}
-		if (!dbmw_rebuild(dw)) {
+		if (async && dbstore_debug > 1) {
+			ok = dbmw_rebuild_async_stats(dw, &stats);
+		} else {
+			ok = async ? dbmw_rebuild_async(dw) : dbmw_rebuild(dw);
+		}
+		if (!ok) {
 			if (dbstore_debug) {
-				g_warning("DBSTORE unable to rebuild DBMW \"%s\"",
-					dbmw_name(dw));
+				g_carp("DBSTORE unable to rebuild DBMW \"%s\"", dbmw_name(dw));
 			}
 		} else if (dbstore_debug) {
-			g_debug("DBSTORE database DBMW \"%s\" rebuilt", dbmw_name(dw));
+			g_debug("DBSTORE database DBMW \"%s\" rebuilt%s",
+				dbmw_name(dw), async ? " concurrently" : "");
+			if (dbstore_debug > 1) {
+				if (async)
+					dbstore_sdbm_show_stats(&stats);
+				cnt = dbmw_count(dw);
+				g_debug("DBSTORE database DBMW \"%s\" now has %zu key%s",
+					dbmw_name(dw), PLURAL(cnt));
+			}
 		}
 	}
+}
+
+/**
+ * Attempt to clear / rebuild the DBMW database.
+ *
+ * The aim is to reduce the disk size of the database since it can grow very
+ * large after many insertions and deletions, with most pages being empty or
+ * holding only a few keys.
+ *
+ * The caller must exclude concurrent updates.  Otherwise use
+ * dbstore_compact_async() to avoid clearing a newly inserted key.
+ */
+void
+dbstore_compact(dbmw_t *dw)
+{
+	dbstore_compact_internal(dw, FALSE);	/* Synchronous operation */
+}
+
+/**
+ * Attempt to clear / rebuild the DBMW database asynchronously.
+ *
+ * The aim is to reduce the disk size of the database since it can grow very
+ * large after many insertions and deletions, with most pages being empty or
+ * holding only a few keys.
+ */
+void
+dbstore_compact_async(dbmw_t *dw)
+{
+	dbstore_compact_internal(dw, TRUE);		/* Asynchronous operation */
+}
+
+/**
+ * Launch wrapper for dbstore_compact_background().
+ */
+static void *
+dbstore_compact_async_launch(void *arg)
+{
+	DBM *db = arg;
+	bool ok;
+	struct sdbm_loose_stats stats;
+
+	if (dbstore_debug > 1) {
+		g_debug("DBSTORE concurrently rebuilding SDBM under DBMW \"%s\"",
+			sdbm_name(db));
+	}
+	ok = 0 == sdbm_rebuild_async_stats(db, &stats);
+	if (!ok) {
+		g_carp("DBSTORE cannot concurrently rebuild SDBM \"%s\": %m",
+				sdbm_name(db));
+	} else if (dbstore_debug) {
+		g_debug("DBSTORE SDBM database under DBMW \"%s\" rebuilt concurrently",
+			sdbm_name(db));
+		if (dbstore_debug > 1)
+			dbstore_sdbm_show_stats(&stats);
+	}
+
+	sdbm_unref(&db);
+	return NULL;
+}
+
+/**
+ * Launch a background DBMW database rebuild.
+ *
+ * A job is enqueued in the job queue to request the asynchronous rebuild.
+ * This will ensure that we only have one pending rebuild request per DBMW
+ * database going on at the same time when this API is used.
+ *
+ * This can be used on a non thread-safe DBMW object, but it will make the
+ * underlying SDBM database thread-safe automatically, since there will be
+ * some amount of concurrency at that level due to the asynchronous rebuild.
+ */
+void
+dbstore_compact_background(const dbmw_t *dw)
+{
+	const dbmap_t *dm = dbmw_map(dw);
+	DBM *db = dbmap_sdbm_ref(dm);
+
+	if (NULL == db)
+		return;			/* Not a DBMW backed by an SDBM database */
+
+	if (!jq_insert(dbstore_job_queue(), dbstore_compact_async_launch, db))
+		sdbm_unref(&db);	/* Not given to any thread finally */
 }
 
 static void
