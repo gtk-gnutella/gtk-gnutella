@@ -2284,7 +2284,7 @@ keys_superblock_job(void *arg)
 {
 	struct dht_superblock *sb = arg;
 	enum superblock_state state;
-	uint64 high;
+	uint64 old_high, high, next;
 	unsigned slot;
 
 	dht_superblock_check(sb);
@@ -2292,8 +2292,9 @@ keys_superblock_job(void *arg)
 	spinlock(&dht_sb_lck);
 	g_assert(dht_sb_owner == sb);
 	state = sb->state;
-	high = sb->high;
+	old_high = high = sb->high;
 	slot = sb->slot;
+	next = sb->next;
 	spinunlock(&dht_sb_lck);
 
 	if (DHT_SB_STARTING == state) {
@@ -2306,6 +2307,13 @@ keys_superblock_job(void *arg)
 				sb->slot = slot;
 			}
 			spinunlock(&dht_sb_lck);
+
+			if (GNET_PROPERTY(dht_storage_debug)) {
+				size_t left = (size_t) (old_high - next);
+				g_debug("DHT superblock reserved new DB keys (slot=%u, high=%s)"
+					": had only %zu DB key%s left",
+					slot, uint64_to_gstring(high), PLURAL(left));
+			}
 		} else {
 			s_warning_once_per(LOG_PERIOD_MINUTE,
 				"DHT cannot reserve new DB keys (slot=%u, high=%s): %m",
