@@ -40,6 +40,10 @@
 #include "common.h"
 
 /**
+ * The rotation and byte-swapping macros below may evaluate their arguments
+ * more than once.  Use local variables for expressions requiring a single
+ * evaluation.
+ *
  * UINT32_ROTR() rotates a 32-bit value to the right by `n' bits.
  * UINT32_ROTL() rotates a 32-bit value to the left by `n' bits.
  */
@@ -146,61 +150,67 @@ peek_u64(const void *p)
 static inline G_PURE uint16
 peek_be16(const void *p)
 {
-#if IS_BIG_ENDIAN
-	return peek_u16(p);
-#else
-	return UINT16_SWAP(peek_u16(p));
+	uint16 v = peek_u16(p);
+
+#if !IS_BIG_ENDIAN
+	v = UINT16_SWAP(v);
 #endif
+	return v;
 }
 
 static inline G_PURE uint32
 peek_be32(const void *p)
 {
-#if IS_BIG_ENDIAN
-	return peek_u32(p);
-#else
-	return UINT32_SWAP(peek_u32(p));
+	uint32 v = peek_u32(p);
+
+#if !IS_BIG_ENDIAN
+	v = UINT32_SWAP(v);
 #endif
+	return v;
 }
 
 static inline G_PURE uint64
 peek_be64(const void *p)
 {
-#if IS_BIG_ENDIAN
-	return peek_u64(p);
-#else
-	return UINT64_SWAP(peek_u64(p));
+	uint64 v = peek_u64(p);
+
+#if !IS_BIG_ENDIAN
+	v = UINT64_SWAP(v);
 #endif
+	return v;
 }
 
 static inline G_PURE uint16
 peek_le16(const void *p)
 {
-#if IS_LITTLE_ENDIAN
-	return peek_u16(p);
-#else
-	return UINT16_SWAP(peek_u16(p));
+	uint16 v = peek_u16(p);
+
+#if !IS_LITTLE_ENDIAN
+	v = UINT16_SWAP(v);
 #endif
+	return v;
 }
 
 static inline G_PURE uint32
 peek_le32(const void *p)
 {
-#if IS_LITTLE_ENDIAN
-	return peek_u32(p);
-#else
-	return UINT32_SWAP(peek_u32(p));
+	uint32 v = peek_u32(p);
+
+#if !IS_LITTLE_ENDIAN
+	v = UINT32_SWAP(v);
 #endif
+	return v;
 }
 
 static inline G_PURE uint64
 peek_le64(const void *p)
 {
-#if IS_LITTLE_ENDIAN
-	return peek_u64(p);
-#else
-	return UINT64_SWAP(peek_u64(p));
+	uint64 v = peek_u64(p);
+
+#if !IS_LITTLE_ENDIAN
+	v = UINT64_SWAP(v);
 #endif
+	return v;
 }
 
 /*
