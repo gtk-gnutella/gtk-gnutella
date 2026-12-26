@@ -142,6 +142,8 @@ static hikset_t *tpool_by_name;
  * Table mapping a thread ID => tpool structure to which it belongs.
  */
 static htable_t *tpool_by_id;
+static spinlock_t tpool_id_lck = SPINLOCK_INIT;
+static uint tpool_id_refs;
 
 /**
  * This table is indexed by thread ID and contains TRUE if the thread is
@@ -155,6 +157,42 @@ static const char TPOOL_DFNAME[] = "<default>";	/* Default pool logging name */
 #define TPOOL_DEFAULT_MIN	0		/** Minimum threads in default pool */
 #define TPOOL_DEFAULT_MAX	8		/** Maximum threads in default pool */
 #define TPOOL_DEFAULT_WATCH	30		/** Destroy excess threads after 30 secs */
+
+/**
+ * Keep the thread ID registry alive for one more worker, until that worker
+ * has finished its cleanup.  The pool layer itself holds a reference until
+ * tpool_close().  A worker may have been removed from the registry well
+ * before it actually exits.
+ */
+static void
+tpool_id_ref(void)
+{
+	spinlock(&tpool_id_lck);
+	g_assert(tpool_id_refs > 0);
+	tpool_id_refs++;
+	spinunlock(&tpool_id_lck);
+}
+
+/**
+ * Release a registry reference.  Shutdown cannot free the hash table while
+ * a detached worker can still access it, even if its pool has been deleted.
+ */
+static void
+tpool_id_unref(void)
+{
+	htable_t *hx = NULL;
+
+	spinlock(&tpool_id_lck);
+	g_assert(tpool_id_refs > 0);
+	if (0 == --tpool_id_refs) {
+		hx = tpool_by_id;
+		tpool_by_id = NULL;
+	}
+	spinunlock(&tpool_id_lck);
+
+	if (hx != NULL)
+		htable_free_null(&hx);
+}
 
 /**
  * Mark thread ID as "alive" and record its thread pool.
@@ -501,30 +539,27 @@ static void
 tpool_thread_cleanup(void *arg)
 {
 	tpool_t *tp = arg;
-	bool is_last;
+	bool is_last, deleted;
 
 	tpool_check(tp);
 
 	/*
-	 * A pooled thread is exiting, hence we need to account for it in
-	 * the pool by decreasing the reference count.
+	 * Remove the registry entry before releasing our pool reference: the
+	 * pool can be freed as soon as the last reference is gone.
 	 */
+
+	tpool_mark_dead(thread_small_id());
 
 	TPOOL_LOCK(tp);
 	g_assert(tp->refcnt > 0);
+	deleted = tp->deleted;
 	is_last = 1 == tp->refcnt--;
 	TPOOL_UNLOCK(tp);
 
-	/*
-	 * If the pool was flagged as being deleted, we are waiting for all its
-	 * threads to terminate before freeing it.
-	 */
+	if (deleted && is_last)
+		tpool_free(tp);
 
-	if (tp->deleted) {
-		tpool_mark_dead(thread_small_id());
-		if (is_last)
-			tpool_free(tp);
-	}
+	tpool_id_unref();		/* No further access to the registry */
 }
 
 struct tpool_thread_main_args {
@@ -624,6 +659,7 @@ tpool_thread_create(tpool_t *tp, bool insert)
 		 * the new thread will not inherit the signal mask of its parent!
 		 */
 
+		tpool_id_ref();		/* Before the detached thread can start */
 		id = thread_create(tpool_thread_main, &args,
 				THREAD_F_DETACH | THREAD_F_CLEARSIG, 0);
 
@@ -659,6 +695,7 @@ tpool_thread_create(tpool_t *tp, bool insert)
 			if (insert)
 				tp->threads = plist_prepend(tp->threads, uint_to_pointer(id));
 		} else {
+			tpool_id_unref();
 			barrier_free_null(&args.b);		/* Could not create thread */
 			s_warning("%s(): cannot create thread in the %s thread pool: %m",
 				G_STRFUNC, tpool_name(tp));
@@ -1168,11 +1205,15 @@ tpool_run_full(tpool_t *tp,
 void G_COLD
 tpool_init(void)
 {
+	g_assert(NULL == tpool_by_id);
+	g_assert(0 == tpool_id_refs);
+
 	tpool_by_name = hikset_create(offsetof(tpool_t, name), HASH_KEY_STRING, 0);
 	tpool_by_id = htable_create(HASH_KEY_SELF, 0);
 
 	hikset_thread_safe(tpool_by_name);
 	htable_thread_safe(tpool_by_id);
+	tpool_id_refs = 1;		/* Pool layer reference */
 }
 
 /**
@@ -1222,7 +1263,7 @@ tpool_cancel_set(const void *key, void *value, void *data)
 void G_COLD
 tpool_close(void)
 {
-	if (NULL == tpool_by_id)		/* Never initialized */
+	if (NULL == tpool_by_name)	/* Never initialized or already closed */
 		return;
 
 	htable_foreach_remove(tpool_by_id, tpool_cancel_set, NULL);
@@ -1234,7 +1275,7 @@ tpool_close(void)
 	}
 
 	hikset_free_null(&tpool_by_name);
-	htable_free_null(&tpool_by_id);
+	tpool_id_unref();		/* Remaining workers may still use the registry */
 }
 
 /**
