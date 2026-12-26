@@ -2347,9 +2347,17 @@ keys_superblock_schedule(struct dht_superblock *sb)
 		sb->refs++;
 	spinunlock(&dht_sb_lck);
 
+	/*
+	 * Enqueue asynchronoous job.
+	 *
+	 * This is more prioritary than background DBSTORE work (like recompacting
+	 * databases), hence we use the main job queue, which has a different
+	 * underlying thread pool, with possibly more threads available.
+	 */
+
 	if (
 		need &&
-		!jq_insert_full(dbstore_job_queue(), keys_superblock_job,
+		!jq_insert_full(jq_main(), keys_superblock_job,
 			sb, keys_superblock_done, sb)
 	)
 		keys_superblock_unref(sb);
