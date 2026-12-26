@@ -280,7 +280,7 @@ enum superblock_state {
 };
 
 /**
- * Allocator session, with ownership shared by the main thread and jq jobs.
+ * DHT storage session, with ownership shared by the main thread and jq jobs.
  * The lock protects state, references, range, and unpublished DB pointers.
  * The path and storage configuration are immutable.  Never hold the lock
  * across an I/O operation or a DBMW call.
@@ -300,6 +300,14 @@ struct dht_superblock {
 
 static spinlock_t dht_sb_lck = SPINLOCK_INIT;
 static struct dht_superblock *dht_sb;
+
+/*
+ * Only this session can access the superblock and persistent K/V/R
+ * databases.  It may be closed, with asynchronous work still pending.
+ * This is a non-owning pointer, protected by dht_sb_lck, cleared only
+ * upon final release.
+ */
+static struct dht_superblock *dht_sb_owner;
 static cperiodic_t *dht_sb_ev;
 static bool keys_db_active;			/**< Main thread only */
 
@@ -1714,7 +1722,7 @@ keys_compact(void *unused_obj)
 {
 	(void) unused_obj;
 
-	dbstore_compact_background(db_keydata);
+	keys_storage_compact(db_keydata);
 
 	return TRUE;		/* Keep calling */
 }
@@ -2268,6 +2276,7 @@ keys_superblock_job(void *arg)
 	unsigned slot;
 
 	spinlock(&dht_sb_lck);
+	g_assert(dht_sb_owner == sb);
 	state = sb->state;
 	high = sb->high;
 	slot = sb->slot;
@@ -2294,9 +2303,13 @@ keys_superblock_job(void *arg)
 }
 
 /**
- * Release one reference to the allocator session.  Normally the session
- * is owned by the main thread, with an additional reference per queued or
- * running job.  Any still-unpublished databases are discarded, not saved.
+ * Release one reference to the storage session.  The main thread
+ * retains its reference until all its database handles are closed.
+ * Each accepted job retains a reference until its completion callback.
+ *
+ * Any still-unpublished databases are discarded, not saved.  Only after
+ * all such handles have been released can another session open the
+ * persistent files, even when the DHT was already re-enabled.
  */
 static void
 keys_superblock_unref(struct dht_superblock *sb)
@@ -2306,11 +2319,19 @@ keys_superblock_unref(struct dht_superblock *sb)
 	spinlock(&dht_sb_lck);
 	g_assert(sb->refs > 0);
 	last = 0 == --sb->refs;
+	if (last)
+		g_assert(DHT_SB_CLOSED == sb->state);
 	spinunlock(&dht_sb_lck);
 
 	if (last) {
 		dbmw_unref(&sb->keys);
 		values_storage_discard(&sb->values);
+
+		spinlock(&dht_sb_lck);
+		if (dht_sb_owner == sb)
+			dht_sb_owner = NULL;
+		spinunlock(&dht_sb_lck);
+
 		HFREE_NULL(sb->dir);
 		HFREE_NULL(sb->path);
 		WFREE(sb);
@@ -2318,7 +2339,7 @@ keys_superblock_unref(struct dht_superblock *sb)
 }
 
 /**
- * Release the job reference after jq has removed the job identity.
+ * Release the storage session reference after jq has removed the job identity.
  * No particular notification thread is required.
  */
 static void
@@ -2329,9 +2350,47 @@ keys_superblock_done(void *unused, void *arg)
 }
 
 /**
+ * Launch an SDBM compaction for an adopted database.
+ *
+ * Keep the storage session alive until the compaction has released its
+ * SDBM reference, even if the main thread closes its DBMW meanwhile.
+ * This prevents a new session from opening the same files too early.
+ *
+ * Only called from the main thread.  Temporary startup DBMWs do not
+ * require compaction.  A refused submission has not consumed the
+ * reference and will not notify us.
+ */
+void
+keys_storage_compact(const dbmw_t *dw)
+{
+	struct dht_superblock *sb = dht_sb;
+	bool active;
+
+	g_assert(sb != NULL);
+
+	spinlock(&dht_sb_lck);
+	active = DHT_SB_ACTIVE == sb->state;
+	if (active) {
+		g_assert(dht_sb_owner == sb);
+		sb->refs++;
+	}
+	spinunlock(&dht_sb_lck);
+
+	if (
+		active &&
+		!dbstore_compact_background_full(dw, keys_superblock_done, sb)
+	)
+		keys_superblock_unref(sb);
+}
+
+/**
  * Submit an allocator job if the store has not been opened yet or the
- * reserved range is low.  The queue itself prevents duplicate jobs.
- * A refused submission has not consumed the reference.
+ * reserved range is low.  Acquire exclusive ownership of the persistent
+ * storage before scheduling the first startup job.  If a previous DHT
+ * session still owns it, the next main callout will retry.
+ *
+ * The queue itself prevents duplicate jobs.  A refused submission has
+ * not consumed the reference, nor does it release storage ownership.
  */
 static void
 keys_superblock_schedule(struct dht_superblock *sb)
@@ -2339,10 +2398,14 @@ keys_superblock_schedule(struct dht_superblock *sb)
 	bool need;
 
 	spinlock(&dht_sb_lck);
-	need = DHT_SB_STARTING == sb->state ||
-		(DHT_SB_ACTIVE == sb->state &&
-			sb->high - sb->next <= DHT_DBKEY_LOW &&
-			sb->high <= (uint64) -1 - DHT_DBKEY_RESERVE);
+	if (DHT_SB_STARTING == sb->state && NULL == dht_sb_owner)
+		dht_sb_owner = sb;
+
+	need = sb == dht_sb_owner &&
+		(DHT_SB_STARTING == sb->state ||
+			(DHT_SB_ACTIVE == sb->state &&
+				sb->high - sb->next <= DHT_DBKEY_LOW &&
+				sb->high <= (uint64) -1 - DHT_DBKEY_RESERVE));
 	if (need)
 		sb->refs++;
 	spinunlock(&dht_sb_lck);
@@ -2478,17 +2541,19 @@ keys_superblock_init(void)
 }
 
 /**
- * Close the allocator session without waiting for a job.  A running job
+ * Close the storage session without waiting for a job.  A running job
  * may finish reserving IDs (which will simply be skipped next time), but
  * cannot publish databases or limits to this closed session.
  *
- * @return TRUE if live databases have been adopted and can be saved.
+ * @return the main thread's session reference, to be released only after
+ * all the main thread's database handles have been closed.
  */
-static bool
+static struct dht_superblock *
 keys_superblock_close(void)
 {
 	struct dht_superblock *sb = dht_sb;
-	bool persist = keys_db_active;
+
+	g_assert(sb != NULL);
 
 	cq_periodic_remove(&dht_sb_ev);
 
@@ -2498,9 +2563,8 @@ keys_superblock_close(void)
 
 	dht_sb = NULL;
 	keys_db_active = FALSE;
-	keys_superblock_unref(sb);
 
-	return persist;
+	return sb;
 }
 
 
@@ -2696,7 +2760,8 @@ keys_free_kv(void *val, void *u_x)
 void G_COLD
 keys_close(void)
 {
-	bool persist = keys_superblock_close();
+	bool persist = keys_db_active;
+	struct dht_superblock *sb = keys_superblock_close();
 
 	values_close(persist);
 
@@ -2721,6 +2786,8 @@ keys_close(void)
 	cq_periodic_remove(&keys_periodic_ev);
 	cq_periodic_remove(&keys_sync_ev);
 	cq_periodic_remove(&keys_compact_ev);
+
+	keys_superblock_unref(sb);	/* All main-thread handles are closed */
 }
 
 /* vi: set ts=4 sw=4 cindent: */

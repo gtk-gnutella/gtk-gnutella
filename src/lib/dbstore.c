@@ -538,27 +538,47 @@ dbstore_compact_async_launch(void *arg)
 }
 
 /**
- * Launch a background DBMW database rebuild.
+ * Launch a background DBMW database rebuild, optionally notifying the
+ * caller upon completion.
  *
- * A job is enqueued in the job queue to request the asynchronous rebuild.
- * This will ensure that we only have one pending rebuild request per DBMW
- * database going on at the same time when this API is used.
+ * The queue rejects duplicate rebuild requests for the same underlying
+ * SDBM.  The completion routine is called after the rebuild job has
+ * released its SDBM reference and jq has removed the job identity.
  *
- * This can be used on a non thread-safe DBMW object, but it will make the
- * underlying SDBM database thread-safe automatically, since there will be
- * some amount of concurrency at that level due to the asynchronous rebuild.
+ * This can be used on a non thread-safe DBMW object, but will make
+ * the underlying SDBM database thread-safe automatically.
+ *
+ * @return TRUE if queued, FALSE if no SDBM or the job was refused.
+ * On FALSE, the completion routine will not be called.
  */
-void
-dbstore_compact_background(const dbmw_t *dw)
+bool
+dbstore_compact_background_full(const dbmw_t *dw,
+	notify_data_fn_t done, void *done_arg)
 {
 	const dbmap_t *dm = dbmw_map(dw);
 	DBM *db = dbmap_sdbm_ref(dm);
 
 	if (NULL == db)
-		return;			/* Not a DBMW backed by an SDBM database */
+		return FALSE;		/* Not a DBMW backed by an SDBM database */
 
-	if (!jq_insert(dbstore_job_queue(), dbstore_compact_async_launch, db))
+	if (
+		!jq_insert_full(dbstore_job_queue(), dbstore_compact_async_launch,
+			db, done, done_arg)
+	) {
 		sdbm_unref(&db);	/* Not given to any thread finally */
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/**
+ * Launch a background DBMW database rebuild without notification.
+ */
+void
+dbstore_compact_background(const dbmw_t *dw)
+{
+	dbstore_compact_background_full(dw, NULL, NULL);
 }
 
 /**

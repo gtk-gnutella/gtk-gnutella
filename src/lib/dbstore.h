@@ -87,6 +87,8 @@ void dbstore_delete(dbmw_t *dw);
 void dbstore_compact(dbmw_t *dw);
 void dbstore_compact_async(dbmw_t *dw);
 void dbstore_compact_background(const dbmw_t *dw);
+bool dbstore_compact_background_full(const dbmw_t *dw,
+	notify_data_fn_t done, void *done_arg);
 bool dbstore_reset(const char *dir, const char *base);
 void dbstore_move(const char *src, const char *dst, const char *base);
 void dbstore_unlink(const char *dir, const char *base);

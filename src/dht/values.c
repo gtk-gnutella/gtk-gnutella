@@ -1170,8 +1170,8 @@ values_periodic_compact(void *unused_obj)
 {
 	(void) unused_obj;
 
-	dbstore_compact_background(db_rawdata);
-	dbstore_compact_background(db_valuedata);
+	keys_storage_compact(db_rawdata);
+	keys_storage_compact(db_valuedata);
 
 	return TRUE;		/* Keep calling */
 }

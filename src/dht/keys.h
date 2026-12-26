@@ -46,6 +46,7 @@
 void keys_init(void);
 void keys_close(void);
 bool keys_storage_ready(void);
+void keys_storage_compact(const struct dbmw *dw);
 uint64 keys_allocate_dbkey(void);
 
 bool keys_exists(const kuid_t *key);
