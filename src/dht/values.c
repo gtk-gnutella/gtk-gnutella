@@ -198,6 +198,7 @@ struct values_scan {
 	struct values_scan_candidates *ids;	/**< Candidate IDs */
 	size_t count;			/**< Candidates recorded */
 	size_t offset;			/**< Candidates processed in main thread */
+	size_t reclaimed;		/**< Values actually reclaimed */
 	time_t now;				/**< Expiration scan cutoff */
 	bool full;				/**< Candidate vector overflowed */
 };
@@ -1159,8 +1160,10 @@ static void log_expired_value_stats(uint64 dbkey, const struct valuedata *vd);
  * missing metadata is normal; on successful removal, forget any recorded
  * expiration and reclaim an empty key.  When iterating over the expiration
  * set, the iterator itself takes care of removing the candidate.
+ *
+ * @return TRUE if the value was reclaimed.
  */
-static void
+static bool
 values_reclaim_dbkey(uint64 dbkey, time_t now, bool scanned)
 {
 	struct valuedata vd;
@@ -1169,23 +1172,28 @@ values_reclaim_dbkey(uint64 dbkey, time_t now, bool scanned)
 		!get_valuedata_internal(dbkey, &vd, scanned) ||
 		delta_time(now, vd.expire) < 0
 	)
-		return;
+		return FALSE;
 
-	if (scanned && !hset_contains(expired, &dbkey)) {
-		if (GNET_PROPERTY(dht_storage_debug))
-			log_expired_value_stats(dbkey, &vd);
-		if (GNET_PROPERTY(dht_storage_debug) > 2)
-			g_debug("DHT value DB-key %s expired", uint64_to_string(dbkey));
+	if (
+		scanned &&
+		GNET_PROPERTY(dht_storage_debug) > 2 &&
+		!hset_contains(expired, &dbkey)
+	) {
+		log_expired_value_stats(dbkey, &vd);
+		g_debug("DHT value DB-key %s expired", uint64_to_string(dbkey));
 	}
 
-	if (delete_valuedata_at_key(dbkey, &vd, TRUE)) {
-		if (scanned) {
-			values_forget_expired(dbkey);
-			keys_reclaim_empty(&vd.id);
-		}
-		if (GNET_PROPERTY(dht_storage_debug) > 2)
-			g_debug("DHT value DB-key %s reclaimed", uint64_to_string(dbkey));
+	if (!delete_valuedata_at_key(dbkey, &vd, TRUE))
+		return FALSE;
+
+	if (scanned) {
+		values_forget_expired(dbkey);
+		keys_reclaim_empty(&vd.id);
 	}
+	if (GNET_PROPERTY(dht_storage_debug) > 2)
+		g_debug("DHT value DB-key %s reclaimed", uint64_to_string(dbkey));
+
+	return TRUE;
 }
 
 /**
@@ -1295,7 +1303,10 @@ values_scan_run(struct values_scan *scan, bool active)
 		scan->now = tm_time();
 		dbmw_loose_foreach(scan->dw, FALSE, values_scan_expired, scan);
 
-		if (GNET_PROPERTY(dht_storage_debug)) {
+		if (
+			GNET_PROPERTY(dht_storage_debug) > 1 ||
+			(GNET_PROPERTY(dht_storage_debug) && scan->full)
+		) {
 			g_debug("DHT VALUES collected %zu expiration candidate%s%s",
 				PLURAL(scan->count), scan->full ? " (truncated)" : "");
 		}
@@ -1330,11 +1341,25 @@ values_scan_reclaim(struct values_scan *scan, int ticks, int *used)
 	g_assert(ticks > 0);
 	g_assert(used != NULL);
 
-	for (i = 0; i < ticks && scan->offset < scan->count; i++)
-		values_reclaim_dbkey(scan->ids->dbkeys[scan->offset++], now, TRUE);
+	for (i = 0; i < ticks && scan->offset < scan->count; i++) {
+		if (values_reclaim_dbkey(scan->ids->dbkeys[scan->offset++], now, TRUE))
+			scan->reclaimed++;
+	}
 
 	*used = i;
-	return scan->offset == scan->count;
+	if (scan->offset != scan->count)
+		return FALSE;
+
+	if (
+		GNET_PROPERTY(dht_storage_debug) > 1 ||
+		(GNET_PROPERTY(dht_storage_debug) && scan->reclaimed != 0)
+	) {
+		g_debug("DHT VALUES reclaimed %zu value%s"
+			" from %zu expiration candidate%s",
+			PLURAL(scan->reclaimed), PLURAL(scan->count));
+	}
+
+	return TRUE;
 }
 
 /**

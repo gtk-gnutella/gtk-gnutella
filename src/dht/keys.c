@@ -2331,6 +2331,12 @@ keys_superblock_start(struct dht_superblock *sb)
 	}
 	spinunlock(&dht_sb_lck);
 
+	if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage %s (session=%p)",
+			NULL == kd ? "opened, awaiting adoption" : "closed during startup",
+			(void *) sb);
+	}
+
 	dbmw_unref(&kd);
 	values_storage_discard(&vs);
 	return;
@@ -2438,13 +2444,19 @@ keys_superblock_unref(struct dht_superblock *sb)
 	spinunlock(&dht_sb_lck);
 
 	if (last) {
+		bool owner;
+
 		dbmw_unref(&sb->keys);
 		values_storage_discard(&sb->values);
 
 		spinlock(&dht_sb_lck);
-		if (dht_sb_owner == sb)
+		owner = dht_sb_owner == sb;
+		if (owner)
 			dht_sb_owner = NULL;
 		spinunlock(&dht_sb_lck);
+
+		if (owner && GNET_PROPERTY(dht_storage_debug))
+			g_debug("DHT storage session %p released", (void *) sb);
 
 		HFREE_NULL(sb->dir);
 		HFREE_NULL(sb->path);
@@ -2510,6 +2522,9 @@ keys_scan_job(void *arg)
 	if (closed) {
 		values_scan_free(scan);
 		g_assert(kd != NULL);
+		if (GNET_PROPERTY(dht_storage_debug))
+			g_debug("DHT storage closing asynchronously (session=%p)",
+				(void *) sb);
 		keys_storage_close(&kd, &vs, sb->dir);
 	}
 
@@ -2696,6 +2711,9 @@ keys_scan_schedule(void)
 		spinunlock(&dht_sb_lck);
 		values_scan_free(scan);
 		keys_superblock_unref(sb);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage expiration scan queued (session=%p)",
+			(void *) sb);
 	}
 }
 
@@ -2726,11 +2744,15 @@ keys_storage_compact(const dbmw_t *dw)
 	}
 	spinunlock(&dht_sb_lck);
 
-	if (
-		active &&
-		!dbstore_compact_background_full(dw, keys_superblock_done, sb)
-	)
+	if (!active)
+		return;
+
+	if (!dbstore_compact_background_full(dw, keys_superblock_done, sb)) {
 		keys_superblock_unref(sb);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage compaction queued for \"%s\" (session=%p)",
+			dbmw_name(dw), (void *) sb);
+	}
 }
 
 /**
@@ -2857,6 +2879,14 @@ keys_superblock_periodic(void *unused)
 		}
 		keys_db_active = TRUE;
 
+		if (GNET_PROPERTY(dht_storage_debug)) {
+			size_t nkeys = hikset_count(keys);
+			size_t nvalues = values_count();
+
+			g_debug("DHT storage ready: %zu value%s spread over %zu key%s",
+				PLURAL(nvalues), PLURAL(nkeys));
+		}
+
 		if (GNET_PROPERTY(dht_values_debug)) {
 			g_debug("DHT VALUES first allocated value DB-key will be %s",
 				uint64_to_string(start));
@@ -2889,6 +2919,10 @@ keys_superblock_init(void)
 	sb->incore = GNET_PROPERTY(dht_storage_in_memory);
 	sb->state = DHT_SB_STARTING;
 	dht_sb = sb;
+
+	if (GNET_PROPERTY(dht_storage_debug))
+		g_debug("DHT storage initializing asynchronously (session=%p)",
+			(void *) sb);
 
 	dht_sb_ev = cq_periodic_main_add(1000, keys_superblock_periodic, NULL);
 	keys_superblock_schedule(sb);
@@ -3147,6 +3181,11 @@ keys_close(void)
 	values_storage_detach(&vs);
 	sb = keys_superblock_close(&db_keydata, &vs);
 	dht_superblock_check(sb);
+
+	if (GNET_PROPERTY(dht_storage_debug)) {
+		g_debug("DHT storage closing (session=%p%s)", (void *) sb,
+			NULL == db_keydata && persist ? ", deferred to worker" : "");
+	}
 
 	/* The scan worker may already own the three database handles. */
 	keys_storage_close(&db_keydata, &vs, persist ? sb->dir : NULL);

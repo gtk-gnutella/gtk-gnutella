@@ -655,8 +655,11 @@ main_dht_drain(bool fast)
 	tm_t start;
 	tsigset_t set, old;
 
-	if (!dht_storage_pending())
+	if (!dht_storage_pending()) {
+		if (GNET_PROPERTY(dht_storage_debug))
+			g_debug("SHUTDOWN DHT storage already released");
 		return TRUE;
+	}
 
 	/*
 	 * Do not dispatch callbacks from a foreign exit() or a signal handler.
@@ -672,7 +675,7 @@ main_dht_drain(bool fast)
 		return FALSE;
 	}
 
-	if (GNET_PROPERTY(shutdown_debug))
+	if (GNET_PROPERTY(shutdown_debug) || GNET_PROPERTY(dht_storage_debug))
 		g_debug("SHUTDOWN waiting at most %u second%s for DHT storage",
 			PLURAL(grace));
 
@@ -709,7 +712,7 @@ main_dht_drain(bool fast)
 		return FALSE;
 	}
 
-	if (GNET_PROPERTY(shutdown_debug))
+	if (GNET_PROPERTY(shutdown_debug) || GNET_PROPERTY(dht_storage_debug))
 		g_debug("SHUTDOWN DHT storage released");
 
 	return TRUE;
