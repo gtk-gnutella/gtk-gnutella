@@ -215,6 +215,7 @@ dam_wait_cleanup(void *arg)
 	dam_t *d = arg;
 
 	dam_check(d);
+	g_assert(d->waiting > 0);
 
 	d->waiting--;
 	mutex_unlock(&d->lock);
@@ -273,6 +274,9 @@ dam_wait_until(dam_t *d, const tm_t *end)
 	}
 
 	thread_cleanup_pop(FALSE);
+
+	g_assert(d->waiting > 0);
+	d->waiting--;
 
 	mutex_unlock(&d->lock);
 	return released;
@@ -335,7 +339,6 @@ dam_release(dam_t *d, uint key)
 	 * All the waiting threads are waiting for the generation count to change.
 	 */
 
-	d->waiting = 0;
 	d->generation++;
 	cond_broadcast(&d->event, &d->lock);
 	mutex_unlock(&d->lock);
