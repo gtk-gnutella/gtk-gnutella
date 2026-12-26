@@ -92,6 +92,7 @@
 #include "lib/compat_pio.h"
 #include "lib/cq.h"
 #include "lib/crash.h"
+#include "lib/crc.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
 #include "lib/endian.h"
@@ -111,6 +112,7 @@
 #include "lib/spinlock.h"
 #include "lib/str.h"
 #include "lib/stringify.h"
+#include "lib/tm.h"
 #include "lib/walloc.h"
 
 #include "lib/override.h"		/* Must be the last header included */
@@ -213,25 +215,29 @@ static cperiodic_t *keys_sync_ev;
 static cperiodic_t *keys_compact_ev;
 
 /*
- * DHT superblock version 1 (48 bytes, network byte order):
+ * DHT superblock version 1 (64 bytes, network byte order):
  *
  *   0..7    magic
  *   8..11   format version
  *  12..15   file length
- *  16..31   reservation slot 0 (uint64 high, uint64 ~high)
- *  32..47   reservation slot 1 (same format)
+ *  16..39   reservation slot 0 (uint64 high, uint64 seconds,
+ *           uint32 nanoseconds, uint32 CRC32)
+ *  40..63   reservation slot 1 (same format)
  *
  * The exclusive high-water mark is the larger slot.  The latest slot is
  * never overwritten when extending the reservation; only the older slot
  * is updated.  On restart we skip every ID covered by either reservation.
- * An invalid record requires discarding all three persisted databases.
+ * If only one slot is valid, we can repair the other by conservatively
+ * skipping one reservation.  An invalid header or two invalid or
+ * inconsistent slots require discarding all three persisted databases.
  */
 /* The reservation quantum is part of the version-1 format. */
 #define DHT_DBKEY_RESERVE	4096U
 #define DHT_DBKEY_LOW		1024U
 #define DHT_SB_VERSION		1U
 #define DHT_SB_HEADER_SIZE	16
-#define DHT_SB_SLOT_SIZE	16
+#define DHT_SB_SLOT_SIZE	24
+#define DHT_SB_CRC32		0xffffffffU	/**< Initial CRC32 value */
 #define DHT_SB_SIZE			(DHT_SB_HEADER_SIZE + 2 * DHT_SB_SLOT_SIZE)
 
 /**
@@ -240,7 +246,9 @@ static cperiodic_t *keys_compact_ev;
  */
 struct dht_superblock_slot {
 	uint8 high[8];			/**< Exclusive allocation limit */
-	uint8 check[8];			/**< One's complement of the limit */
+	uint8 seconds[8];		/**< Write time, seconds since epoch */
+	uint8 nanoseconds[4];	/**< Fraction of a second */
+	uint8 crc[4];			/**< CRC32 of all preceding slot bytes */
 };
 
 /**
@@ -258,7 +266,12 @@ static const uint8 dht_superblock_magic[] = {
 	'G', 'T', 'K', 'G', 'D', 'H', 'T', 0
 };
 
-enum superblock_status { DHT_SB_ERROR, DHT_SB_INVALID, DHT_SB_VALID };
+enum superblock_status {
+	DHT_SB_ERROR,			/**< Cannot read, retry */
+	DHT_SB_INVALID,			/**< Cannot recover, discard DHT storage */
+	DHT_SB_RECOVER,			/**< One slot valid, repair the other */
+	DHT_SB_VALID			/**< Both slots valid */
+};
 enum superblock_state {
 	DHT_SB_STARTING,			/**< Still opening the store */
 	DHT_SB_OPENED,				/**< Ready for main-thread adoption */
@@ -1803,29 +1816,56 @@ keys_storage_open(const char *dir, bool incore)
 }
 
 /**
- * Encode an exclusive allocation limit and its one's complement, in
- * network byte order, into a fixed-size serialized reservation slot.
+ * Compute the CRC32 over the serialized limit and timestamp, excluding
+ * the CRC32 field itself.  The byte order is that of the on-disk slot.
+ */
+static uint32
+keys_superblock_crc(const struct dht_superblock_slot *slot)
+{
+	return crc32_update(DHT_SB_CRC32, slot,
+		offsetof(struct dht_superblock_slot, crc));
+}
+
+/**
+ * Encode an exclusive allocation limit and the current wall-clock time
+ * into a serialized slot, then protect the whole payload with a CRC32.
+ * The timestamp is for diagnostics, not reservation ordering.
  */
 static void
 keys_superblock_encode(struct dht_superblock_slot *slot, uint64 high)
 {
+	tm_nano_t now;
+
+	tm_precise_time(&now);
+
+	/* The on-disk timestamp is unsigned, use zero before the epoch. */
+	if (now.tv_sec < 0)
+		ZERO(&now);
+
 	poke_be64(slot->high, high);
-	poke_be64(slot->check, ~high);
+	poke_be64(slot->seconds, (uint64) now.tv_sec);
+	poke_be32(slot->nanoseconds, (uint32) now.tv_nsec);
+	poke_be32(slot->crc, keys_superblock_crc(slot));
 }
 
 /**
- * Decode a reservation slot, checking redundancy and allocation alignment.
- * Zero is reserved as an invalid ID and all reservations start from 1.
+ * Decode a reservation slot, checking its CRC32, timestamp and allocation
+ * alignment.  Zero is reserved as an invalid ID; reservations start at 1.
+ * Clock adjustments cannot invalidate otherwise consistent reservations.
  */
 static bool
 keys_superblock_decode(const struct dht_superblock_slot *slot, uint64 *high)
 {
 	uint64 h = peek_be64(slot->high);
 
-	if (peek_be64(slot->check) != ~h)
+	if (peek_be32(slot->crc) != keys_superblock_crc(slot))
 		return FALSE;
 
-	if (0 == h || 0 != (h - 1) % DHT_DBKEY_RESERVE)
+	if (
+		0 == h ||
+		0 != (h - 1) % DHT_DBKEY_RESERVE ||
+		peek_be32(slot->nanoseconds) >= 1000000000U
+	)
 		return FALSE;
 
 	*high = h;
@@ -1845,7 +1885,9 @@ keys_superblock_encode_file(struct dht_superblock_disk *disk, uint64 high)
 	STATIC_ASSERT(offsetof(struct dht_superblock_disk, length) == 12);
 	STATIC_ASSERT(offsetof(struct dht_superblock_disk, slots) ==
 		DHT_SB_HEADER_SIZE);
-	STATIC_ASSERT(offsetof(struct dht_superblock_slot, check) == 8);
+	STATIC_ASSERT(offsetof(struct dht_superblock_slot, seconds) == 8);
+	STATIC_ASSERT(offsetof(struct dht_superblock_slot, nanoseconds) == 16);
+	STATIC_ASSERT(offsetof(struct dht_superblock_slot, crc) == 20);
 	STATIC_ASSERT(sizeof disk->slots[0] == DHT_SB_SLOT_SIZE);
 	STATIC_ASSERT(sizeof *disk == DHT_SB_SIZE);
 
@@ -1857,17 +1899,22 @@ keys_superblock_encode_file(struct dht_superblock_disk *disk, uint64 high)
 }
 
 /**
- * Validate the entire versioned superblock and select the newest slot.
+ * Validate the versioned superblock and identify the newest valid slot.
  *
- * The slots must be exactly one reservation apart.  If a slot is torn or
- * otherwise invalid, discard the whole DHT store rather than guessing
- * which of its recorded limits was last acknowledged.
+ * With two valid slots, their limits must be exactly one reservation
+ * apart.  The larger limit determines their order, irrespective of
+ * timestamps (which may go backwards when the clock is adjusted).
+ *
+ * If only one slot is valid, return its limit and index, requesting
+ * repair.  The invalid slot may have held a limit one reservation
+ * higher, so the caller must skip that range before allocating any IDs.
  */
-static bool
+static enum superblock_status
 keys_superblock_decode_file(const struct dht_superblock_disk *disk,
 	uint64 *high, unsigned *slot)
 {
 	uint64 h[2];
+	bool valid[2];
 	unsigned latest;
 
 	if (
@@ -1876,27 +1923,31 @@ keys_superblock_decode_file(const struct dht_superblock_disk *disk,
 		DHT_SB_VERSION != peek_be32(disk->version) ||
 		sizeof *disk != peek_be32(disk->length)
 	)
-		return FALSE;
+		return DHT_SB_INVALID;
 
-	if (
-		!keys_superblock_decode(&disk->slots[0], &h[0]) ||
-		!keys_superblock_decode(&disk->slots[1], &h[1])
-	)
-		return FALSE;
+	valid[0] = keys_superblock_decode(&disk->slots[0], &h[0]);
+	valid[1] = keys_superblock_decode(&disk->slots[1], &h[1]);
 
-	latest = h[1] > h[0] ? 1 : 0;
-	if (h[latest] - h[1 - latest] != DHT_DBKEY_RESERVE)
-		return FALSE;
+	if (!valid[0] && !valid[1])
+		return DHT_SB_INVALID;
+
+	if (valid[0] && valid[1]) {
+		latest = h[1] > h[0] ? 1 : 0;
+		if (h[latest] - h[1 - latest] != DHT_DBKEY_RESERVE)
+			return DHT_SB_INVALID;
+	} else {
+		latest = valid[1] ? 1 : 0;
+	}
 
 	*high = h[latest];
 	*slot = latest;
-	return TRUE;
+	return valid[0] && valid[1] ? DHT_SB_VALID : DHT_SB_RECOVER;
 }
 
 /**
- * Read the small superblock in the background.  Distinguish an absent or
- * invalid record, which requires discarding the old DHT store, from an
- * I/O error, which should be retried without destroying the databases.
+ * Read the small superblock in the background.  Distinguish a valid or
+ * recoverable record from an absent or unusable one (discard storage)
+ * and an I/O error (retry without destroying the databases).
  */
 static enum superblock_status
 keys_superblock_read(const char *path, uint64 *high, unsigned *slot)
@@ -1926,20 +1977,29 @@ keys_superblock_read(const char *path, uint64 *high, unsigned *slot)
 		goto done;
 	}
 
-	status = keys_superblock_decode_file(&disk, high, slot) ?
-		DHT_SB_VALID : DHT_SB_INVALID;
+	status = keys_superblock_decode_file(&disk, high, slot);
 
 	if (GNET_PROPERTY(dht_storage_debug)) {
 		if (DHT_SB_INVALID == status)
 			g_debug("DHT superblock at %s flagged as invalid", path);
-		else
-			g_debug("DHT superblock at %s is valid: latest was slot=%u, high=%s",
-				path, *slot, uint64_to_gstring(*high));
+		else {
+			const struct dht_superblock_slot *s = &disk.slots[*slot];
+
+			g_debug("DHT superblock at %s: %s slot=%u, high=%s, "
+				"written at %s.%09u",
+				path, DHT_SB_RECOVER == status ? "surviving" : "latest",
+				*slot, uint64_to_gstring(*high),
+				uint64_to_string(peek_be64(s->seconds)),
+				peek_be32(s->nanoseconds));
+		}
 	}
 
 done:
 	error = errno;
-	if (-1 == fd_close(&fd) && DHT_SB_VALID == status)
+	if (
+		-1 == fd_close(&fd) &&
+		(DHT_SB_VALID == status || DHT_SB_RECOVER == status)
+	)
 		return DHT_SB_ERROR;
 
 	if (DHT_SB_ERROR == status)
@@ -2118,6 +2178,25 @@ keys_superblock_start(struct dht_superblock *sb)
 		 */
 		if (!keys_superblock_sync_dir(sb->dir))
 			goto failed;
+
+		if (DHT_SB_RECOVER == status) {
+			/*
+			 * The invalid slot may have been the last acknowledged
+			 * reservation.  Discard that entire range by reserving
+			 * it again, without making its IDs available.
+			 *
+			 * Only once this repair has been synchronized may we
+			 * overwrite the surviving slot for the next reservation.
+			 * On repair failure, retry startup without touching the
+			 * three databases.
+			 */
+
+			if (!keys_superblock_reserve(sb->path, &high, &slot))
+				goto failed;
+
+			s_warning("DHT superblock repaired slot=%u, high=%s: "
+				"skipping one reservation", slot, uint64_to_gstring(high));
+		}
 
 		start = high;
 		if (!keys_superblock_reserve(sb->path, &high, &slot)) {
