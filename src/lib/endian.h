@@ -179,7 +179,7 @@ peek_le16(const void *p)
 #if IS_LITTLE_ENDIAN
 	return peek_u16(p);
 #else
-	return UINT16_SWAP(peek_u32(p));
+	return UINT16_SWAP(peek_u16(p));
 #endif
 }
 
