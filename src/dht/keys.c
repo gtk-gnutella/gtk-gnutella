@@ -578,7 +578,11 @@ lookup_secondary(const struct keydata *kd, const kuid_t *skey)
 }
 
 /**
- * Reclaim key info and data.
+ * Reclaim key info and data.  The key may still hold values when we
+ * discard inconsistent keydata.
+ *
+ * When called from a removal iterator, let the iterator remove the entry
+ * from the set instead of modifying it here.
  *
  * @param ki			the keyinfo to reclaim
  * @param can_remove	whether to remove from the `keys' set
@@ -586,10 +590,7 @@ lookup_secondary(const struct keydata *kd, const kuid_t *skey)
 static void
 keys_reclaim(struct keyinfo *ki, bool can_remove)
 {
-	g_assert(ki);
-	g_assert_log(0 == ki->values || can_remove,
-		"%s(): ki->values=%u, can_remove=%s",
-		G_STRFUNC, ki->values, bool_to_string(can_remove));
+	keyinfo_check(ki);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 2)
 		g_debug("DHT STORE key %s reclaimed", kuid_to_hex_string(ki->kuid));
@@ -597,8 +598,13 @@ keys_reclaim(struct keyinfo *ki, bool can_remove)
 	dbmw_lock(db_keydata);
 	dbmw_delete(db_keydata, ki->kuid);
 	dbmw_unlock(db_keydata);
-	if (can_remove)
-		hikset_remove(keys, &ki->kuid);
+
+	if (can_remove) {
+		bool found;
+		g_assert(hikset_lookup(keys, ki->kuid) == ki);
+		found = hikset_remove(keys, ki->kuid);
+		g_assert(found);
+	}
 
 	gnet_stats_dec_general(GNR_DHT_KEYS_HELD);
 	if (ki->flags & DHT_KEY_F_CACHED)
@@ -631,10 +637,14 @@ keys_reclaim_empty(const kuid_t *id)
 /**
  * See whether we can expire values stored under the key.
  *
+ * @param ki			the key to check
+ * @param now			current time
+ * @param can_remove	whether we can remove the key from the set ourselves
+ *
  * @return TRUE if OK, FALSE if keyinfo was reclaimed due to inconsistency.
  */
 static bool
-keys_expire_values(struct keyinfo *ki, time_t now)
+keys_expire_values(struct keyinfo *ki, time_t now, bool can_remove)
 {
 	struct keydata kd;
 	int i;
@@ -707,7 +717,7 @@ discard_key:
 		kuid_to_hex_string(ki->kuid), PLURAL(ki->values),
 		reason);
 
-	keys_reclaim(ki, TRUE);
+	keys_reclaim(ki, can_remove);
 	return FALSE;
 }
 
@@ -776,7 +786,7 @@ keys_get_status(const kuid_t *id, bool *full, bool *loaded, bool can_expire)
 		time_t now = tm_time();
 
 		if (now >= ki->next_expire) {
-			if (!keys_expire_values(ki, now))
+			if (!keys_expire_values(ki, now, TRUE))
 				return;		/* Key info reclaimed */
 		}
 	}
@@ -1426,7 +1436,7 @@ keys_update_load(void *val, void *u)
 	if (ctx->now >= ki->next_expire) {
 		if (ctx->scan)
 			ctx->due = TRUE;
-		else if (!keys_expire_values(ki, ctx->now))
+		else if (!keys_expire_values(ki, ctx->now, FALSE))
 			return TRUE;		/* ki was freed, delete entry */
 	}
 
