@@ -87,7 +87,7 @@ struct tpool {
 	watchdog_t *wd;				/* Watchdog for excess thread cleanup */
 	plist_t *threads;			/* List of thread IDs available for work */
 	dam_t *waiter;				/* Used to wait for pool termination */
-	int refcnt;					/* Thread reference count */
+	int refcnt;					/* Worker and cleanup references */
 	uint min;					/* Minimum amount of threads to keep in pool */
 	uint max;					/* Maximum amount of threads to keep in pool */
 	uint count;					/* Amount of threads in pool */
@@ -413,11 +413,16 @@ tpool_free_wait(void *data, void *udata)
 	uint id = pointer_to_uint(data);
 	tpool_t *tp = udata;
 	tm_t timeout = { 1, 0 };		/* 1 second */
+	bool no_workers;
 
 	tpool_check(tp);
 
-	if (0 == tp->refcnt)
-		return;				/* No longer referenced by any thread */
+	TPOOL_LOCK(tp);
+	no_workers = 1 == tp->refcnt;	/* Only the reference from tpool_free() */
+	TPOOL_UNLOCK(tp);
+
+	if (no_workers)
+		return;				/* No longer referenced by any worker */
 
 	thread_timed_wait(id, &timeout, NULL);
 }
@@ -435,7 +440,9 @@ tpool_free_pending(tpool_t *tp)
 }
 
 /**
- * Free a thread pool.
+ * Close a thread pool, freeing it if all its workers have exited.
+ * Otherwise the last worker will complete the freeing in its cleanup
+ * handler.
  */
 static void
 tpool_free(tpool_t *tp)
@@ -447,8 +454,9 @@ tpool_free(tpool_t *tp)
 
 	/*
 	 * Releasing of the idle threads in the pool is done twice: we start by
-	 * capturing the existing list under lock protection, then cancel each
-	 * thread and wait for each of them a small amount of time (they are
+	 * capturing the existing list under lock protection and taking a
+	 * temporary reference to the pool.  Then cancel each thread and wait
+	 * for each of them a small amount of time (they are
 	 * detached threads, hence this is unsafe in a live system where threads
 	 * can be created at any time).
 	 *
@@ -462,7 +470,8 @@ tpool_free(tpool_t *tp)
 	idle = tp->threads;
 	tp->threads = NULL;
 	tp->max = tp->min = 0;		/* Prevent new thread creation in the pool */
-	tp->deleted = FALSE;		/* Prevent threads from calling tpool_free() */
+	tp->deleted = TRUE;
+	tp->refcnt++;				/* Keep the pool alive while we clean up */
 	TPOOL_UNLOCK(tp);
 
 	plist_foreach(idle, tpool_free_cancel, NULL);
@@ -478,7 +487,7 @@ tpool_free(tpool_t *tp)
 	count = plist_length(tp->threads);
 	if (0 != count) {
 		s_carp("%s(): %s %s thread-pool with %zu remaining idle thread%s",
-			G_STRFUNC, 0 == tp->refcnt ? "freeing" : "willing to free",
+			G_STRFUNC, 1 == tp->refcnt ? "freeing" : "willing to free",
 			tpool_name(tp), count, plural(count));
 		plist_foreach(tp->threads, tpool_free_cancel, NULL);
 		/* Cannot wait for them since we now hold the lock */
@@ -488,7 +497,7 @@ tpool_free(tpool_t *tp)
 	count = eslist_count(&tp->pending);
 	if (0 != count) {
 		s_carp("%s(): %s %s thread-pool with %zu pending task%s",
-			G_STRFUNC, 0 == tp->refcnt ? "freeing" : "willing to free",
+			G_STRFUNC, 1 == tp->refcnt ? "freeing" : "willing to free",
 			tpool_name(tp), count, plural(count));
 	}
 
@@ -504,16 +513,14 @@ tpool_free(tpool_t *tp)
 	}
 
 	/*
-	 * It is possible to get a non-zero reference count here when we are
-	 * forcefully shutdowning the thread-pool layer, at shutdown time.
-	 *
-	 * Although we were able above to clean up the pending tasks and cancel
-	 * the threads actively running, we cannot blindly destroy the pool
-	 * object because some threads could be still needing to access the
-	 * object: that is precisely why the reference count is not 0.
+	 * Cancelling a thread does not mean it has exited yet.  Drop our
+	 * reference now that we have finished cleaning up the pool.  If any
+	 * workers remain, leave the pool marked as deleted so the last worker
+	 * will free it when it exits.
 	 */
 
-	if (0 == tp->refcnt) {
+	g_assert(tp->refcnt > 0);
+	if (0 == --tp->refcnt) {
 		if (0 != tp->busy) {
 			s_carp("%s(): freeing %s thread-pool with %u busy thread%s",
 				G_STRFUNC, tpool_name(tp), tp->busy, plural(tp->busy));
@@ -526,9 +533,7 @@ tpool_free(tpool_t *tp)
 		tp->magic = 0;
 		WFREE(tp);
 	} else {
-		TPOOL_UNLOCK(tp);
-		s_warning("%s(): incomplete freeing of %s thread-pool (refcnt=%d)",
-			G_STRFUNC, tpool_name(tp), tp->refcnt);
+		TPOOL_UNLOCK(tp);			/* Last worker will free it */
 	}
 }
 
@@ -723,6 +728,9 @@ tpool_idle(watchdog_t *wd, void *data)
 	g_assert(wd == tp->wd);
 
 	TPOOL_LOCK(tp);
+
+	if (tp->deleted)
+		goto done;
 
 	g_assert(tp->count != 0);
 
