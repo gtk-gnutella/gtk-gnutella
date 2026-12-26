@@ -87,6 +87,7 @@
 
 #include "lib/array_util.h"
 #include "lib/atoms.h"
+#include "lib/bg.h"
 #include "lib/bstr.h"
 #include "lib/compat_misc.h"
 #include "lib/compat_pio.h"
@@ -214,6 +215,8 @@ static cperiodic_t *keys_periodic_ev;
 static cperiodic_t *keys_sync_ev;
 static cperiodic_t *keys_compact_ev;
 
+static void keys_scan_schedule(void);
+
 /*
  * DHT superblock version 1 (64 bytes, network byte order):
  *
@@ -283,7 +286,9 @@ enum dht_sb_magic { DHT_SUPERBLOCK_MAGIC = 0x0c04e102 };
 
 /**
  * DHT storage session, with ownership shared by the main thread and jq jobs.
- * The lock protects state, references, range, and unpublished DB pointers.
+ * The lock protects state, references, range, database pointers and the
+ * scan handoff.  The scan worker owns the candidate data until it drops
+ * its DBMW reference and gives the results back to the main thread.
  * The path and storage configuration are immutable.  Never hold the lock
  * across an I/O operation or a DBMW call.
  */
@@ -297,8 +302,11 @@ struct dht_superblock {
 	uint64 next;					/**< Next DB key to allocate */
 	uint64 high;					/**< Synchronized exclusive limit */
 	unsigned slot;					/**< Slot holding high */
-	dbmw_t *keys;					/**< Unpublished key database */
-	struct values_storage values;	/**< Unpublished value databases */
+	dbmw_t *keys;					/**< Unpublished or closing key database */
+	struct values_storage values;	/**< Unpublished or closing V/R */
+	struct values_scan *scan;	/**< Scan in progress or to reclaim */
+	bgtask_t *scan_task;		/**< Main-thread reclamation task */
+	bool scan_running;			/**< Worker still owns scan data / V ref */
 };
 
 static inline void
@@ -599,6 +607,25 @@ keys_reclaim(struct keyinfo *ki, bool can_remove)
 	kuid_atom_free_null(&ki->kuid);
 	ki->magic = 0;
 	WFREE(ki);
+}
+
+/**
+ * Reclaim a key left empty by a background expiration candidate, from
+ * the main-thread reclamation callout only.  Unlike on-demand expiration,
+ * no caller can still be using its keyinfo here.  Reclaim as the old
+ * periodic sweep would, within the same bounded batch as the value, so
+ * large scans do not leave a burst of empty keys for the next load update.
+ */
+void
+keys_reclaim_empty(const kuid_t *id)
+{
+	struct keyinfo *ki = hikset_lookup(keys, id);
+
+	if (ki != NULL) {
+		keyinfo_check(ki);
+		if (0 == ki->values)
+			keys_reclaim(ki, TRUE);
+	}
 }
 
 /**
@@ -924,6 +951,19 @@ keys_update_value(const kuid_t *id, const kuid_t *cid, time_t expire)
 		}
 
 		if (found) {
+			int i;
+
+			/*
+			 * Keep the earliest expiration accurate even when republishing
+			 * extends it: an obsolete deadline could trigger a full scan.
+			 */
+			if (kd.values == ki->values) {
+				g_assert(kd.values <= MAX_VALUES);
+				ki->next_expire = TIME_T_MAX;
+				for (i = 0; i < kd.values; i++)
+					ki->next_expire = MIN(ki->next_expire, kd.expire[i]);
+			}
+
 			write_keydata(id, &kd);
 		} else if (GNET_PROPERTY(dht_keys_debug)) {
 			g_warning("DHT KEYS %s(): creator %s not found under %s",
@@ -1361,6 +1401,8 @@ install_periodic_kball(int period)
 struct load_ctx {
 	size_t values;
 	time_t now;
+	bool scan;					/**< Use background expiration */
+	bool due;					/**< At least one key is due */
 };
 
 /**
@@ -1377,11 +1419,14 @@ keys_update_load(void *val, void *u)
 	keyinfo_check(ki);
 
 	/*
-	 * Check for expired values.
+	 * For an SDBM-backed V database, only note whether an expiration
+	 * scan is needed.  Keep the selective expiration path for RAM maps.
 	 */
 
 	if (ctx->now >= ki->next_expire) {
-		if (!keys_expire_values(ki, ctx->now))
+		if (ctx->scan)
+			ctx->due = TRUE;
+		else if (!keys_expire_values(ki, ctx->now))
 			return TRUE;		/* ki was freed, delete entry */
 	}
 
@@ -1415,7 +1460,8 @@ keys_update_load(void *val, void *u)
 
 /**
  * Callout queue periodic event for request load updates.
- * Also reclaims dead keys holding no values.
+ * Also reclaims dead keys holding no values and requests a background
+ * scan if any remaining key is due for expiration.
  */
 static bool
 keys_periodic_load(void *unused_obj)
@@ -1424,9 +1470,13 @@ keys_periodic_load(void *unused_obj)
 
 	(void) unused_obj;
 
-	ctx.values = 0;
+	ZERO(&ctx);
 	ctx.now = tm_time();
+	ctx.scan = keys_db_active && values_storage_can_scan();
 	hikset_foreach_remove(keys, keys_update_load, &ctx);
+
+	if (ctx.scan && ctx.due)
+		keys_scan_schedule();
 
 	g_assert_log(values_count() == ctx.values,
 		"values_count()=%zu, ctx.values=%zu", values_count(), ctx.values);
@@ -2325,9 +2375,27 @@ keys_superblock_job(void *arg)
 }
 
 /**
+ * Close detached K/V/R handles, with persistence when a directory is
+ * supplied.  There must be no outstanding DBMW users of these handles.
+ * This can run in a storage worker after a close-time handoff.
+ */
+static void
+keys_storage_close(dbmw_t **kd, struct values_storage *vs, const char *dir)
+{
+	values_storage_close(vs, dir);
+	if (dir != NULL) {
+		dbstore_close(*kd, dir, db_keybase);
+		*kd = NULL;
+	} else {
+		dbmw_unref(kd);
+	}
+}
+
+/**
  * Release one reference to the storage session.  The main thread
- * retains its reference until all its database handles are closed.
- * Each accepted job retains a reference until its completion callback.
+ * retains its reference until all its database handles are closed or
+ * handed to a storage worker.  Each accepted job retains a reference
+ * until its completion callback or the end of the task it hands over to.
  *
  * Any still-unpublished databases are discarded, not saved.  Only after
  * all such handles have been released can another session open the
@@ -2343,8 +2411,12 @@ keys_superblock_unref(struct dht_superblock *sb)
 	spinlock(&dht_sb_lck);
 	g_assert(sb->refs > 0);
 	last = 0 == --sb->refs;
-	if (last)
+	if (last) {
 		g_assert(DHT_SB_CLOSED == sb->state);
+		g_assert(NULL == sb->scan);
+		g_assert(NULL == sb->scan_task);
+		g_assert(!sb->scan_running);
+	}
 	spinunlock(&dht_sb_lck);
 
 	if (last) {
@@ -2372,6 +2444,241 @@ keys_superblock_done(void *unused, void *arg)
 {
 	(void) unused;
 	keys_superblock_unref(arg);
+}
+
+/**
+ * Run the value expiration scan in the DBSTORE worker.  The scan operates
+ * only on its own V reference, not on any live keyinfo or database globals.
+ *
+ * Drop that reference before handing the result back to the main thread.
+ * If the session was closed while the scan was outstanding, the main
+ * thread will have handed over the original K/V/R handles instead.  In
+ * that case discard the candidates and persist/close those handles here.
+ * The session reference is held until jq notifies completion, when it
+ * can be handed over to the main-thread reclamation task.
+ */
+static void *
+keys_scan_job(void *arg)
+{
+	struct dht_superblock *sb = arg;
+	struct values_scan *scan;
+	struct values_storage vs;
+	dbmw_t *kd = NULL;
+	bool active, closed;
+
+	dht_superblock_check(sb);
+
+	spinlock(&dht_sb_lck);
+	g_assert(dht_sb_owner == sb);
+	g_assert(sb->scan_running);
+	scan = sb->scan;
+	active = DHT_SB_ACTIVE == sb->state;
+	spinunlock(&dht_sb_lck);
+
+	values_scan_run(scan, active);
+
+	spinlock(&dht_sb_lck);
+	sb->scan_running = FALSE;
+	closed = DHT_SB_CLOSED == sb->state;
+	if (closed) {
+		kd = sb->keys;
+		vs = sb->values;
+		sb->keys = NULL;
+		ZERO(&sb->values);
+		sb->scan = NULL;
+	}
+	spinunlock(&dht_sb_lck);
+
+	if (closed) {
+		values_scan_free(scan);
+		g_assert(kd != NULL);
+		keys_storage_close(&kd, &vs, sb->dir);
+	}
+
+	return NULL;
+}
+
+/**
+ * Reclaim candidates on the main background scheduler, with one tick per
+ * DB key reconsidered.  The scheduler adapts the slice to the measured
+ * cost.
+ *
+ * Never use the live databases if the session has been closed: cancellation
+ * of a task need not always be synchronous.
+ */
+static bgret_t
+keys_scan_step(bgtask_t *bt, void *arg, int ticks)
+{
+	struct dht_superblock *sb = arg;
+	struct values_scan *scan;
+	bool active, done;
+	int used = 0;
+
+	dht_superblock_check(sb);
+
+	spinlock(&dht_sb_lck);
+	g_assert(sb->scan_task == bt);
+	g_assert(!sb->scan_running);
+	active = DHT_SB_ACTIVE == sb->state;
+	scan = sb->scan;
+	spinunlock(&dht_sb_lck);
+
+	if (!active) {
+		bg_task_ticks_used(bt, 0);
+		return BGR_DONE;
+	}
+
+	g_assert(dht_sb == sb);
+	done = values_scan_reclaim(scan, ticks, &used);
+	bg_task_ticks_used(bt, used);
+	return done ? BGR_DONE : BGR_MORE;
+}
+
+/**
+ * Discard a completed scan, either when its reclamation task ends or
+ * when task creation was refused.  The caller owns a session reference
+ * and the worker has already released its DBMW reference.
+ */
+static void
+keys_scan_discard(struct dht_superblock *sb, bgtask_t *bt)
+{
+	struct values_scan *scan;
+
+	dht_superblock_check(sb);
+
+	spinlock(&dht_sb_lck);
+	g_assert(!sb->scan_running);
+	g_assert(sb->scan_task == bt);
+	scan = sb->scan;
+	sb->scan = NULL;
+	sb->scan_task = NULL;
+	spinunlock(&dht_sb_lck);
+
+	values_scan_free(scan);
+}
+
+/**
+ * Release the candidate vector on normal completion, cancellation or
+ * scheduler shutdown.  No live database or keyinfo is accessed here.
+ */
+static void
+keys_scan_task_done(bgtask_t *bt, void *arg, bgstatus_t status, void *unused)
+{
+	(void) status;
+	(void) unused;
+	keys_scan_discard(arg, bt);
+}
+
+/**
+ * Release the session reference handed to the task by the job completion
+ * callback.  The scheduler calls this after keys_scan_task_done().
+ */
+static void
+keys_scan_task_free(void *arg)
+{
+	keys_superblock_unref(arg);
+}
+
+/**
+ * The thread pool posts job completion back to the submitting thread,
+ * which is the main thread here.  jq has already removed the job identity
+ * and the worker has released its DBMW reference.
+ *
+ * If the session is still active, hand its scan results and the job's
+ * session reference to a task on the main background scheduler.  Keep the
+ * scan attached to the session until the task ends to provide back-pressure.
+ * If the session was closed in the meantime, no task must be started.
+ */
+static void
+keys_scan_done(void *unused, void *arg)
+{
+	struct dht_superblock *sb = arg;
+	bool active;
+
+	(void) unused;
+	dht_superblock_check(sb);
+
+	spinlock(&dht_sb_lck);
+	g_assert(!sb->scan_running);
+	active = DHT_SB_ACTIVE == sb->state;
+	spinunlock(&dht_sb_lck);
+
+	if (active) {
+		bgstep_cb_t step = keys_scan_step;
+		bgtask_t *bt;
+
+		g_assert(dht_sb == sb);
+		bt = bg_task_create_stopped(NULL, "DHT expiration reclamation",
+			&step, 1, sb, keys_scan_task_free, keys_scan_task_done, NULL);
+
+		if (bt != NULL) {
+			spinlock(&dht_sb_lck);
+			g_assert(sb->scan != NULL);
+			g_assert(NULL == sb->scan_task);
+			sb->scan_task = bt;
+			spinunlock(&dht_sb_lck);
+
+			bg_task_run(bt);
+			return;		/* Task now owns the job's session reference */
+		}
+
+		/* The background scheduler has already shut down. */
+		keys_scan_discard(sb, NULL);
+	}
+
+	keys_superblock_unref(sb);
+}
+
+/**
+ * Request a background scan of the active SDBM-backed value DBMW.
+ *
+ * Only one candidate vector may be outstanding, including the time spent
+ * consuming results.
+ *
+ * The jq layer still deduplicates jobs with the session as the
+ * stable job argument.
+ *
+ * A rejected submission leaves ownership unchanged.
+ */
+static void
+keys_scan_schedule(void)
+{
+	struct dht_superblock *sb = dht_sb;
+	struct values_scan *scan;
+	bool busy;
+
+	dht_superblock_check(sb);
+	g_assert(keys_db_active);
+
+	spinlock(&dht_sb_lck);
+	g_assert(DHT_SB_ACTIVE == sb->state);
+	g_assert(dht_sb_owner == sb);
+	busy = sb->scan != NULL;
+	spinunlock(&dht_sb_lck);
+
+	if (busy)
+		return;
+
+	scan = values_scan_create();
+
+	spinlock(&dht_sb_lck);
+	g_assert(NULL == sb->scan);
+	sb->scan = scan;
+	sb->scan_running = TRUE;
+	sb->refs++;
+	spinunlock(&dht_sb_lck);
+
+	if (
+		!jq_insert_full(dbstore_job_queue(), keys_scan_job, sb,
+			keys_scan_done, sb)
+	) {
+		spinlock(&dht_sb_lck);
+		sb->scan = NULL;
+		sb->scan_running = FALSE;
+		spinunlock(&dht_sb_lck);
+		values_scan_free(scan);
+		keys_superblock_unref(sb);
+	}
 }
 
 /**
@@ -2570,32 +2877,57 @@ keys_superblock_init(void)
 }
 
 /**
- * Close the storage session without waiting for a job.  A running job
- * may finish reserving IDs (which will simply be skipped next time), but
- * cannot publish databases or limits to this closed session.
+ * Close the storage session without waiting for a job.  A running allocator
+ * job may finish reserving IDs, but cannot publish them to a closed session.
+ *
+ * If a DBMW scan is outstanding, atomically hand the original K/V/R handles
+ * to that worker, which will close them after releasing its own reference.
+ * Otherwise the main thread retains the handles and can close as before.
+ * A completed candidate vector is no longer useful: cancel the reclamation
+ * task if it owns the vector, otherwise discard the vector ourselves.
  *
  * @return the main thread's session reference, to be released only after
- * all the main thread's database handles have been closed.
+ * all its database handles have been closed or handed over.
  */
 static struct dht_superblock *
-keys_superblock_close(void)
+keys_superblock_close(dbmw_t **kd, struct values_storage *vs)
 {
 	struct dht_superblock *sb = dht_sb;
+	struct values_scan *scan = NULL;
+	bgtask_t *bt = NULL;
 
 	dht_superblock_check(sb);
 
 	cq_periodic_remove(&dht_sb_ev);
 
 	spinlock(&dht_sb_lck);
+	if (sb->scan_running) {
+		g_assert(DHT_SB_ACTIVE == sb->state);
+		g_assert(NULL == sb->keys);
+		g_assert(NULL == sb->values.value && NULL == sb->values.raw);
+		sb->keys = *kd;
+		sb->values = *vs;
+		*kd = NULL;
+		ZERO(vs);
+	} else if (sb->scan_task != NULL) {
+		bt = sb->scan_task;	/* The task will dispose of its own scan */
+	} else {
+		scan = sb->scan;
+		sb->scan = NULL;
+	}
 	sb->state = DHT_SB_CLOSED;
 	spinunlock(&dht_sb_lck);
 
 	dht_sb = NULL;
 	keys_db_active = FALSE;
 
+	if (bt != NULL)
+		bg_task_cancel(bt);
+
+	values_scan_free(scan);
+
 	return sb;
 }
-
 
 /**
  * Initialize local key management.
@@ -2784,23 +3116,23 @@ keys_free_kv(void *val, void *u_x)
 }
 
 /**
- * Close local key management.
+ * Close local key management.  Persistence is handed to the DBSTORE
+ * worker when an expiration scan is outstanding; otherwise close as before.
  */
 void G_COLD
 keys_close(void)
 {
 	bool persist = keys_db_active;
-	struct dht_superblock *sb = keys_superblock_close();
+	struct dht_superblock *sb;
+	struct values_storage vs;
 
+	values_storage_detach(&vs);
+	sb = keys_superblock_close(&db_keydata, &vs);
 	dht_superblock_check(sb);
 
-	values_close(persist);
-
-	if (persist)
-		dbstore_close(db_keydata, settings_dht_db_dir(), db_keybase);
-	else
-		dbmw_unref(&db_keydata);
-	db_keydata = NULL;
+	/* The scan worker may already own the three database handles. */
+	keys_storage_close(&db_keydata, &vs, persist ? sb->dir : NULL);
+	values_close();
 
 	if (keys) {
 		hikset_foreach(keys, keys_free_kv, NULL);
@@ -2818,7 +3150,7 @@ keys_close(void)
 	cq_periodic_remove(&keys_sync_ev);
 	cq_periodic_remove(&keys_compact_ev);
 
-	keys_superblock_unref(sb);	/* All main-thread handles are closed */
+	keys_superblock_unref(sb);	/* No more main-thread handles */
 }
 
 /* vi: set ts=4 sw=4 cindent: */

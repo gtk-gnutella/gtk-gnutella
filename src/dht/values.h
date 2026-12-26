@@ -46,10 +46,11 @@
 
 struct hset;
 struct dbmw;
+struct values_scan;
 
 /**
- * Unpublished value databases, handed from the startup job to the main
- * thread.  Neither database is shared between the two threads.
+ * Value databases transferred between the main thread and storage jobs.
+ * The structure owns its database references until they are handed off.
  */
 struct values_storage {
 	struct dbmw *value;
@@ -63,7 +64,15 @@ bool values_storage_reset(const char *dir);
 void values_storage_adopt(struct values_storage *vs);
 void values_storage_discard(struct values_storage *vs);
 void values_init_data(const struct hset *dbkeys);
-void values_close(bool persist);
+void values_storage_detach(struct values_storage *vs);
+void values_storage_close(struct values_storage *vs, const char *dir);
+void values_close(void);
+
+bool values_storage_can_scan(void);
+struct values_scan *values_scan_create(void);
+void values_scan_run(struct values_scan *scan, bool active);
+bool values_scan_reclaim(struct values_scan *scan, int ticks, int *used);
+void values_scan_free(struct values_scan *scan);
 
 size_t values_count(void);
 

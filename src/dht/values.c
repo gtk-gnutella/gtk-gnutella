@@ -86,6 +86,7 @@
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
 #include "lib/fd.h"
+#include "lib/halloc.h"
 #include "lib/hashing.h"
 #include "lib/host_addr.h"
 #include "lib/hset.h"
@@ -178,6 +179,35 @@ struct valuedata {
  * Total amount of values currently managed.
  */
 static int values_managed = 0;
+
+enum values_scan_magic { VALUES_SCAN_MAGIC = 0x34f6cd81U };
+
+struct values_scan_candidates {
+	uint64 dbkeys[MAX_VALUES];
+};
+
+/**
+ * A read-only expiration scan, owned by the storage session.
+ * The worker owns the DBMW reference until the scan ends.  Candidate IDs
+ * are then handed to the main thread, which alone changes logical state.
+ * The vector is bounded by the maximum number of managed values.
+ */
+struct values_scan {
+	enum values_scan_magic magic;
+	dbmw_t *dw;				/**< DBMW reference for the worker */
+	struct values_scan_candidates *ids;	/**< Candidate IDs */
+	size_t count;			/**< Candidates recorded */
+	size_t offset;			/**< Candidates processed in main thread */
+	time_t now;				/**< Expiration scan cutoff */
+	bool full;				/**< Candidate vector overflowed */
+};
+
+static inline void
+values_scan_check(const struct values_scan * const scan)
+{
+	g_assert(scan != NULL);
+	g_assert(VALUES_SCAN_MAGIC == scan->magic);
+}
 
 /**
  * Counts number of values currently stored per IPv4 address and per class C
@@ -939,11 +969,12 @@ kuid_pair_was_republished(const kuid_t *key, const kuid_t *skey)
  *
  * @param dbkey	the 64-bit DB key
  * @param vd	where to copy the valuedata
+ * @param missing_ok	whether a missing record is a normal occurrence
  *
  * @return TRUE if the valuedata could be retrieved.
  */
 static bool
-get_valuedata(uint64 dbkey, struct valuedata *vd)
+get_valuedata_internal(uint64 dbkey, struct valuedata *vd, bool missing_ok)
 {
 	const struct valuedata *data;
 	size_t length;
@@ -964,13 +995,22 @@ get_valuedata(uint64 dbkey, struct valuedata *vd)
 		s_warning_once_per(LOG_PERIOD_MINUTE,
 			"DBMW \"%s\" I/O error, bad things could happen...",
 			dbmw_name(db_valuedata));
-	} else {
+	} else if (!missing_ok) {
 		s_warning_once_per(LOG_PERIOD_SECOND,
 			"value for DB-key %s exists but not found in DBMW \"%s\"",
 			uint64_to_string(dbkey), dbmw_name(db_valuedata));
 	}
 
 	return FALSE;
+}
+
+/**
+ * Read metadata for a DB key which the caller expects to exist.
+ */
+static bool
+get_valuedata(uint64 dbkey, struct valuedata *vd)
+{
+	return get_valuedata_internal(dbkey, vd, FALSE);
 }
 
 /**
@@ -1109,13 +1149,47 @@ delete_valuedata(uint64 dbkey)
 	return delete_valuedata_at_key(dbkey, &vd, FALSE);
 }
 
+static void log_expired_value_stats(uint64 dbkey, const struct valuedata *vd);
+
+/**
+ * Reclaim a single expiration candidate in the main thread.
+ *
+ * Re-read current metadata before detaching, since the ID could have been
+ * removed or its lifetime extended since the scan.  For a scanned ID,
+ * missing metadata is normal; on successful removal, forget any recorded
+ * expiration and reclaim an empty key.  When iterating over the expiration
+ * set, the iterator itself takes care of removing the candidate.
+ */
+static void
+values_reclaim_dbkey(uint64 dbkey, time_t now, bool scanned)
+{
+	struct valuedata vd;
+
+	if (
+		!get_valuedata_internal(dbkey, &vd, scanned) ||
+		delta_time(now, vd.expire) < 0
+	)
+		return;
+
+	if (scanned && !hset_contains(expired, &dbkey)) {
+		if (GNET_PROPERTY(dht_storage_debug))
+			log_expired_value_stats(dbkey, &vd);
+		if (GNET_PROPERTY(dht_storage_debug) > 2)
+			g_debug("DHT value DB-key %s expired", uint64_to_string(dbkey));
+	}
+
+	if (delete_valuedata_at_key(dbkey, &vd, TRUE)) {
+		if (scanned) {
+			values_forget_expired(dbkey);
+			keys_reclaim_empty(&vd.id);
+		}
+		if (GNET_PROPERTY(dht_storage_debug) > 2)
+			g_debug("DHT value DB-key %s reclaimed", uint64_to_string(dbkey));
+	}
+}
+
 /**
  * Hash table iterator callback to reclaim an expired DB key.
- *
- * Re-read the current metadata and check the expiration time before
- * detaching the value.  We only have an expiration candidate, not an
- * authorization to delete the value.
- *
  * Always discard the candidate, as before: if an I/O failure prevented
  * removal, subsequent expiration checks can discover the value again.
  */
@@ -1124,17 +1198,8 @@ reclaim_dbkey(const void *key, void *u_data)
 {
 	const uint64 *dbatom = key;
 	const time_t *now = u_data;
-	struct valuedata vd;
 
-	if (
-		get_valuedata(*dbatom, &vd) &&
-		delta_time(*now, vd.expire) >= 0 &&
-		delete_valuedata_at_key(*dbatom, &vd, TRUE)
-	) {
-		if (GNET_PROPERTY(dht_storage_debug) > 2)
-			g_debug("DHT value DB-key %s reclaimed", uint64_to_string(*dbatom));
-	}
-
+	values_reclaim_dbkey(*dbatom, *now, FALSE);
 	atom_uint64_free(dbatom);
 	return TRUE;
 }
@@ -1148,6 +1213,145 @@ values_reclaim_expired(void)
 	time_t now = tm_time();
 
 	hset_foreach_remove(expired, reclaim_dbkey, &now);
+}
+
+/**
+ * Whether to use a background expiration scan of the live value database.
+ * A RAM-backed DBMAP locks its entire loose traversal, so continue to use
+ * the selective keyinfo-based expiration checks for that back-end.
+ * Only called from the main thread, after adoption of the databases.
+ */
+bool
+values_storage_can_scan(void)
+{
+	return DBMAP_SDBM == dbmw_map_type(db_valuedata);
+}
+
+/**
+ * Prepare a scan from the main thread, taking a reference to the current
+ * value DBMW so the worker never has to consult the global DB pointer.
+ * The worker allocates the candidate vector, not the main thread.
+ */
+struct values_scan *
+values_scan_create(void)
+{
+	struct values_scan *scan;
+
+	g_assert(values_storage_can_scan());
+	WALLOC0(scan);
+	scan->magic = VALUES_SCAN_MAGIC;
+	scan->dw = dbmw_ref(db_valuedata);
+	return scan;
+}
+
+/**
+ * Collect an expired ID from the loose value traversal.  Only copy data
+ * supplied by DBMW; no database access or logical state changes here.
+ * A loose traversal can see duplicates or concurrent insertions, hence
+ * enforce the candidate vector bound even though the store itself is capped.
+ */
+static void
+values_scan_expired(void *key, void *value, size_t len, void *arg)
+{
+	struct values_scan *scan = arg;
+	const struct valuedata *vd = value;
+	const uint64 *dbkey = key;
+
+	values_scan_check(scan);
+
+	if (
+		len != sizeof *vd ||
+		NULL == vd ||
+		0 == *dbkey ||
+		delta_time(scan->now, vd->expire) < 0
+	)
+		return;
+
+	if (scan->count == N_ITEMS(scan->ids->dbkeys)) {
+		scan->full = TRUE;
+		return;
+	}
+
+	scan->ids->dbkeys[scan->count++] = *dbkey;
+}
+
+/**
+ * Run a best-effort, read-only SDBM scan in the DBSTORE worker.
+ * It may skip busy entries; those and values expiring in the meantime
+ * can be picked up by subsequent scans or on-demand checks.
+ *
+ * Skip the traversal if the session has already been closed.  In either
+ * case release the worker's DBMW reference BEFORE publishing completion
+ * to the main thread, so persistence can proceed with the original handle.
+ */
+void
+values_scan_run(struct values_scan *scan, bool active)
+{
+	values_scan_check(scan);
+	g_assert(scan->dw != NULL);
+
+	if (active) {
+		scan->ids = halloc(sizeof *scan->ids);
+		scan->now = tm_time();
+		dbmw_loose_foreach(scan->dw, FALSE, values_scan_expired, scan);
+
+		if (GNET_PROPERTY(dht_storage_debug)) {
+			g_debug("DHT VALUES collected %zu expiration candidate%s%s",
+				PLURAL(scan->count), scan->full ? " (truncated)" : "");
+		}
+	}
+
+	dbmw_unref(&scan->dw);
+}
+
+/**
+ * Reconsider a batch of IDs from a completed scan in the main thread.
+ * No DBMW pointer or cache entry from the scan is used here.
+ *
+ * One scheduler tick corresponds to one candidate reconsidered, whether
+ * it is reclaimed or has become stale.  Report the actual number of ticks
+ * used so the background scheduler can adjust the next time slice.
+ *
+ * @param scan		the completed scan
+ * @param ticks		maximum number of candidates to reconsider
+ * @param used		where to report the number of ticks used
+ *
+ * @return TRUE once all candidates have been processed.
+ */
+bool
+values_scan_reclaim(struct values_scan *scan, int ticks, int *used)
+{
+	int i;
+	time_t now = tm_time();
+
+	values_scan_check(scan);
+	g_assert(NULL == scan->dw);
+	g_assert(scan->offset <= scan->count);
+	g_assert(ticks > 0);
+	g_assert(used != NULL);
+
+	for (i = 0; i < ticks && scan->offset < scan->count; i++)
+		values_reclaim_dbkey(scan->ids->dbkeys[scan->offset++], now, TRUE);
+
+	*used = i;
+	return scan->offset == scan->count;
+}
+
+/**
+ * Dispose of a scan once its worker is done, or if submission failed.
+ * In the latter case the DBMW reference has not been consumed yet.
+ */
+void
+values_scan_free(struct values_scan *scan)
+{
+	if (NULL == scan)
+		return;
+
+	values_scan_check(scan);
+	dbmw_unref(&scan->dw);
+	HFREE_NULL(scan->ids);
+	scan->magic = 0;
+	WFREE(scan);
 }
 
 /**
@@ -2324,6 +2528,38 @@ values_storage_discard(struct values_storage *vs)
 }
 
 /**
+ * Detach the original references to the live V/R databases in the main
+ * thread, for synchronous close or handoff to an outstanding storage job.
+ * No persistence or reference release takes place here.
+ */
+void
+values_storage_detach(struct values_storage *vs)
+{
+	g_assert(db_valuedata != NULL);
+	g_assert(db_rawdata != NULL);
+	vs->value = db_valuedata;
+	vs->raw = db_rawdata;
+	db_valuedata = db_rawdata = NULL;
+}
+
+/**
+ * Close detached value databases, persisting them only if a directory is
+ * supplied.  The caller must own the original, sole DBMW references and
+ * exclude further access.  NULL handles are allowed after a handoff.
+ */
+void
+values_storage_close(struct values_storage *vs, const char *dir)
+{
+	if (dir != NULL) {
+		dbstore_close(vs->value, dir, db_valbase);
+		dbstore_close(vs->raw, dir, db_rawbase);
+		vs->value = vs->raw = NULL;
+	} else {
+		values_storage_discard(vs);
+	}
+}
+
+/**
  * Replace the empty startup databases with the privately opened ones.
  * Only the main thread may change the live database pointers.
  */
@@ -2451,20 +2687,17 @@ expired_free_k(const void *key, void *u_data)
 }
 
 /**
- * Close values management.
+ * Close main-thread values management after detaching the persistent
+ * databases.  The expiration history and accounting are never shared
+ * with background storage jobs, hence can be freed immediately.
  */
 void G_COLD
-values_close(bool persist)
+values_close(void)
 {
-	if (persist) {
-		dbstore_close(db_valuedata, settings_dht_db_dir(), db_valbase);
-		dbstore_close(db_rawdata, settings_dht_db_dir(), db_rawbase);
-	} else {
-		dbmw_unref(&db_valuedata);
-		dbmw_unref(&db_rawdata);
-	}
+	g_assert(NULL == db_valuedata);
+	g_assert(NULL == db_rawdata);
 	dbstore_delete(db_expired);
-	db_valuedata = db_rawdata = db_expired = NULL;
+	db_expired = NULL;
 	acct_net_free_null(&values_per_ip);
 	acct_net_free_null(&values_per_class_c);
 	cq_periodic_remove(&values_expire_ev);

@@ -57,6 +57,7 @@ void keys_add_value(const kuid_t *id, const kuid_t *cid,
 	uint64 dbkey, time_t expire);
 void keys_update_value(const kuid_t *id, const kuid_t *cid, time_t expire);
 bool keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey);
+void keys_reclaim_empty(const kuid_t *id);
 int keys_get_all(const kuid_t *id, dht_value_t **valvec, int valcnt);
 int keys_get(const kuid_t *id, dht_value_type_t type,
 	kuid_t **secondary, int secondary_count, dht_value_t **valvec, int valcnt,
