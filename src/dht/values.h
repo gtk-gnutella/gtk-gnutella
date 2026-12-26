@@ -45,10 +45,25 @@
  */
 
 struct hset;
+struct dbmw;
+
+/**
+ * Unpublished value databases, handed from the startup job to the main
+ * thread.  Neither database is shared between the two threads.
+ */
+struct values_storage {
+	struct dbmw *value;
+	struct dbmw *raw;
+};
 
 void values_init(void);
+void values_storage_open(struct values_storage *vs, const char *dir,
+	bool incore);
+bool values_storage_reset(const char *dir);
+void values_storage_adopt(struct values_storage *vs);
+void values_storage_discard(struct values_storage *vs);
 void values_init_data(const struct hset *dbkeys);
-void values_close(void);
+void values_close(bool persist);
 
 size_t values_count(void);
 

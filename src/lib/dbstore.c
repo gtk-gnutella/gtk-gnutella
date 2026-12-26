@@ -44,6 +44,7 @@
 #include "atoms.h"
 #include "dbmap.h"
 #include "dbmw.h"
+#include "fd.h"
 #include "file.h"
 #include "getcpucount.h"
 #include "halloc.h"
@@ -558,6 +559,50 @@ dbstore_compact_background(const dbmw_t *dw)
 
 	if (!jq_insert(dbstore_job_queue(), dbstore_compact_async_launch, db))
 		sdbm_unref(&db);	/* Not given to any thread finally */
+}
+
+/**
+ * Discard a persisted database and synchronize the truncation of its files.
+ *
+ * Open the SDBM directly (without DBMW's RAM fallback) to allow any pending
+ * rebuild installation to be recovered before clearing the database.  The
+ * page and directory files must be synchronized even if no cached pages
+ * were dirty: sdbm_sync() alone is not a storage-device barrier.
+ *
+ * There must be no other open handle or pending access to this database.
+ * This is a potentially blocking operation, intended for a background job.
+ * The caller is responsible for synchronizing the parent directory if
+ * needed (in particular, before committing new persistent metadata).
+ *
+ * @return TRUE on success, FALSE with errno set on failure.
+ */
+bool
+dbstore_reset(const char *dir, const char *base)
+{
+	char *path = make_pathname(dir, base);
+	DBM *db = sdbm_open(path, O_CREAT | O_TRUNC | O_RDWR, STORAGE_FILE_MODE);
+	bool ok = FALSE;
+	int error = errno;
+
+	HFREE_NULL(path);
+	if (NULL == db)
+		goto done;
+
+	if (0 == sdbm_clear(db) && -1 != sdbm_sync(db)) {
+		int datfd = sdbm_datfno(db);
+
+		ok = 0 == fd_fdatasync(sdbm_pagfno(db)) &&
+			0 == fd_fdatasync(sdbm_dirfno(db)) &&
+			(datfd < 0 || 0 == fd_fdatasync(datfd));
+	}
+	error = errno;
+	sdbm_close(db);
+
+done:
+	if (!ok)
+		errno = error ? error : EIO;
+
+	return ok;
 }
 
 static void

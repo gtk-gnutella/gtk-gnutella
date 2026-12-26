@@ -88,17 +88,27 @@
 #include "lib/array_util.h"
 #include "lib/atoms.h"
 #include "lib/bstr.h"
+#include "lib/compat_misc.h"
+#include "lib/compat_pio.h"
 #include "lib/cq.h"
 #include "lib/crash.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
+#include "lib/endian.h"
+#include "lib/fd.h"
+#include "lib/file.h"
 #include "lib/glib-missing.h"
 #include "lib/halloc.h"
 #include "lib/hikset.h"
 #include "lib/hset.h"
+#include "lib/hstrfn.h"
+#include "lib/jq.h"
+#include "lib/log.h"
+#include "lib/path.h"
 #include "lib/patricia.h"
 #include "lib/pmsg.h"
 #include "lib/pslist.h"
+#include "lib/spinlock.h"
 #include "lib/str.h"
 #include "lib/stringify.h"
 #include "lib/walloc.h"
@@ -201,6 +211,84 @@ static cevent_t *kball_ev;		/**< Event for periodic k-ball update */
 static cperiodic_t *keys_periodic_ev;
 static cperiodic_t *keys_sync_ev;
 static cperiodic_t *keys_compact_ev;
+
+/*
+ * DHT superblock version 1 (48 bytes, network byte order):
+ *
+ *   0..7    magic
+ *   8..11   format version
+ *  12..15   file length
+ *  16..31   reservation slot 0 (uint64 high, uint64 ~high)
+ *  32..47   reservation slot 1 (same format)
+ *
+ * The exclusive high-water mark is the larger slot.  The latest slot is
+ * never overwritten when extending the reservation; only the older slot
+ * is updated.  On restart we skip every ID covered by either reservation.
+ * An invalid record requires discarding all three persisted databases.
+ */
+/* The reservation quantum is part of the version-1 format. */
+#define DHT_DBKEY_RESERVE	4096U
+#define DHT_DBKEY_LOW		1024U
+#define DHT_SB_VERSION		1U
+#define DHT_SB_HEADER_SIZE	16
+#define DHT_SB_SLOT_SIZE	16
+#define DHT_SB_SIZE			(DHT_SB_HEADER_SIZE + 2 * DHT_SB_SLOT_SIZE)
+
+/**
+ * Serialized reservation slot.  Each field is a fixed-size byte array,
+ * not a native-endian integer.  Access using the matching peek/poke routines.
+ */
+struct dht_superblock_slot {
+	uint8 high[8];			/**< Exclusive allocation limit */
+	uint8 check[8];			/**< One's complement of the limit */
+};
+
+/**
+ * Serialized superblock.  The byte-array fields specify the on-disk
+ * representation independently of the host's integer representation.
+ */
+struct dht_superblock_disk {
+	uint8 magic[8];
+	uint8 version[4];
+	uint8 length[4];
+	struct dht_superblock_slot slots[2];
+};
+
+static const uint8 dht_superblock_magic[] = {
+	'G', 'T', 'K', 'G', 'D', 'H', 'T', 0
+};
+
+enum superblock_status { DHT_SB_ERROR, DHT_SB_INVALID, DHT_SB_VALID };
+enum superblock_state {
+	DHT_SB_STARTING,			/**< Still opening the store */
+	DHT_SB_OPENED,				/**< Ready for main-thread adoption */
+	DHT_SB_ACTIVE,				/**< Store adopted */
+	DHT_SB_CLOSED				/**< No further publication allowed */
+};
+
+/**
+ * Allocator session, with ownership shared by the main thread and jq jobs.
+ * The lock protects state, references, range, and unpublished DB pointers.
+ * The path and storage configuration are immutable.  Never hold the lock
+ * across an I/O operation or a DBMW call.
+ */
+struct dht_superblock {
+	char *dir;
+	char *path;
+	bool incore;
+	enum superblock_state state;
+	unsigned refs;
+	uint64 next;					/**< Next DB key to allocate */
+	uint64 high;					/**< Synchronized exclusive limit */
+	unsigned slot;					/**< Slot holding high */
+	dbmw_t *keys;					/**< Unpublished key database */
+	struct values_storage values;	/**< Unpublished value databases */
+};
+
+static spinlock_t dht_sb_lck = SPINLOCK_INIT;
+static struct dht_superblock *dht_sb;
+static cperiodic_t *dht_sb_ev;
+static bool keys_db_active;			/**< Main thread only */
 
 /**
  * Decimation factor to adjust expiration time depending on the distance
@@ -1432,6 +1520,7 @@ keys_periodic_kball(cqueue_t *cq, void *unused_obj)
 struct keys_create_context {
 	const kuid_t *our_kuid;
 	hset_t *dbkeys;				/* Value/raw data DB keys (atoms) */
+	uint64 dbkey_limit;			/* Prior session's exclusive limit */
 };
 
 /**
@@ -1486,6 +1575,9 @@ reload_ki(void *key, void *value, size_t u_len, void *data)
 
 		if (delta_time(now, kd->expire[i]) >= 0)
 			continue;		/* This value has already expired */
+
+		if (0 == dbkey || dbkey >= ctx->dbkey_limit)
+			continue;		/* ID never reserved in the previous session */
 
 		next_expire = MIN(next_expire, kd->expire[i]);
 
@@ -1593,9 +1685,11 @@ keys_compact(void *unused_obj)
 
 /**
  * Recreate keyinfo data from persisted information.
+ * Only DB keys below the previous session's exclusive allocation limit
+ * can be kept.
  */
 static void G_COLD
-keys_init_keyinfo(void)
+keys_init_keyinfo(uint64 dbkey_limit)
 {
 	struct keys_create_context ctx;
 
@@ -1607,6 +1701,7 @@ keys_init_keyinfo(void)
 
 	ctx.our_kuid = get_our_kuid();
 	ctx.dbkeys = hset_create(HASH_KEY_FIXED, sizeof(uint64));
+	ctx.dbkey_limit = dbkey_limit;
 
 	dbmw_foreach_remove(db_keydata, reload_ki, &ctx);
 
@@ -1661,15 +1756,646 @@ keys_init_keyinfo(void)
 }
 
 /**
+ * Return whether local DHT storage has been restored in the main thread.
+ * Until then, lookups see an empty store and STORE requests are rejected.
+ */
+bool
+keys_storage_ready(void)
+{
+	return keys_db_active;
+}
+
+/**
+ * Open the key database, independently from the live database pointer.
+ * A NULL directory requests an empty, temporary in-core database.
+ */
+static dbmw_t *
+keys_storage_open(const char *dir, bool incore)
+{
+	dbstore_kv_t kv = { KUID_RAW_SIZE, NULL, sizeof(struct keydata), 0 };
+	dbstore_packing_t packing =
+		{ serialize_keydata, deserialize_keydata, NULL };
+
+	if (NULL == dir) {
+		return dbstore_create(db_keywhat, NULL, db_keybase,
+			kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, TRUE);
+	}
+
+	return dbstore_open(db_keywhat, dir, db_keybase,
+		kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, incore);
+}
+
+/**
+ * Encode an exclusive allocation limit and its one's complement, in
+ * network byte order, into a fixed-size serialized reservation slot.
+ */
+static void
+keys_superblock_encode(struct dht_superblock_slot *slot, uint64 high)
+{
+	poke_be64(slot->high, high);
+	poke_be64(slot->check, ~high);
+}
+
+/**
+ * Decode a reservation slot, checking redundancy and allocation alignment.
+ * Zero is reserved as an invalid ID and all reservations start from 1.
+ */
+static bool
+keys_superblock_decode(const struct dht_superblock_slot *slot, uint64 *high)
+{
+	uint64 h = peek_be64(slot->high);
+
+	if (peek_be64(slot->check) != ~h)
+		return FALSE;
+
+	if (0 == h || 0 != (h - 1) % DHT_DBKEY_RESERVE)
+		return FALSE;
+
+	*high = h;
+	return TRUE;
+}
+
+/**
+ * Encode the complete initial superblock, including its version and size.
+ * The layout checks ensure that the serialized structures have exactly
+ * the byte offsets and sizes specified by version 1 of the file format.
+ */
+static void
+keys_superblock_encode_file(struct dht_superblock_disk *disk, uint64 high)
+{
+	STATIC_ASSERT(sizeof disk->magic == sizeof dht_superblock_magic);
+	STATIC_ASSERT(offsetof(struct dht_superblock_disk, version) == 8);
+	STATIC_ASSERT(offsetof(struct dht_superblock_disk, length) == 12);
+	STATIC_ASSERT(offsetof(struct dht_superblock_disk, slots) ==
+		DHT_SB_HEADER_SIZE);
+	STATIC_ASSERT(offsetof(struct dht_superblock_slot, check) == 8);
+	STATIC_ASSERT(sizeof disk->slots[0] == DHT_SB_SLOT_SIZE);
+	STATIC_ASSERT(sizeof *disk == DHT_SB_SIZE);
+
+	memcpy(disk->magic, dht_superblock_magic, sizeof disk->magic);
+	poke_be32(disk->version, DHT_SB_VERSION);
+	poke_be32(disk->length, (uint32) sizeof *disk);
+	keys_superblock_encode(&disk->slots[0], 1);
+	keys_superblock_encode(&disk->slots[1], high);
+}
+
+/**
+ * Validate the entire versioned superblock and select the newest slot.
+ *
+ * The slots must be exactly one reservation apart.  If a slot is torn or
+ * otherwise invalid, discard the whole DHT store rather than guessing
+ * which of its recorded limits was last acknowledged.
+ */
+static bool
+keys_superblock_decode_file(const struct dht_superblock_disk *disk,
+	uint64 *high, unsigned *slot)
+{
+	uint64 h[2];
+	unsigned latest;
+
+	if (
+		0 != memcmp(disk->magic, dht_superblock_magic,
+			sizeof disk->magic) ||
+		DHT_SB_VERSION != peek_be32(disk->version) ||
+		sizeof *disk != peek_be32(disk->length)
+	)
+		return FALSE;
+
+	if (
+		!keys_superblock_decode(&disk->slots[0], &h[0]) ||
+		!keys_superblock_decode(&disk->slots[1], &h[1])
+	)
+		return FALSE;
+
+	latest = h[1] > h[0] ? 1 : 0;
+	if (h[latest] - h[1 - latest] != DHT_DBKEY_RESERVE)
+		return FALSE;
+
+	*high = h[latest];
+	*slot = latest;
+	return TRUE;
+}
+
+/**
+ * Read the small superblock in the background.  Distinguish an absent or
+ * invalid record, which requires discarding the old DHT store, from an
+ * I/O error, which should be retried without destroying the databases.
+ */
+static enum superblock_status
+keys_superblock_read(const char *path, uint64 *high, unsigned *slot)
+{
+	struct dht_superblock_disk disk;
+	filestat_t st;
+	enum superblock_status status = DHT_SB_ERROR;
+	ssize_t n;
+	int fd, error;
+
+	fd = file_open(path, O_RDONLY, 0);
+	if (-1 == fd)
+		return ENOENT == errno ? DHT_SB_INVALID : DHT_SB_ERROR;
+
+	if (-1 == fstat(fd, &st))
+		goto done;
+
+	if (!S_ISREG(st.st_mode) || st.st_size != (fileoffset_t) sizeof disk) {
+		status = DHT_SB_INVALID;
+		goto done;
+	}
+
+	n = compat_pread(fd, &disk, sizeof disk, 0);
+	if ((ssize_t) sizeof disk != n) {
+		if (n >= 0)
+			errno = EIO;
+		goto done;
+	}
+
+	status = keys_superblock_decode_file(&disk, high, slot) ?
+		DHT_SB_VALID : DHT_SB_INVALID;
+
+	if (GNET_PROPERTY(dht_storage_debug)) {
+		if (DHT_SB_INVALID == status)
+			g_debug("DHT superblock at %s flagged as invalid", path);
+		else
+			g_debug("DHT superblock at %s is valid: latest was slot=%u, high=%s",
+				path, *slot, uint64_to_gstring(*high));
+	}
+
+done:
+	error = errno;
+	if (-1 == fd_close(&fd) && DHT_SB_VALID == status)
+		return DHT_SB_ERROR;
+
+	if (DHT_SB_ERROR == status)
+		errno = error ? error : EIO;
+
+	return status;
+}
+
+/**
+ * Synchronize directory entries during store initialization.
+ *
+ * In particular, a valid new superblock must not survive the loss of the
+ * directory changes made while discarding its predecessor's databases.
+ * On Windows, directory descriptors cannot be synchronized this way.
+ * There we rely on the platform's file synchronization guarantees.
+ *
+ * Only called from the background job.
+ */
+static bool
+keys_superblock_sync_dir(const char *dir)
+{
+	int fd, error;
+	bool ok;
+
+	if (is_running_on_mingw())
+		return TRUE;
+
+	fd = open(dir, O_RDONLY);
+	if (-1 == fd)
+		return FALSE;
+
+	fd_set_close_on_exec(fd);
+	ok = 0 == fd_fsync(fd);
+	error = errno;
+	if (-1 == fd_close(&fd) && ok)
+		return FALSE;
+
+	if (!ok)
+		errno = error;
+
+	return ok;
+}
+
+/**
+ * Write and synchronize the superblock or one of its reservation slots.
+ * The file has a fixed format and length.  The latest acknowledged slot
+ * is not overwritten while reserving the next range.
+ *
+ * A failed or partial write (including a failed synchronization) does not
+ * authorize the new range.  A retry rewrites the same slot and same limit.
+ * All persistence I/O takes place in the background job.
+ */
+static bool
+keys_superblock_write(const char *path, uint64 high, unsigned slot, bool create)
+{
+	struct dht_superblock_disk disk;
+	const void *data;
+	size_t len;
+	fileoffset_t offset;
+	ssize_t n;
+	int flags = O_RDWR, fd, error;
+	bool ok = FALSE;
+
+	g_assert(slot < N_ITEMS(disk.slots));
+
+	if (create) {
+		g_assert(1 == slot);
+		g_assert(1 + DHT_DBKEY_RESERVE == high);
+
+		flags |= O_CREAT | O_TRUNC;
+		keys_superblock_encode_file(&disk, high);
+		data = &disk;
+		len = sizeof disk;
+		offset = 0;
+	} else {
+		keys_superblock_encode(&disk.slots[slot], high);
+		data = &disk.slots[slot];
+		len = sizeof disk.slots[slot];
+		offset = offsetof(struct dht_superblock_disk, slots) + slot * len;
+	}
+
+	fd = file_open(path, flags, S_IRUSR | S_IWUSR);
+	if (-1 == fd)
+		return FALSE;
+
+	n = compat_pwrite(fd, data, len, offset);
+	if ((ssize_t) len == n) {
+		ok = 0 == fd_fdatasync(fd);
+	} else if (n >= 0) {
+		errno = EIO;
+	}
+
+	error = errno;
+	if (-1 == fd_close(&fd) && ok)
+		return FALSE;
+
+	if (!ok)
+		errno = error ? error : EIO;
+
+	return ok;
+}
+
+/**
+ * Reserve the next range of DB keys, retaining the current reservation on
+ * I/O failure.  Never wrap the allocator even when the store is empty.
+ *
+ * The caller supplies the last acknowledged slot and high-water mark;
+ * they are updated only after successful synchronization.
+ */
+static bool
+keys_superblock_reserve(const char *path, uint64 *high, unsigned *slot)
+{
+	uint64 next;
+	unsigned slot_n = *slot;
+
+	g_assert(slot_n <= 1U);
+
+	if (*high > (uint64) -1 - DHT_DBKEY_RESERVE) {
+		errno = EOVERFLOW;
+		return FALSE;
+	}
+
+	next = *high + DHT_DBKEY_RESERVE;
+	if (!keys_superblock_write(path, next, 1 - slot_n, FALSE))
+		return FALSE;
+
+	*slot = 1 - slot_n;		/* This alternates slots between 0 and 1 */
+	*high = next;
+	return TRUE;
+}
+
+/**
+ * Open the persistent store in the background, reserving an initial range.
+ *
+ * The databases are private to this job until publication.  If the allocator
+ * metadata is invalid or absent, the old stores must first be durably
+ * discarded, including when dbstore_open() would have fallen back to RAM.
+ * Never perform a maximum-ID scan to initialize the allocator.
+ */
+static void
+keys_superblock_start(struct dht_superblock *sb)
+{
+	enum superblock_status status;
+	struct values_storage vs;
+	dbmw_t *kd;
+	uint64 start, high;
+	unsigned slot;
+
+	status = keys_superblock_read(sb->path, &high, &slot);
+	if (DHT_SB_ERROR == status)
+		goto failed;
+
+	if (DHT_SB_INVALID == status) {
+		s_warning("DHT superblock missing or invalid: "
+			"discarding persisted storage");
+
+		if (
+			!dbstore_reset(sb->dir, db_keybase) ||
+			!values_storage_reset(sb->dir) ||
+			!keys_superblock_sync_dir(sb->dir)
+		)
+			goto failed;
+
+		start = 1;
+		high = 1 + DHT_DBKEY_RESERVE;
+		slot = 1;
+
+		if (!keys_superblock_write(sb->path, high, slot, TRUE))
+			goto failed;
+		if (!keys_superblock_sync_dir(sb->dir))
+			goto failed;
+	} else {
+		/*
+		 * A previous attempt may have created the file but not yet
+		 * synchronized its directory.  Do so before making IDs usable.
+		 */
+		if (!keys_superblock_sync_dir(sb->dir))
+			goto failed;
+
+		start = high;
+		if (!keys_superblock_reserve(sb->path, &high, &slot)) {
+			s_warning("DHT cannot reserve DB keys: %m");
+			/* Existing values can still be restored and updated. */
+		}
+	}
+
+	ZERO(&vs);
+	kd = keys_storage_open(sb->dir, sb->incore);
+	values_storage_open(&vs, sb->dir, sb->incore);
+
+	g_assert(kd != NULL);
+	g_assert(vs.value != NULL);
+	g_assert(vs.raw != NULL);
+
+	/*
+	 * Publish the private objects and range together.  The main thread
+	 * will take ownership before rebuilding its in-core key information.
+	 * Do not touch the objects again after the handoff.
+	 */
+
+	spinlock(&dht_sb_lck);
+	if (DHT_SB_STARTING == sb->state) {
+		sb->keys = kd;
+		sb->values = vs;
+		sb->next = start;
+		sb->high = high;
+		sb->slot = slot;
+		sb->state = DHT_SB_OPENED;
+		kd = NULL;
+		ZERO(&vs);
+	}
+	spinunlock(&dht_sb_lck);
+
+	dbmw_unref(&kd);
+	values_storage_discard(&vs);
+	return;
+
+failed:
+	s_warning_once_per(LOG_PERIOD_MINUTE,
+		"DHT cannot initialize superblock at \"%s\": %m", sb->path);
+}
+
+/**
+ * Background allocator job.  Once startup has completed, it deals with
+ * the superblock only and never accesses a live DHT database.
+ *
+ * jq deduplicates jobs with the same function and superblock argument.
+ * No allocator lock is held during an I/O operation.
+ */
+static void *
+keys_superblock_job(void *arg)
+{
+	struct dht_superblock *sb = arg;
+	enum superblock_state state;
+	uint64 high;
+	unsigned slot;
+
+	spinlock(&dht_sb_lck);
+	state = sb->state;
+	high = sb->high;
+	slot = sb->slot;
+	spinunlock(&dht_sb_lck);
+
+	if (DHT_SB_STARTING == state) {
+		keys_superblock_start(sb);
+	} else if (DHT_SB_ACTIVE == state) {
+		if (keys_superblock_reserve(sb->path, &high, &slot)) {
+			spinlock(&dht_sb_lck);
+			if (DHT_SB_ACTIVE == sb->state) {
+				sb->high = high;
+				sb->slot = slot;
+			}
+			spinunlock(&dht_sb_lck);
+		} else {
+			s_warning_once_per(LOG_PERIOD_MINUTE,
+				"DHT cannot reserve new DB keys (slot=%u, high=%s): %m",
+				slot, uint64_to_gstring(high));
+		}
+	}
+
+	return NULL;
+}
+
+/**
+ * Release one reference to the allocator session.  Normally the session
+ * is owned by the main thread, with an additional reference per queued or
+ * running job.  Any still-unpublished databases are discarded, not saved.
+ */
+static void
+keys_superblock_unref(struct dht_superblock *sb)
+{
+	bool last;
+
+	spinlock(&dht_sb_lck);
+	g_assert(sb->refs > 0);
+	last = 0 == --sb->refs;
+	spinunlock(&dht_sb_lck);
+
+	if (last) {
+		dbmw_unref(&sb->keys);
+		values_storage_discard(&sb->values);
+		HFREE_NULL(sb->dir);
+		HFREE_NULL(sb->path);
+		WFREE(sb);
+	}
+}
+
+/**
+ * Release the job reference after jq has removed the job identity.
+ * No particular notification thread is required.
+ */
+static void
+keys_superblock_done(void *unused, void *arg)
+{
+	(void) unused;
+	keys_superblock_unref(arg);
+}
+
+/**
+ * Submit an allocator job if the store has not been opened yet or the
+ * reserved range is low.  The queue itself prevents duplicate jobs.
+ * A refused submission has not consumed the reference.
+ */
+static void
+keys_superblock_schedule(struct dht_superblock *sb)
+{
+	bool need;
+
+	spinlock(&dht_sb_lck);
+	need = DHT_SB_STARTING == sb->state ||
+		(DHT_SB_ACTIVE == sb->state &&
+			sb->high - sb->next <= DHT_DBKEY_LOW &&
+			sb->high <= (uint64) -1 - DHT_DBKEY_RESERVE);
+	if (need)
+		sb->refs++;
+	spinunlock(&dht_sb_lck);
+
+	if (
+		need &&
+		!jq_insert_full(dbstore_job_queue(), keys_superblock_job,
+			sb, keys_superblock_done, sb)
+	)
+		keys_superblock_unref(sb);
+}
+
+/**
+ * Obtain a DB key for a new value from the already synchronized range.
+ * Never wait for a reservation.  Trigger replenishment before exhaustion.
+ *
+ * @return the new DB key, or 0 if no key can currently be allocated.
+ */
+uint64
+keys_allocate_dbkey(void)
+{
+	struct dht_superblock *sb = dht_sb;
+	uint64 key = 0;
+	bool refill;
+
+	g_assert(keys_db_active);
+	g_assert(sb != NULL);
+
+	spinlock(&dht_sb_lck);
+	g_assert(DHT_SB_ACTIVE == sb->state);
+	if (sb->next < sb->high)
+		key = sb->next++;
+	refill = sb->high - sb->next == DHT_DBKEY_LOW;
+	spinunlock(&dht_sb_lck);
+
+	if (refill)
+		keys_superblock_schedule(sb);
+
+	return key;
+}
+
+/**
+ * Main-thread handoff of the privately opened databases.  Only the main
+ * thread can change the live database pointers or rebuild the key index
+ * and quota accounting.  This first implementation retains the existing
+ * synchronous restoration; a later checkpoint will replace that traversal.
+ *
+ * Also retry failed initialization or reservation jobs periodically,
+ * without requiring another incoming STORE.
+ */
+static bool
+keys_superblock_periodic(void *unused)
+{
+	struct dht_superblock *sb = dht_sb;
+	struct values_storage vs;
+	dbmw_t *kd = NULL;
+	uint64 start = 0;
+
+	(void) unused;
+	ZERO(&vs);
+	g_assert(sb != NULL);
+
+	spinlock(&dht_sb_lck);
+	if (DHT_SB_OPENED == sb->state) {
+		kd = sb->keys;
+		vs = sb->values;
+		sb->keys = NULL;
+		ZERO(&sb->values);
+		start = sb->next;
+		sb->state = DHT_SB_ACTIVE;
+	}
+	spinunlock(&dht_sb_lck);
+
+	if (kd != NULL) {
+		dbmw_unref(&db_keydata);
+		db_keydata = kd;
+		values_storage_adopt(&vs);
+		/*
+		 * A newly initialized superblock was committed only after all
+		 * three databases were discarded.  There is nothing to restore.
+		 */
+		if (1 != start) {
+			keys_init_keyinfo(start);
+		} else {
+			gnet_stats_set_general(GNR_DHT_KEYS_HELD, 0);
+			gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
+			gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
+		}
+		keys_db_active = TRUE;
+
+		if (GNET_PROPERTY(dht_values_debug)) {
+			g_debug("DHT VALUES first allocated value DB-key will be %s",
+				uint64_to_string(start));
+		}
+	}
+
+	keys_superblock_schedule(sb);
+	return TRUE;
+}
+
+/**
+ * Begin a new allocator session with an asynchronous startup job.
+ * The copied configuration belongs to the session, not to settings or
+ * to the main thread's lifetime.
+ */
+static void
+keys_superblock_init(void)
+{
+	struct dht_superblock *sb;
+
+	g_assert(NULL == dht_sb);
+	g_assert(NULL == dht_sb_ev);
+	g_assert(!keys_db_active);
+
+	WALLOC0(sb);
+	sb->refs = 1;
+	sb->dir = h_strdup(settings_dht_db_dir());
+	sb->path = make_pathname(sb->dir, "dht_superblock");
+	sb->incore = GNET_PROPERTY(dht_storage_in_memory);
+	sb->state = DHT_SB_STARTING;
+	dht_sb = sb;
+
+	dht_sb_ev = cq_periodic_main_add(1000, keys_superblock_periodic, NULL);
+	keys_superblock_schedule(sb);
+}
+
+/**
+ * Close the allocator session without waiting for a job.  A running job
+ * may finish reserving IDs (which will simply be skipped next time), but
+ * cannot publish databases or limits to this closed session.
+ *
+ * @return TRUE if live databases have been adopted and can be saved.
+ */
+static bool
+keys_superblock_close(void)
+{
+	struct dht_superblock *sb = dht_sb;
+	bool persist = keys_db_active;
+
+	cq_periodic_remove(&dht_sb_ev);
+
+	spinlock(&dht_sb_lck);
+	sb->state = DHT_SB_CLOSED;
+	spinunlock(&dht_sb_lck);
+
+	dht_sb = NULL;
+	keys_db_active = FALSE;
+	keys_superblock_unref(sb);
+
+	return persist;
+}
+
+
+/**
  * Initialize local key management.
  */
 void G_COLD
 keys_init(void)
 {
 	size_t i;
-	dbstore_kv_t kv = { KUID_RAW_SIZE, NULL, sizeof(struct keydata), 0 };
-	dbstore_packing_t packing =
-		{ serialize_keydata, deserialize_keydata, NULL };
 
 	g_assert(NULL == keys_periodic_ev);
 	g_assert(NULL == keys);
@@ -1682,15 +2408,13 @@ keys_init(void)
 		offsetof(struct keyinfo, kuid), HASH_KEY_FIXED, KUID_RAW_SIZE);
 	install_periodic_kball(KBALL_FIRST);
 
-	db_keydata = dbstore_open(db_keywhat, settings_dht_db_dir(), db_keybase,
-		kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq,
-		GNET_PROPERTY(dht_storage_in_memory));
+	db_keydata = keys_storage_open(NULL, TRUE);
 
 	for (i = 0; i < N_ITEMS(decimation_factor); i++)
 		decimation_factor[i] = pow(KEYS_DECIMATION_BASE, i);
 
 	values_init();
-	keys_init_keyinfo();
+	keys_superblock_init();
 	keys_sync_ev = cq_periodic_main_add(KEYS_SYNC_PERIOD, keys_sync, NULL);
 
 	keys_compact_ev = cq_periodic_main_add(KEYS_COMPACT_PERIOD * 1000,
@@ -1857,9 +2581,14 @@ keys_free_kv(void *val, void *u_x)
 void G_COLD
 keys_close(void)
 {
-	values_close();
+	bool persist = keys_superblock_close();
 
-	dbstore_close(db_keydata, settings_dht_db_dir(), db_keybase);
+	values_close(persist);
+
+	if (persist)
+		dbstore_close(db_keydata, settings_dht_db_dir(), db_keybase);
+	else
+		dbmw_unref(&db_keydata);
 	db_keydata = NULL;
 
 	if (keys) {

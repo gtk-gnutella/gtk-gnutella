@@ -45,6 +45,8 @@
 
 void keys_init(void);
 void keys_close(void);
+bool keys_storage_ready(void);
+uint64 keys_allocate_dbkey(void);
 
 bool keys_exists(const kuid_t *key);
 bool keys_is_store_loaded(const kuid_t *id);

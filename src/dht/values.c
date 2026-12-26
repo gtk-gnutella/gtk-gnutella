@@ -175,13 +175,6 @@ struct valuedata {
 };
 
 /**
- * Internal counter used to assign DB keys to the values we're storing.
- * These access keys are retrievable from another DB indexed by the primary
- * key of the value (see keys.c).
- */
-static uint64 valueid = 1;		/* 0 is not a valid key (used as marker) */
-
-/**
  * Total amount of values currently managed.
  */
 static int values_managed = 0;
@@ -1630,7 +1623,9 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 			vd->original = FALSE;
 		}
 
-		dbkey = valueid++;
+		dbkey = keys_allocate_dbkey();
+		if (0 == dbkey)
+			return STORE_SC_DB_IO;	/* No durably reserved ID available */
 		vd->id = *v->id;				/* struct copy */
 		vd->cid = *cn->id;				/* struct copy */
 		vd->created = tm_time();		/* First time we see this value */
@@ -1903,6 +1898,11 @@ values_store(const knode_t *kn, const dht_value_t *v, bool token)
 	 * We can attempt to publish/remove the value.
 	 */
 
+	if (!keys_storage_ready()) {
+		status = STORE_SC_DB_IO;	/* Still opening/restoring storage */
+		goto done;
+	}
+
 	status =  0 == v->length ? values_remove(kn, v) : values_publish(kn, v);
 
 	g_assert_log(dbmw_count(db_rawdata) == (size_t) values_managed,
@@ -2089,16 +2089,6 @@ values_reload(void *key, void *value, size_t u_len, void *data)
 	}
 
 	/*
-	 * New values we will store in the session must not supersede any existing
-	 * value from the older session.  Therefore, make sure the starting point
-	 * for newly allocated DB keys is one higher than the largest DB key we
-	 * are keeping in the database.
-	 */
-
-	if (*dbk >= valueid)
-		valueid = *dbk + 1;		/* Update next allocated DB key */
-
-	/*
 	 * Add the value to the key and update quota statistics as we would when
 	 * receiving a DHT publish request.
 	 */
@@ -2157,17 +2147,87 @@ values_sync(void)
 }
 
 /**
- * Initialize values management.
+ * Open or create the two value databases.  A NULL directory requests
+ * temporary in-core databases, used before the startup job has finished.
+ * No global database pointer is modified here: the caller owns the result.
+ */
+void
+values_storage_open(struct values_storage *vs, const char *dir, bool incore)
+{
+	dbstore_kv_t value_kv =
+		{ sizeof(uint64), NULL, sizeof(struct valuedata), 0 };
+	dbstore_kv_t raw_kv = { sizeof(uint64), NULL, DHT_VALUE_MAX_LEN, 0 };
+	dbstore_packing_t value_packing =
+		{ serialize_valuedata, deserialize_valuedata, NULL };
+	dbstore_packing_t no_packing = { NULL, NULL, NULL };
+
+	g_assert(NULL == vs->value);
+	g_assert(NULL == vs->raw);
+
+	if (NULL == dir) {
+		vs->value = dbstore_create(db_valwhat, NULL,
+			db_valbase, value_kv, value_packing, VALUES_DB_CACHE_SIZE,
+			uint64_mem_hash, uint64_mem_eq, TRUE);
+		vs->raw = dbstore_create(db_rawwhat, NULL,
+			db_rawbase, raw_kv, no_packing, RAW_DB_CACHE_SIZE,
+			uint64_mem_hash, uint64_mem_eq, TRUE);
+	} else {
+		vs->value = dbstore_open(db_valwhat, dir,
+			db_valbase, value_kv, value_packing, VALUES_DB_CACHE_SIZE,
+			uint64_mem_hash, uint64_mem_eq, incore);
+		vs->raw = dbstore_open(db_rawwhat, dir,
+			db_rawbase, raw_kv, no_packing, RAW_DB_CACHE_SIZE,
+			uint64_mem_hash, uint64_mem_eq, incore);
+	}
+}
+
+/**
+ * Durably discard both persisted value databases before initializing a
+ * new superblock.  Called only by the startup job, with no open handles.
+ */
+bool
+values_storage_reset(const char *dir)
+{
+	return dbstore_reset(dir, db_valbase) && dbstore_reset(dir, db_rawbase);
+}
+
+/**
+ * Close unpublished databases without saving temporary in-core contents.
+ */
+void
+values_storage_discard(struct values_storage *vs)
+{
+	dbmw_unref(&vs->value);
+	dbmw_unref(&vs->raw);
+}
+
+/**
+ * Replace the empty startup databases with the privately opened ones.
+ * Only the main thread may change the live database pointers.
+ */
+void
+values_storage_adopt(struct values_storage *vs)
+{
+	g_assert(0 == values_managed);
+	g_assert(vs->value != NULL);
+	g_assert(vs->raw != NULL);
+
+	dbmw_unref(&db_valuedata);
+	dbmw_unref(&db_rawdata);
+	db_valuedata = vs->value;
+	db_rawdata = vs->raw;
+	vs->value = vs->raw = NULL;
+}
+
+/**
+ * Initialize values management with empty, temporary value databases.
+ * The persisted databases are opened by the startup job and adopted later.
  */
 void G_COLD
 values_init(void)
 {
-	dbstore_kv_t value_kv =
-		{ sizeof(uint64), NULL, sizeof(struct valuedata), 0 };
-	dbstore_kv_t raw_kv		= { sizeof(uint64), NULL, DHT_VALUE_MAX_LEN, 0 };
-	dbstore_kv_t expired_kv	= { 2 * KUID_RAW_SIZE, NULL, 0, 0 };
-	dbstore_packing_t value_packing =
-		{ serialize_valuedata, deserialize_valuedata, NULL };
+	struct values_storage vs;
+	dbstore_kv_t expired_kv = { 2 * KUID_RAW_SIZE, NULL, 0, 0 };
 	dbstore_packing_t no_packing = { NULL, NULL, NULL };
 
 	g_assert(NULL == db_valuedata);
@@ -2179,14 +2239,9 @@ values_init(void)
 	g_assert(NULL == values_expire_ev);
 	g_assert(NULL == values_compact_ev);
 
-	db_valuedata = dbstore_open(db_valwhat, settings_dht_db_dir(),
-		db_valbase, value_kv, value_packing, VALUES_DB_CACHE_SIZE,
-		uint64_mem_hash, uint64_mem_eq,
-		GNET_PROPERTY(dht_storage_in_memory));
-
-	db_rawdata = dbstore_open(db_rawwhat, settings_dht_db_dir(), db_rawbase,
-		raw_kv, no_packing, RAW_DB_CACHE_SIZE, uint64_mem_hash, uint64_mem_eq,
-		GNET_PROPERTY(dht_storage_in_memory));
+	ZERO(&vs);
+	values_storage_open(&vs, NULL, TRUE);
+	values_storage_adopt(&vs);
 
 	db_expired = dbstore_create(db_expwhat, settings_dht_db_dir(), db_expbase,
 		expired_kv, no_packing, 0, kuid_pair_hash, kuid_pair_eq,
@@ -2255,16 +2310,8 @@ values_init_data(const hset_t *dbkeys)
 	 * Adjust database size.
 	 */
 
-	if (0 == values_managed)
-		valueid = 1;
-
 	if (!crash_was_restarted())
 		values_periodic_compact(NULL);
-
-	if (GNET_PROPERTY(dht_values_debug)) {
-		g_debug("DHT VALUES first allocated value DB-key will be %s",
-			uint64_to_string(valueid));
-	}
 }
 
 static void
@@ -2281,10 +2328,15 @@ expired_free_k(const void *key, void *u_data)
  * Close values management.
  */
 void G_COLD
-values_close(void)
+values_close(bool persist)
 {
-	dbstore_close(db_valuedata, settings_dht_db_dir(), db_valbase);
-	dbstore_close(db_rawdata, settings_dht_db_dir(), db_rawbase);
+	if (persist) {
+		dbstore_close(db_valuedata, settings_dht_db_dir(), db_valbase);
+		dbstore_close(db_rawdata, settings_dht_db_dir(), db_rawbase);
+	} else {
+		dbmw_unref(&db_valuedata);
+		dbmw_unref(&db_rawdata);
+	}
 	dbstore_delete(db_expired);
 	db_valuedata = db_rawdata = db_expired = NULL;
 	acct_net_free_null(&values_per_ip);
