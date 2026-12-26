@@ -931,29 +931,77 @@ kuid_pair_was_republished(const kuid_t *key, const kuid_t *skey)
 }
 
 /**
- * Get valuedata from database.
+ * Copy valuedata from the database into caller-owned storage.
+ *
+ * Release the record lock before returning: the caller may need to
+ * access the key or raw data databases, or re-enter the values layer.
+ * Valuedata contains no pointers requiring a deep copy.
+ *
+ * @param dbkey	the 64-bit DB key
+ * @param vd	where to copy the valuedata
+ *
+ * @return TRUE if the valuedata could be retrieved.
  */
-static struct valuedata *
-get_valuedata(uint64 dbkey)
+static bool
+get_valuedata(uint64 dbkey, struct valuedata *vd)
 {
-	struct valuedata *vd;
+	const struct valuedata *data;
+	size_t length;
+	bool ioerr;
 
-	vd = dbmw_read(db_valuedata, &dbkey, NULL);
-
-	if (vd == NULL) {
-		if (dbmw_has_ioerr(db_valuedata)) {
-			s_warning_once_per(LOG_PERIOD_MINUTE,
-				"DBMW \"%s\" I/O error, bad things could happen...",
-				dbmw_name(db_valuedata));
-		} else {
-			s_warning_once_per(LOG_PERIOD_SECOND,
-				"value for DB-key %s exists but not found in DBMW \"%s\"",
-				uint64_to_string(dbkey), dbmw_name(db_valuedata));
-		}
-		return NULL;
+	data = dbmw_read_lock(db_valuedata, &dbkey, &length);
+	if (data != NULL) {
+		g_assert(length == sizeof *vd);
+		*vd = *data;
+		dbmw_key_unlock(db_valuedata, &dbkey);
+		return TRUE;
 	}
 
-	return vd;
+	ioerr = errno != 0 && dbmw_get_ioerr(db_valuedata) != 0;
+	dbmw_key_unlock(db_valuedata, &dbkey);	/* Locked even on failure */
+
+	if (ioerr) {
+		s_warning_once_per(LOG_PERIOD_MINUTE,
+			"DBMW \"%s\" I/O error, bad things could happen...",
+			dbmw_name(db_valuedata));
+	} else {
+		s_warning_once_per(LOG_PERIOD_SECOND,
+			"value for DB-key %s exists but not found in DBMW \"%s\"",
+			uint64_to_string(dbkey), dbmw_name(db_valuedata));
+	}
+
+	return FALSE;
+}
+
+/**
+ * Write caller-owned data to either the value or raw data database.
+ *
+ * The main thread is the sole writer of live DHT records.  Lock only
+ * the target DBMW, for the duration of this unconditional write.
+ * No preliminary lookup of the key is warranted.
+ */
+static void
+values_db_write(dbmw_t *dw, const uint64 *dbkey, void *data, size_t length)
+{
+	dbmw_lock(dw);
+	dbmw_write(dw, dbkey, data, length);
+	dbmw_unlock(dw);
+}
+
+/**
+ * Delete a record from either the value or raw data database.
+ *
+ * The main thread is the sole writer of live DHT records.  As with
+ * values_db_write(), this routine locks only its target DBMW.
+ * The exclusive startup traversal is a special case where the caller
+ * already holds a lock on another DBMW.
+ */
+static void
+values_db_delete(dbmw_t *dw, const uint64 *dbkey)
+{
+	dbmw_lock(dw);
+	dbmw_delete(dw, dbkey);
+	dbmw_unlock(dw);
 }
 
 /**
@@ -974,8 +1022,8 @@ delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd)
 
 	keys_remove_value(&vd->id, &vd->cid, dbkey);
 
-	dbmw_delete(db_rawdata, &dbkey);
-	dbmw_delete(db_valuedata, &dbkey);
+	values_db_delete(db_rawdata, &dbkey);
+	values_db_delete(db_valuedata, &dbkey);
 }
 
 /**
@@ -987,16 +1035,15 @@ delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd)
 static void
 delete_valuedata(uint64 dbkey, bool has_expired)
 {
-	const struct valuedata *vd;
+	struct valuedata vd;
 
-	vd = get_valuedata(dbkey);
-	if (NULL == vd)
+	if (!get_valuedata(dbkey, &vd))
 		return;			/* I/O error or corrupted data */
 
 	if (has_expired)
-		kuid_pair_has_expired(&vd->id, &vd->cid);
+		kuid_pair_has_expired(&vd.id, &vd.cid);
 
-	delete_valuedata_at_key(dbkey, vd);
+	delete_valuedata_at_key(dbkey, &vd);
 }
 
 /**
@@ -1145,18 +1192,19 @@ values_unexpire(uint64 dbkey)
 bool
 values_has_expired(uint64 dbkey, time_t now, time_t *expire)
 {
-	struct valuedata *vd;
+	struct valuedata vd;
+	bool found;
 
-	vd = get_valuedata(dbkey);
+	found = get_valuedata(dbkey, &vd);
 
 	if (expire != NULL)
-		*expire = NULL == vd ? 0 : vd->expire;
+		*expire = found ? vd.expire : 0;
 
-	if (NULL == vd)
+	if (!found)
 		return FALSE;		/* I/O error or corrupted database */
 
-	if (delta_time(now, vd->expire) >= 0)  {
-		values_expire(dbkey, vd);
+	if (delta_time(now, vd.expire) >= 0)  {
+		values_expire(dbkey, &vd);
 		return TRUE;
 	}
 
@@ -1470,17 +1518,18 @@ values_remove(const knode_t *kn, const dht_value_t *v)
 	 */
 
 	if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		struct valuedata *vd = get_valuedata(dbkey);
-		if (vd) {
-			g_assert(kuid_eq(&vd->id, v->id));		/* Primary key */
-			g_assert(kuid_eq(&vd->cid, cn->id));	/* Secondary key */
+		struct valuedata vd;
+
+		if (get_valuedata(dbkey, &vd)) {
+			g_assert(kuid_eq(&vd.id, v->id));		/* Primary key */
+			g_assert(kuid_eq(&vd.cid, cn->id));	/* Secondary key */
 
 			g_debug("DHT STORE creator %s deleting %u-byte %s value %s"
 				" (life %s)",
-				kuid_to_hex_string(cn->id), vd->length,
-				dht_value_type_to_string(vd->type),
+				kuid_to_hex_string(cn->id), vd.length,
+				dht_value_type_to_string(vd.type),
 				kuid_to_hex_string2(v->id),
-				short_time_ascii(delta_time(tm_time(), vd->created)));
+				short_time_ascii(delta_time(tm_time(), vd.created)));
 		}
 	}
 
@@ -1583,8 +1632,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 {
 	uint64 dbkey;
 	const char *what;
-	struct valuedata *vd = NULL;
-	struct valuedata new_vd;
+	struct valuedata vd;
 	bool check_data = FALSE;
 
 	/*
@@ -1602,8 +1650,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 		if (acceptable != STORE_SC_OK)
 			return acceptable;
 
-		vd = &new_vd;
-		ZERO(&new_vd);
+		ZERO(&vd);
 
 		/*
 		 * We don't have the value, but if this is not an original, we
@@ -1616,23 +1663,23 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 				gnet_stats_inc_general(GNR_DHT_REJECTED_VALUE_ON_CREATOR);
 				return STORE_SC_BAD_CREATOR;
 			}
-			vd->original = TRUE;
+			vd.original = TRUE;
 		} else {
 			if (kuid_pair_was_expired(kn->id, cn->id))
 				goto expired;
-			vd->original = FALSE;
+			vd.original = FALSE;
 		}
 
 		dbkey = keys_allocate_dbkey();
 		if (0 == dbkey)
 			return STORE_SC_DB_IO;	/* No durably reserved ID available */
-		vd->id = *v->id;				/* struct copy */
-		vd->cid = *cn->id;				/* struct copy */
-		vd->created = tm_time();		/* First time we see this value */
-		vd->publish = vd->created;
-		fill_valuedata(vd, cn, v);
+		vd.id = *v->id;				/* struct copy */
+		vd.cid = *cn->id;				/* struct copy */
+		vd.created = tm_time();		/* First time we see this value */
+		vd.publish = vd.created;
+		fill_valuedata(&vd, cn, v);
 
-		keys_add_value(v->id, cn->id, dbkey, vd->expire);
+		keys_add_value(v->id, cn->id, dbkey, vd.expire);
 
 		values_managed++;
 		gnet_stats_inc_general(GNR_DHT_VALUES_HELD);
@@ -1640,9 +1687,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 	} else {
 		bool is_original = kuid_eq(kn->id, v->creator->id);
 
-		vd = get_valuedata(dbkey);
-
-		if (NULL == vd)
+		if (!get_valuedata(dbkey, &vd))
 			return STORE_SC_DB_IO;		/* I/O error or corrupted DB */
 
 		/*
@@ -1650,8 +1695,8 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 		 * management is wrong and we messed up severely somewhere.
 		 */
 
-		g_assert(kuid_eq(&vd->id, v->id));				/* Primary key */
-		g_assert(kuid_eq(&vd->cid, v->creator->id));	/* Secondary key */
+		g_assert(kuid_eq(&vd.id, v->id));				/* Primary key */
+		g_assert(kuid_eq(&vd.cid, v->creator->id));	/* Secondary key */
 
 		/*
 		 * If it's not republished by the creator, then it's a replication
@@ -1662,18 +1707,18 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 		 */
 
 		if (!is_original) {
-			if (v->type != vd->type) {
+			if (v->type != vd.type) {
 				what = "DHT value type";
 				goto mismatch;
 			}
 			if (
-				v->major != vd->value_major ||
-				v->minor != vd->value_minor
+				v->major != vd.value_major ||
+				v->minor != vd.value_minor
 			) {
 				what = "value format version";
 				goto mismatch;
 			}
-			if (v->length != vd->length) {
+			if (v->length != vd.length) {
 				what = "value length";
 				goto mismatch;
 			}
@@ -1692,28 +1737,28 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 			 * when we had an original value already, not second-hand info.
 			 */
 
-			if (vd->original && vd->vcode.u32 != cn->vcode.u32) {
+			if (vd.original && vd.vcode.u32 != cn->vcode.u32) {
 				what = "creator's vendor code";
 				goto mismatch;
 			}
 
 			if (GNET_PROPERTY(dht_storage_debug) > 1)
 				g_debug("DHT STORE creator superseding old %u-byte %s value "
-					"with %s", vd->length, dht_value_type_to_string(vd->type),
+					"with %s", vd.length, dht_value_type_to_string(vd.type),
 					dht_value_to_string(v));
 
 			/*
 			 * Update statistics before changing the old valuedata structure.
 			 */
 
-			value_count_republish(vd);
+			value_count_republish(&vd);
 
-			vd->original = TRUE;
-			fill_valuedata(vd, cn, v);
+			vd.original = TRUE;
+			fill_valuedata(&vd, cn, v);
 
 			values_unexpire(dbkey);
-			kuid_pair_was_republished(&vd->id, &vd->cid);
-			keys_update_value(&vd->id, &vd->cid, vd->expire);
+			kuid_pair_was_republished(&vd.id, &vd.cid);
+			keys_update_value(&vd.id, &vd.cid, vd.expire);
 		}
 	}
 
@@ -1723,12 +1768,13 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 
 	if (check_data) {
 		size_t length;
-		void *data;
+		const void *data;
 
 		if (values_has_expired(dbkey, tm_time(), NULL))
 			goto expired;
 
-		data = dbmw_read(db_rawdata, &dbkey, &length);
+		/* The thread-private payload is only used within this block. */
+		data = dbmw_read_private(db_rawdata, &dbkey, &length);
 
 		if G_UNLIKELY(NULL == data) {
 			s_warning_once_per(LOG_PERIOD_MINUTE,
@@ -1737,7 +1783,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 			return STORE_SC_DB_IO;		/* I/O error or corrupted DB */
 		}
 
-		if (length != vd->length) {
+		if (length != vd.length) {
 			/*
 			 * Our bookkeeping is faulty, or the data has been corrupted.
 			 */
@@ -1746,19 +1792,19 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 				"DBMW \"%s\" inconsistent length %u for %s in DB (expected %zu) "
 				"for key %s, published %s ago by %s -- "
 				"%s() aborted and data cleared",
-				dbmw_name(db_rawdata), vd->length,
-				dht_value_type_to_string(vd->type), length,
-				kuid_to_hex_string(&vd->id),
-				compact_time(delta_time(tm_time(), vd->publish)),
-				host_addr_port_to_string(vd->addr, vd->port),
+				dbmw_name(db_rawdata), vd.length,
+				dht_value_type_to_string(vd.type), length,
+				kuid_to_hex_string(&vd.id),
+				compact_time(delta_time(tm_time(), vd.publish)),
+				host_addr_port_to_string(vd.addr, vd.port),
 				G_STRFUNC
 			);
 
-			delete_valuedata_at_key(dbkey, vd);
+			delete_valuedata_at_key(dbkey, &vd);
 			return STORE_SC_DB_IO;		/* I/O error or corrupted DB */
 		}
 
-		g_assert(v->length == vd->length);	/* Ensured by preceding code */
+		g_assert(v->length == vd.length);	/* Ensured by preceding code */
 
 		if (0 != memcmp(data, v->data, v->length)) {
 			if (GNET_PROPERTY(dht_storage_debug) > 15) {
@@ -1776,18 +1822,19 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 		 * and we're done.
 		 */
 
-		value_count_replication(vd);
+		value_count_replication(&vd);
 	} else {
 		/*
 		 * We got either new data or something republished by the creator.
 		 */
 
-		g_assert(v->length == vd->length);	/* Ensured by preceding code */
+		g_assert(v->length == vd.length);	/* Ensured by preceding code */
 
-		dbmw_write(db_rawdata, &dbkey, deconstify_pointer(v->data), v->length);
+		values_db_write(db_rawdata, &dbkey,
+			deconstify_pointer(v->data), v->length);
 	}
 
-	dbmw_write(db_valuedata, &dbkey, PTRLEN(vd));
+	values_db_write(db_valuedata, &dbkey, VARLEN(vd));
 
 	return STORE_SC_OK;
 
@@ -1797,11 +1844,11 @@ mismatch:
 			what, dht_value_to_string(v), knode_to_string(kn),
 			knode_to_string2(v->creator));
 		g_debug("DHT STORE had (pk=%s, sk=%s) %s v%u.%u %u byte%s (%s)",
-			kuid_to_hex_string(&vd->id), kuid_to_hex_string2(&vd->cid),
-			dht_value_type_to_string(vd->type),
-			vd->value_major, vd->value_minor,
-			PLURAL(vd->length),
-			vd->original ? "original" : "copy");
+			kuid_to_hex_string(&vd.id), kuid_to_hex_string2(&vd.cid),
+			dht_value_type_to_string(vd.type),
+			vd.value_major, vd.value_minor,
+			PLURAL(vd.length),
+			vd.original ? "original" : "copy");
 	}
 
 	return STORE_SC_DATA_MISMATCH;
@@ -1932,18 +1979,17 @@ done:
 dht_value_t *
 values_get(uint64 dbkey, dht_value_type_t type)
 {
-	struct valuedata *vd;
+	struct valuedata vd;
 	void *vdata = NULL;
 	knode_t *creator;
 	dht_value_t *v;
 
 	g_assert(dbkey != 0);		/* 0 is a special marker, not a valid key */
 
-	vd = get_valuedata(dbkey);
-	if (vd == NULL)
+	if (!get_valuedata(dbkey, &vd))
 		return NULL;			/* DB failure */
 
-	if (type != DHT_VT_ANY && type != vd->type)
+	if (type != DHT_VT_ANY && type != vd.type)
 		return NULL;
 
 	/*
@@ -1955,8 +2001,8 @@ values_get(uint64 dbkey, dht_value_type_t type)
 	 * longer be returned.
 	 */
 
-	if (tm_time() >= vd->expire) {
-		values_expire(dbkey, vd);
+	if (tm_time() >= vd.expire) {
+		values_expire(dbkey, &vd);
 		return NULL;
 	}
 
@@ -1964,14 +2010,15 @@ values_get(uint64 dbkey, dht_value_type_t type)
 	 * OK, we have a value and its type matches.  Build the DHT value.
 	 */
 
-	vd->n_requests++;
-	dbmw_write(db_valuedata, &dbkey, PTRLEN(vd));
+	vd.n_requests++;
+	values_db_write(db_valuedata, &dbkey, VARLEN(vd));
 
-	if (vd->length) {
+	if (vd.length) {
 		size_t length;
-		void *data;
+		const void *data;
 
-		data = dbmw_read(db_rawdata, &dbkey, &length);
+		/* The thread-private payload is only used within this block. */
+		data = dbmw_read_private(db_rawdata, &dbkey, &length);
 
 		if G_UNLIKELY(NULL == data) {
 			s_warning_once_per(LOG_PERIOD_MINUTE,
@@ -1980,7 +2027,7 @@ values_get(uint64 dbkey, dht_value_type_t type)
 			return NULL;		/* I/O error or corrupted DB */
 		}
 
-		if (length != vd->length) {
+		if (length != vd.length) {
 			/*
 			 * Our bookkeeping is faulty, or the data has been corrupted.
 			 */
@@ -1989,26 +2036,26 @@ values_get(uint64 dbkey, dht_value_type_t type)
 				"DBMW \"%s\" inconsistent length %u for %s in DB (expected %zu) "
 				"for key %s, published %s ago by %s -- "
 				"%s() aborted and data cleared",
-				dbmw_name(db_rawdata), vd->length,
-				dht_value_type_to_string(vd->type), length,
-				kuid_to_hex_string(&vd->id),
-				compact_time(delta_time(tm_time(), vd->publish)),
-				host_addr_port_to_string(vd->addr, vd->port),
+				dbmw_name(db_rawdata), vd.length,
+				dht_value_type_to_string(vd.type), length,
+				kuid_to_hex_string(&vd.id),
+				compact_time(delta_time(tm_time(), vd.publish)),
+				host_addr_port_to_string(vd.addr, vd.port),
 				G_STRFUNC
 			);
 
-			delete_valuedata_at_key(dbkey, vd);
+			delete_valuedata_at_key(dbkey, &vd);
 			return NULL;
 		}
 
 		vdata = wcopy(data, length);
 	}
 
-	creator = knode_new(&vd->cid, 0, vd->addr, vd->port, vd->vcode,
-		vd->major, vd->minor);
+	creator = knode_new(&vd.cid, 0, vd.addr, vd.port, vd.vcode,
+		vd.major, vd.minor);
 
-	v = dht_value_make(creator, &vd->id, vd->type,
-		vd->value_major, vd->value_minor, vdata, vd->length);
+	v = dht_value_make(creator, &vd.id, vd.type,
+		vd.value_major, vd.value_minor, vdata, vd.length);
 
 	knode_free(creator);
 	return v;
@@ -2100,7 +2147,7 @@ values_reload(void *key, void *value, size_t u_len, void *data)
 	return FALSE;		/* Keep value entry */
 
 delete_value:
-	dbmw_delete(db_rawdata, dbk);
+	values_db_delete(db_rawdata, dbk);
 	return TRUE;
 }
 
@@ -2150,6 +2197,7 @@ values_sync(void)
  * Open or create the two value databases.  A NULL directory requests
  * temporary in-core databases, used before the startup job has finished.
  * No global database pointer is modified here: the caller owns the result.
+ * Both DBMW objects are made thread-safe before being used by the DHT.
  */
 void
 values_storage_open(struct values_storage *vs, const char *dir, bool incore)
@@ -2179,6 +2227,9 @@ values_storage_open(struct values_storage *vs, const char *dir, bool incore)
 			db_rawbase, raw_kv, no_packing, RAW_DB_CACHE_SIZE,
 			uint64_mem_hash, uint64_mem_eq, incore);
 	}
+
+	dbmw_thread_safe(vs->value);
+	dbmw_thread_safe(vs->raw);
 }
 
 /**
@@ -2278,6 +2329,10 @@ values_init_data(const hset_t *dbkeys)
 	 * When we are called, the keys have been reloaded from the database
 	 * and we now have to insert the values in the keys by looking only at
 	 * the specified DB keys.
+	 *
+	 * This is still an exclusive startup operation: no background job
+	 * may access these DBMW objects while the callbacks access several
+	 * databases from within a strict traversal.
 	 */
 
 	dbmw_foreach_remove(db_valuedata, values_reload,
