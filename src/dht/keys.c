@@ -2081,13 +2081,15 @@ keys_superblock_read(const char *path, uint64 *high, unsigned *slot)
 			g_debug("DHT superblock at %s flagged as invalid", path);
 		else {
 			const struct dht_superblock_slot *s = &disk.slots[*slot];
+			uint64 secs = peek_be64(s->seconds);
 
 			g_debug("DHT superblock at %s: %s slot=%u, high=%s, "
-				"written at %s.%09u",
+				"written at %s.%09u (%s ago)",
 				path, DHT_SB_RECOVER == status ? "surviving" : "latest",
 				*slot, uint64_to_gstring(*high),
-				uint64_to_string(peek_be64(s->seconds)),
-				peek_be32(s->nanoseconds));
+				uint64_to_string(secs),
+				peek_be32(s->nanoseconds),
+				compact_time(delta_time(tm_time(), secs)));
 		}
 	}
 
