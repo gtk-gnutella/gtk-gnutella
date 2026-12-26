@@ -839,6 +839,24 @@ dbmw_map(const dbmw_t *dw)
 }
 
 /**
+ * Get the modification time of the underlying DBMAP.
+ *
+ * This does not flush the DBMW cache, so unflushed mutations are not
+ * reflected in the result.  Leave synchronization to the DBMAP layer:
+ * there is no need to acquire the cache lock to inspect its metadata.
+ *
+ * @return TRUE on success, FALSE with errno set on error.  On failure,
+ * the supplied time is left untouched.
+ */
+bool
+dbmw_mtime(const dbmw_t *dw, time_t *mtime)
+{
+	dbmw_check(dw);
+
+	return dbmap_mtime(dw->dm, mtime);
+}
+
+/**
  * @return name of DBMW.
  */
 const char *

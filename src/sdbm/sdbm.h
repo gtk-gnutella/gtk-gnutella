@@ -89,6 +89,7 @@ void sdbm_clearerr(DBM *);
 int sdbm_dirfno(DBM *);
 int sdbm_pagfno(DBM *);
 int sdbm_datfno(DBM *);
+bool sdbm_mtime(DBM *, time_t *);
 bool sdbm_is_storable(size_t, size_t);
 void sdbm_set_name(DBM *, const char *);
 const char *sdbm_name(const DBM *);

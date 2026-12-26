@@ -55,6 +55,7 @@
 #include "pslist.h"
 #include "stringify.h"			/* For compact_time() */
 #include "thread.h"
+#include "tm.h"
 #include "unsigned.h"			/* For size_is_non_negative() */
 #include "vmm.h"				/* For vmm_trap_page() */
 #include "walloc.h"
@@ -81,6 +82,7 @@ struct dbmap {
 		struct {
 			map_t *map;
 			dbmap_datum_t *returned;	/* Lookup buffers by thread ID */
+			time_t mtime;			/* Time of last map mutation */
 		} m;
 		struct {
 			DBM *sdbm;
@@ -824,6 +826,57 @@ dbmap_map_unlock(const dbmap_t *dm)
 }
 
 /**
+ * Record the time of a successful mutation of a memory-backed DBMAP.
+ * The caller holds the map lock if the DBMAP is thread-safe.  Fetch
+ * the wall-clock time without updating the global cached time.
+ */
+static inline void
+dbmap_map_modified(dbmap_t *dm)
+{
+	/*
+	 * It's OK to use the cached time since we are at the second granularity
+	 * here. The time thread periodically refreshes the cached value every
+	 * second in the background.
+	 */
+
+	dm->u.m.mtime = tm_time();
+}
+
+/**
+ * Get the latest modification time of the DB map.
+ *
+ * For a disk-backed map, return the latest file modification time,
+ * without flushing dirty pages.  For a memory map, return the time
+ * of the last successful mutation through DBMAP, or zero if none
+ * has been recorded.  Changes made directly to an underlying map
+ * are not tracked.
+ *
+ * @return TRUE on success, FALSE with errno set on error.  On failure,
+ * the supplied time is left untouched.
+ */
+bool
+dbmap_mtime(const dbmap_t *dm, time_t *mtime)
+{
+	dbmap_check(dm);
+	g_assert(mtime != NULL);
+
+	switch (dm->type) {
+	case DBMAP_MAP:
+		dbmap_map_lock(dm);
+		*mtime = dm->u.m.mtime;
+		dbmap_map_unlock(dm);
+		return TRUE;
+	case DBMAP_SDBM:
+		return sdbm_mtime(dm->u.s.sdbm, mtime);
+	case DBMAP_MAXTYPE:
+		g_assert_not_reached();
+	}
+
+	errno = EINVAL;
+	return FALSE;
+}
+
+/**
  * Insert a key/value pair in the DB map.
  * A zero length stores an empty value, even when value.data is NULL.
  *
@@ -865,6 +918,7 @@ dbmap_insert(dbmap_t *dm, const void *key, dbmap_datum_t value)
 
 				map_insert(dm->u.m.map, dkey, d);
 			}
+			dbmap_map_modified(dm);
 			dbmap_map_unlock(dm);
 		}
 		break;
@@ -922,6 +976,7 @@ dbmap_remove(dbmap_t *dm, const void *key)
 				if (d->data != NULL)
 					wfree(d->data, d->len);
 				WFREE(d);
+				dbmap_map_modified(dm);
 			}
 			dbmap_map_unlock(dm);
 		}
@@ -1599,8 +1654,12 @@ dbmap_foreach_remove_internal(const dbmap_t *dm, dbmap_cbr_t cbr,
 	case DBMAP_MAP:
 		{
 			ctx.dm = dm;
+			dbmap_map_lock(dm);
 			deleted = map_foreach_remove(dm->u.m.map,
 				dbmap_foreach_remove_trampoline, &ctx);
+			if (deleted != 0)
+				dbmap_map_modified(deconstify_pointer(dm));
+			dbmap_map_unlock(dm);
 		}
 		break;
 	case DBMAP_SDBM:
@@ -1979,7 +2038,10 @@ dbmap_clear_extended(dbmap_t *dm, bool *discarded)
 
 	switch (dm->type) {
 	case DBMAP_MAP:
-		map_foreach_remove(dm->u.m.map, free_kv_remove, dm);
+		dbmap_map_lock(dm);
+		if (0 != map_foreach_remove(dm->u.m.map, free_kv_remove, dm))
+			dbmap_map_modified(dm);
+		dbmap_map_unlock(dm);
 		cleared = ok = TRUE;
 		break;
 	case DBMAP_SDBM:
