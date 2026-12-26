@@ -1870,6 +1870,24 @@ keys_storage_ready(void)
 }
 
 /**
+ * Is persistent storage still owned by a DHT session?
+ *
+ * After keys_close(), an owner can remain until outstanding storage jobs
+ * and reclamation tasks have released their references.
+ */
+bool
+keys_storage_pending(void)
+{
+	bool pending;
+
+	spinlock(&dht_sb_lck);
+	pending = dht_sb_owner != NULL;
+	spinunlock(&dht_sb_lck);
+
+	return pending;
+}
+
+/**
  * Open the key database, independently from the live database pointer.
  * A NULL directory requests an empty, temporary in-core database.
  * Mark the DBMW thread-safe before any DHT access to its cache.

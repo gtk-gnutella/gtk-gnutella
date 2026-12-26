@@ -258,7 +258,7 @@ struct other_size {
 	uint64 size;				/**< Its own size estimate */
 };
 
-static bool initialized;		/**< Whether dht_init() was called */
+static bool initialized;		/**< Runtime initialization allowed */
 static enum dht_bootsteps old_boot_status = DHT_BOOT_NONE;
 
 static struct kbucket *root = NULL;	/**< The root of the routing table tree. */
@@ -1561,7 +1561,7 @@ dht_initialize(bool post_init)
 	size_t i;
 
 	if (!initialized)
-		return;				/* dht_init() not called yet */
+		return;				/* Before dht_init() or after final close */
 
 	if (!dht_enabled()) {
 		/* UDP or DHT not both enabled */
@@ -4896,6 +4896,10 @@ dht_close(bool exiting)
 {
 	size_t i;
 
+	/* Prevent late callbacks from reinitializing the DHT on exit. */
+	if (exiting)
+		initialized = FALSE;
+
 	/*
 	 * If the DHT was never initialized, there's nothing to close.
 	 */
@@ -4943,6 +4947,15 @@ dht_close(bool exiting)
 
 	ZERO(&stats);			/* Clear all stats */
 	gnet_prop_set_guint32_val(PROP_DHT_BOOT_STATUS, DHT_BOOT_NONE);
+}
+
+/**
+ * Is DHT storage still in use, even after dht_close() was called?
+ */
+bool
+dht_storage_pending(void)
+{
+	return keys_storage_pending();
 }
 
 /***
