@@ -885,17 +885,15 @@ qlock_grab_recursive_try(qlock_t *q, const char *file, unsigned line)
 }
 
 /**
- * Grab qlock from said location, only if available.
+ * Attempt to grab a qlock without accounting for it.
  *
  * @return whether we obtained the lock.
  */
-bool
-qlock_grab_try_from(qlock_t *q,
+static bool
+qlock_grab_try_no_account_from(qlock_t *q,
 	bool hidden, const char *file, unsigned line)
 {
 	bool locked;
-
-	qlock_check(q);
 
 	if (QLOCK_RECURSIVE_MAGIC == q->magic) {
 		locked = qlock_grab_recursive_try(q, file, line);
@@ -916,6 +914,24 @@ qlock_grab_try_from(qlock_t *q,
 			q->hidden = booleanize(hidden);
 	}
 
+	return locked;
+}
+
+/**
+ * Grab qlock from said location, only if available.
+ *
+ * @return whether we obtained the lock.
+ */
+bool
+qlock_grab_try_from(qlock_t *q,
+	bool hidden, const char *file, unsigned line)
+{
+	bool locked;
+
+	qlock_check(q);
+
+	locked = qlock_grab_try_no_account_from(q, hidden, file, line);
+
 	if G_LIKELY(!hidden && locked)
 		qlock_grab_account(q, file, line, NULL);
 
@@ -933,7 +949,8 @@ qlock_grab_swap_from(qlock_t *q, const void *plock,
 
 	qlock_check(q);
 
-	element = qlock_grab_no_account_from(q, TRUE, file, line);
+	/* The lock is tracked, but we need to account for it in swapped order. */
+	element = qlock_grab_no_account_from(q, FALSE, file, line);
 	qlock_grab_account_swap(q, file, line, plock, element);
 }
 
@@ -948,7 +965,7 @@ qlock_grab_swap_try_from(qlock_t *q, const void *plock,
 {
 	qlock_check(q);
 
-	if (qlock_grab_try_from(q, TRUE, file, line)) {
+	if (qlock_grab_try_no_account_from(q, FALSE, file, line)) {
 		qlock_grab_account_swap(q, file, line, plock, NULL);
 		return TRUE;
 	}
