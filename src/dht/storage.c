@@ -91,6 +91,13 @@ enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
  * The lock protects state, references, range, database pointers and
  * the recovery and scan handoffs.  Each worker owns its results until
  * it hands them off to the main thread.
+ *
+ * Once opened, the session owns the original K/V/R references.  The
+ * main thread uses those handles until close.  All background access
+ * to adopted databases is through the single-worker DBSTORE queue;
+ * the allocator job only accesses the superblock once active.
+ * The close job is queued behind all such database work.
+ *
  * The path, local KUID and storage configuration are immutable.
  * Never hold the lock across an I/O operation or a DBMW call.
  */
@@ -105,8 +112,9 @@ struct dht_storage {
 	uint64 high;					/**< Synchronized exclusive limit */
 	unsigned slot;					/**< Slot holding high */
 	unsigned refs;					/**< Reference count */
-	dbmw_t *keys;					/**< Unpublished or closing key database */
-	struct values_storage values;	/**< Unpublished or closing V/R */
+	dbmw_t *keys;					/**< Original K database reference */
+	struct values_storage values;	/**< Original V/R references */
+	bool persist;					/**< Adopted databases must be saved */
 	struct keys_recovery *recovery;	/**< Unpublished key index and quotas */
 	struct values_scan *scan;		/**< Scan in progress or to reclaim */
 	bgtask_t *scan_task;			/**< Main-thread reclamation task */
@@ -411,14 +419,32 @@ dht_storage_close_databases(dbmw_t **kd, struct values_storage *vs,
 }
 
 /**
- * Release one reference to the storage session.  The main thread
- * retains its reference until all its database handles are closed or
- * handed to a storage worker.  Each accepted job retains a reference
- * until its completion callback or the end of the task it hands over to.
+ * Release the session's database handles and any unadopted recovery data.
  *
- * Any still-unpublished databases are discarded, not saved.  Only after
- * all such handles have been released can another session open the
- * persistent files, even when the DHT was already re-enabled.
+ * Called by the close job, after all preceding DBSTORE jobs have finished
+ * accessing these databases.  If that job could not be queued, the last
+ * session reference performs the cleanup instead, when no users remain.
+ * Only adopted databases are persisted.
+ */
+static void
+dht_storage_dispose(dht_storage_t *ds)
+{
+	dht_storage_check(ds);
+
+	keys_recovery_free(&ds->recovery);
+	dht_storage_close_databases(&ds->keys, &ds->values,
+		ds->persist ? ds->dir : NULL);
+}
+
+/**
+ * Release one reference to the storage session.  The main thread
+ * retains its reference until all its database handles are detached
+ * and its logical state has been cleaned up.  Each accepted job retains
+ * a reference until its completion callback or the end of the task it
+ * hands over to.
+ *
+ * Only after the close job and all outstanding users have finished can
+ * another session open the persistent files.
  */
 void
 dht_storage_unref(dht_storage_t *ds)
@@ -441,9 +467,8 @@ dht_storage_unref(dht_storage_t *ds)
 	if (last) {
 		bool owner;
 
-		keys_recovery_free(&ds->recovery);
-		dbmw_unref(&ds->keys);
-		values_storage_discard(&ds->values);
+		/* In the normal case the close job has released these already. */
+		dht_storage_dispose(ds);
 
 		spinlock(&dht_st_lck);
 		owner = dht_st_owner == ds;
@@ -473,13 +498,35 @@ dht_storage_done(void *unused, void *arg)
 }
 
 /**
+ * Close the session's databases in the DBSTORE worker.
+ *
+ * The main thread is no longer using them and the single-worker queue
+ * has finished all previously submitted database work for this session.
+ * The completion callback releases the close job's session reference.
+ */
+static void *
+dht_storage_close_job(void *arg)
+{
+	dht_storage_t *ds = arg;
+
+	dht_storage_check(ds);
+	g_assert(!thread_is_main());
+	g_assert(DHT_STORAGE_CLOSED == ds->state);
+
+	if (GNET_PROPERTY(dht_storage_debug))
+		g_debug("DHT storage closing asynchronously (session=%p)", (void *) ds);
+
+	dht_storage_dispose(ds);
+	return NULL;
+}
+
+/**
  * Run the value expiration scan in the DBSTORE worker.  The scan operates
  * only on its own V reference, not on any live keyinfo or database globals.
  *
  * Drop that reference before handing the result back to the main thread.
- * If the session was closed while the scan was outstanding, the main
- * thread will have handed over the original K/V/R handles instead.  In
- * that case discard the candidates and persist/close those handles here.
+ * If the session was closed while the scan was outstanding, discard the
+ * candidates.  The separate close job follows us in the same queue.
  * The session reference is held until jq notifies completion, when it
  * can be handed over to the main-thread reclamation task.
  */
@@ -488,8 +535,6 @@ dht_storage_scan_job(void *arg)
 {
 	dht_storage_t *ds = arg;
 	struct values_scan *scan;
-	struct values_storage vs;
-	dbmw_t *kd = NULL;
 	bool active, closed;
 
 	dht_storage_check(ds);
@@ -506,23 +551,12 @@ dht_storage_scan_job(void *arg)
 	spinlock(&dht_st_lck);
 	ds->scan_running = FALSE;
 	closed = DHT_STORAGE_CLOSED == ds->state;
-	if (closed) {
-		kd = ds->keys;
-		vs = ds->values;
-		ds->keys = NULL;
-		ZERO(&ds->values);
+	if (closed)
 		ds->scan = NULL;
-	}
 	spinunlock(&dht_st_lck);
 
-	if (closed) {
+	if (closed)
 		values_scan_free(scan);
-		g_assert(kd != NULL);
-		if (GNET_PROPERTY(dht_storage_debug))
-			g_debug("DHT storage closing asynchronously (session=%p)",
-				(void *) ds);
-		dht_storage_close_databases(&kd, &vs, ds->dir);
-	}
 
 	return NULL;
 }
@@ -860,8 +894,7 @@ dht_storage_periodic(void *unused)
 		kd = ds->keys;
 		vs = ds->values;
 		recovery = ds->recovery;
-		ds->keys = NULL;
-		ZERO(&ds->values);
+		/* Keep the original handles in the session until close. */
 		ds->recovery = NULL;
 		start = ds->next;
 		ds->state = DHT_STORAGE_ACTIVE;
@@ -946,12 +979,13 @@ dht_storage_init(void)
 }
 
 /**
- * Close the storage session without waiting for a job.  A running allocator
- * job may finish reserving IDs, but cannot publish them to a closed session.
+ * Close the storage session without waiting for a job.
  *
- * If a DBMW scan is outstanding, atomically hand the original K/V/R handles
- * to that worker, which will close them after releasing its own reference.
- * Otherwise close the handles here, in the main thread.
+ * Detach the main thread from the adopted databases and queue their
+ * close after all outstanding DBSTORE work.  If recovery was published
+ * but not adopted, discard the recovered databases in that job instead.
+ * A startup job that has not published yet still owns its private data.
+ *
  * A completed candidate vector is no longer useful: cancel the reclamation
  * task if it owns the vector, otherwise discard the vector ourselves.
  *
@@ -964,28 +998,34 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 	dht_storage_t *ds = dht_st;
 	struct values_scan *scan = NULL;
 	bgtask_t *bt = NULL;
-	bool persist = dht_st_active;
+	bool close;
 
 	dht_storage_check(ds);
 
 	cq_periodic_remove(&dht_st_ev);
 
 	spinlock(&dht_st_lck);
-	if (ds->scan_running) {
-		g_assert(DHT_STORAGE_ACTIVE == ds->state);
-		g_assert(NULL == ds->keys);
-		g_assert(NULL == ds->values.value && NULL == ds->values.raw);
-		ds->keys = *kd;
-		ds->values = *vs;
+	if (DHT_STORAGE_ACTIVE == ds->state) {
+		g_assert(dht_st_active);
+		g_assert(ds->keys == *kd);
+		g_assert(ds->values.value == vs->value);
+		g_assert(ds->values.raw == vs->raw);
+		ds->persist = TRUE;
 		*kd = NULL;
 		ZERO(vs);
-	} else if (ds->scan_task != NULL) {
+	}
+	if (ds->scan_task != NULL) {
 		bt = ds->scan_task;	/* The task will dispose of its own scan */
-	} else {
+	} else if (!ds->scan_running) {
 		scan = ds->scan;
 		ds->scan = NULL;
 	}
 	ds->state = DHT_STORAGE_CLOSED;
+
+	close = ds->keys != NULL;
+	if (close)
+		ds->refs++;		/* Reference for the close job */
+
 	spinunlock(&dht_st_lck);
 
 	dht_storage_log_state(ds, DHT_STORAGE_CLOSED);
@@ -998,13 +1038,19 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 
 	values_scan_free(scan);
 
-	if (GNET_PROPERTY(dht_storage_debug)) {
-		g_debug("DHT storage closing (session=%p%s)", (void *) ds,
-			NULL == *kd && persist ? ", deferred to worker" : "");
-	}
+	/* Only the empty, temporary RAM databases can remain here. */
+	dht_storage_close_databases(kd, vs, NULL);
 
-	/* The scan worker may already own the three database handles. */
-	dht_storage_close_databases(kd, vs, persist ? ds->dir : NULL);
+	if (close) {
+		if (
+			!jq_insert_full(dbstore_job_queue(), dht_storage_close_job,
+				ds, dht_storage_done, ds)
+		) {
+			/* Only the last reference can safely close the databases. */
+			s_warning("DHT storage close job refused (session=%p)", (void *) ds);
+			dht_storage_unref(ds);
+		}
+	}
 
 	return ds;
 }

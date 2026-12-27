@@ -2689,8 +2689,8 @@ values_storage_discard(struct values_storage *vs)
 }
 
 /**
- * Detach the original references to the live V/R databases in the main
- * thread, for synchronous close or handoff to an outstanding storage job.
+ * Detach the live V/R database handles in the main thread.
+ * The storage session will close them after outstanding DBSTORE jobs.
  * No persistence or reference release takes place here.
  */
 void

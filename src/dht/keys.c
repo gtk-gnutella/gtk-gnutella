@@ -2051,8 +2051,8 @@ keys_free_kv(void *val, void *u_x)
 }
 
 /**
- * Close local key management.  Persistence is handed to the DBSTORE
- * worker when an expiration scan is outstanding; otherwise close as before.
+ * Close local key management.  The storage session persists the detached
+ * databases in the DBSTORE worker.
  */
 void G_COLD
 keys_close(void)
