@@ -755,7 +755,7 @@ dht_storage_compact(const dbmw_t *dw)
  * Submit an allocator job if the store has not been opened yet or the
  * reserved range is low.  Acquire exclusive ownership of the persistent
  * storage before scheduling the first startup job.  If a previous DHT
- * session still owns it, the next main callout will retry.
+ * session still owns it, the next startup callout will retry.
  *
  * The queue itself prevents duplicate jobs.  A refused submission has
  * not consumed the reference, nor does it release storage ownership.
@@ -801,7 +801,8 @@ dht_storage_schedule(dht_storage_t *ds)
 
 /**
  * Obtain a DB key for a new value from the already synchronized range.
- * Never wait for a reservation.  Trigger replenishment before exhaustion.
+ * Never wait for a reservation.  Trigger replenishment before exhaustion
+ * and retry on subsequent allocation attempts if the range remains low.
  *
  * @return the new DB key, or 0 if no key can currently be allocated.
  */
@@ -819,7 +820,7 @@ dht_storage_allocate_dbkey(void)
 	g_assert(DHT_STORAGE_ACTIVE == ds->state);
 	if (ds->next < ds->high)
 		key = ds->next++;
-	refill = ds->high - ds->next == DHT_DBKEY_LOW;
+	refill = ds->high - ds->next <= DHT_DBKEY_LOW;
 	spinunlock(&dht_st_lck);
 
 	if (refill)
@@ -833,8 +834,9 @@ dht_storage_allocate_dbkey(void)
  * job has already built its index and quota accounting, so only pointers
  * and statistics need updating here.
  *
- * Also retry failed initialization or reservation jobs periodically,
- * without requiring another incoming STORE.
+ * Retry failed initialization jobs and wait for any previous session to
+ * release persistent storage.  Stop polling once the store is adopted:
+ * subsequent reservations are driven by DB key allocation.
  */
 static bool
 dht_storage_periodic(void *unused)
@@ -847,6 +849,7 @@ dht_storage_periodic(void *unused)
 
 	dht_storage_check(ds);
 	g_assert(thread_is_main());	/* Only the main thread can adopt storage */
+	g_assert(!dht_st_active);
 
 	(void) unused;
 	ZERO(&vs);
@@ -903,6 +906,9 @@ dht_storage_periodic(void *unused)
 			g_debug("DHT VALUES first allocated value DB-key will be %s",
 				uint64_to_string(start));
 		}
+
+		dht_st_ev = NULL;
+		return FALSE;	/* No more polling once active */
 	}
 
 	dht_storage_schedule(ds);
