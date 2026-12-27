@@ -5252,7 +5252,8 @@ thread_cancel_test_element(struct thread_element *te)
 	/*
 	 * To cancel the thread, it must be cancelable, in a state where cancelling
 	 * is enabled, be cancelled (i.e. having received a cancel request), not
-	 * already exiting and not holding any registered lock.
+	 * already exiting and not holding any registered lock or waiting for
+	 * a lock that may already have been granted to us.
 	 *
 	 * This last property is interesting because it creates an implicit cancel
 	 * protection within critical sections, avoiding the need to change the
@@ -5264,6 +5265,7 @@ thread_cancel_test_element(struct thread_element *te)
 		te->cancelable &&
 		THREAD_CANCEL_ENABLE == te->cancl &&
 		0 == thread_element_lock_count(te) &&
+		0 == te->lock_grants &&
 		te->cancelled && !te->exit_started
 	)
 		thread_exit(THREAD_CANCELLED);
@@ -7736,7 +7738,13 @@ thread_lock_waiting_done(const void *element, const void *lock)
 	 */
 
 done:
-	thread_check_suspended_element(te, FALSE);
+	/*
+	 * Normal suspension must wait until the lock can be safely released
+	 * by thread_lock_got(), or until the next safe point.
+	 */
+
+	if G_UNLIKELY(te->suspend && thread_in_crash_mode())
+		thread_check_suspended_element(te, FALSE);
 }
 
 /**
@@ -9532,7 +9540,13 @@ retry:
 		 *		--RAM, 2016-06-19
 		 */
 
-		if (0 != thread_element_lock_count(te))
+		/*
+		 * Likewise, a queued lock may already have been granted without
+		 * appearing in the lock stack yet.  Keep the signal pending and
+		 * only check whether we have actually been unblocked.
+		 */
+
+		if (0 != thread_element_lock_count(te) || te->lock_grants != 0)
 			goto check_unblocked;
 
 		THREAD_UNLOCK(te);
