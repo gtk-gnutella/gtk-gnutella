@@ -1231,6 +1231,7 @@ qlock_reset(qlock_t *q)
 {
 	qlock_check(q);
 
+	qlock_clear_owner(q);
 	q->held = 0;
 	q->depth = 0;
 	q->waiters = 0;

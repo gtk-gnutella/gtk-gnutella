@@ -104,10 +104,10 @@ qlock_magic_is_good(const qlock_t * const q)
 #endif
 
 #define QLOCK_PLAIN_INIT \
-	{ QLOCK_PLAIN_MAGIC,	 0, 0, 0, 0, 0, QLOCK_WAITLIST }
+	{ QLOCK_PLAIN_MAGIC, (uint8) THREAD_INVALID_ID, 0, 0, 0, 0, QLOCK_WAITLIST }
 
 #define QLOCK_RECURSIVE_INIT \
-	{ QLOCK_RECURSIVE_MAGIC, 0, 0, 0, 0, 0, QLOCK_WAITLIST }
+	{ QLOCK_RECURSIVE_MAGIC, (uint8) THREAD_INVALID_ID, 0, 0, 0, 0, QLOCK_WAITLIST }
 
 /*
  * Internal.
@@ -196,7 +196,7 @@ void qlock_not_owned(const qlock_t *q, const char *file, unsigned line);
 #else	/* !SPINLOCK_DEBUG */
 
 #define qlock_direct(x) G_STMT_START {		\
-	(x)->lock = 1;							\
+	(x)->held = 1;							\
 } G_STMT_END
 
 #endif	/* SPINLOCK_DEBUG */
