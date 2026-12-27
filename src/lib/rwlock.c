@@ -214,10 +214,9 @@ rwlock_readers_record(rwlock_t *rw, const char *file, unsigned line)
  * Clear readership of current thread when it no longer holds the read-lock.
  */
 static void
-rwlock_readers_clear(rwlock_t *rw)
+rwlock_readers_clear(rwlock_t *rw, bool held)
 {
 	int stid = thread_small_id();
-	bool held = thread_lock_holds_as(rw, THREAD_LOCK_RLOCK);
 
 	rwlock_check(rw);
 
@@ -270,7 +269,7 @@ rwlock_readers_is_set(rwlock_t *rw, int n)
 }
 #else	/* !RWLOCK_READER_DEBUG && !RWLOCK_READSPOT_DEBUG */
 #define rwlock_readers_record(rw,f,l)
-#define rwlock_readers_clear(rw)
+#define rwlock_readers_clear(rw,h)
 #endif	/* RWLOCK_READER_DEBUG || RWLOCK_READSPOT_DEBUG */
 
 /**
@@ -1010,12 +1009,15 @@ rwlock_init(rwlock_t *rw)
 void
 rwlock_destroy(rwlock_t *rw)
 {
+	bool owned = FALSE;
+
 	rwlock_check(rw);
 
 	if (rw->waiters != 0 || rw->readers != 0 || rw->writers != 0) {
 		uint rwait = rw->writers - rw->write_waiters;
-		bool owned = rwlock_is_owned(rw);
 		bool need_carp = TRUE;
+
+		owned = rwlock_is_owned(rw);
 
 		if (owned)
 			need_carp = rw->waiters != 0 || rw->readers != 0 || rw->writers > 1;
@@ -1029,13 +1031,15 @@ rwlock_destroy(rwlock_t *rw)
 
 		if (owned) {
 			rwlock_writer_clear(rw);
-			rwlock_write_unaccount(rw);
 		}
 	}
 
 	rw->magic = RWLOCK_DESTROYED;		/* Now invalid */
 	atomic_mb();
 	spinlock_destroy(&rw->lock);
+
+	if (owned)
+		rwlock_write_unaccount(rw);
 }
 
 /**
@@ -1433,9 +1437,16 @@ rwlock_rungrab_from(rwlock_t *rw, const char *file, unsigned line)
 		"attempting to release read-lock %p with no readers at %s:%u",
 		rw, file, line);
 
+	/*
+	 * Clear our debugging information before giving up the lock, since
+	 * unaccounting the lock can run signal handlers or suspend the thread.
+	 * The read lock is still on our lock stack at this point.
+	 */
+
+	rwlock_readers_clear(rw,
+		thread_lock_held_count_as(rw, THREAD_LOCK_RLOCK) > 1);
 	rwlock_rungrab(rw);
 	rwlock_read_unaccount(rw);
-	rwlock_readers_clear(rw);
 }
 
 /**
@@ -1524,15 +1535,23 @@ rwlock_wungrab_from(rwlock_t *rw, const char *file, unsigned line)
 {
 	rwlock_check(rw);
 	g_assert_log(rw->writers != 0 || rwlock_pass_through,
-		"attempting to release read-lock %p with no writers at %s:%u",
+		"attempting to release write-lock %p with no writers at %s:%u",
 		rw, file, line);
 	g_assert_log(rwlock_is_owned(rw) || rwlock_pass_through,
 		"attempting to release unowned write-lock %p at %s:%u",
 		rw, file, line);
 
-	rwlock_writer_clear(rw);
-	rwlock_write_unaccount(rw);
+	if (1 == rw->writers) {
+		rwlock_writer_clear(rw);
+	}
+
+	/*
+	 * Release the actual lock before unaccounting it: the latter can
+	 * dispatch pending signals or suspend the current thread.
+	 */
+
 	rwlock_wungrab(rw);
+	rwlock_write_unaccount(rw);
 }
 
 /**
@@ -1646,7 +1665,7 @@ rwlock_upgrade_from(rwlock_t *rw, const char *file, unsigned line)
 	 */
 
 	rwlock_upgrade_account(rw, file, line);
-	rwlock_readers_clear(rw);
+	rwlock_readers_clear(rw, thread_lock_holds_as(rw, THREAD_LOCK_RLOCK));
 
 	return TRUE;
 }
