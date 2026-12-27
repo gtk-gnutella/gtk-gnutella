@@ -73,12 +73,12 @@ compat_usleep_internal(unsigned int us, bool cancel)
 	}
 #elif defined(HAS_USLEEP)
 	{
-		if G_UNLIKELY(0 == us) {
-			usleep(0);
-			return;
-		}
+		/*
+		 * Even a zero delay must go through the common state cleanup below.
+		 * usleep(0) is used by thread_yield() on some platforms.
+		 */
 
-		while (us > 0) {
+		do {
 			unsigned int d;
 
 			/*
@@ -91,7 +91,7 @@ compat_usleep_internal(unsigned int us, bool cancel)
 
 			/* Value must be less than 1000000! (< 1 second) */
 			usleep(d);
-		}
+		} while (us > 0);
 	}
 #else
 	{
