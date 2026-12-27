@@ -7755,8 +7755,6 @@ thread_cond_waiting_element(cond_t *c)
 
 	g_assert(c != NULL);
 
-	te = thread_find(&te);
-
 	if G_LIKELY(te != NULL) {
 		if G_UNLIKELY(te->cond != NULL) {
 			/*
