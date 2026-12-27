@@ -553,24 +553,36 @@ qlock_loop(qlock_t *q,
 
 	for (;;) {
 		time_delta_t d;
+		bool unblocked, granted;
 
 		if G_UNLIKELY(qlock_sleep_trace) {
 			s_rawinfo("LOCK sleeping for %s %p at %s:%u",
 				qlock_type(q), q, file, line);
 		}
 
-		if (!thread_timed_block_self(events, &tmout) && warned)
-			(*deadlocked)(q, QLOCK_TIMEOUT, file, line);
+		unblocked = thread_timed_block_self(events, &tmout);
 
 		/* To timestamp end of sleep */
 		if G_UNLIKELY(qlock_sleep_trace)
 			s_rawinfo("LOCK sleep done for %p", q);
 
 		events = thread_block_prepare();
-		atomic_mb();		/* "read barrier", before reading q->stid */
 
-		if (stid == q->stid)
+		/*
+		 * Synchronize with qlock_transfer() through the internal spinlock.
+		 * A timeout can race with the transfer, so check ownership before
+		 * reporting a deadlock.
+		 */
+
+		QLOCK_LOCK(q);
+		granted = stid == q->stid;
+		QLOCK_UNLOCK(q);
+
+		if (granted)
 			break;			/* Got the lock! */
+
+		if (!unblocked && warned)
+			(*deadlocked)(q, QLOCK_TIMEOUT, file, line);
 
 		d = gentime_diff(gentime_now_exact(), start);
 
@@ -1091,14 +1103,14 @@ qlock_ungrab_internal(qlock_t *q)
 	 * Whilst we hold the lock, see if there are threads waiting for the
 	 * lock, and if so, transfer it to the first one in the queue.
 	 *
-	 * Note that thread_unblock() must be called from the critical section
-	 * in order to avoid any race condition with qlock_loop().
+	 * Save the recipient's ID within the critical section, since another
+	 * thread may take ownership before we issue the wakeup.
 	 */
 
 	QLOCK_LOCK(q);
 
 	if G_UNLIKELY(0 != q->waiters) {
-		bool stid;
+		uint stid;
 
 		qlock_transfer(q);
 		stid = q->stid;			/* Grab before releasing the lock */
