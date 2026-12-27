@@ -2617,16 +2617,6 @@ values_recovery_adopt(struct values_recovery **vrp)
 }
 
 /**
- * Periodic DB synchronization.
- */
-void
-values_sync(void)
-{
-	dbstore_sync_flush(db_valuedata);
-	dbstore_sync_flush(db_rawdata);
-}
-
-/**
  * Open or create the two value databases.  A NULL directory requests
  * temporary in-core databases, used before the startup job has finished.
  * No global database pointer is modified here: the caller owns the result.

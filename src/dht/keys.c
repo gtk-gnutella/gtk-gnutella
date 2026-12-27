@@ -1774,8 +1774,7 @@ keys_sync(void *unused_obj)
 {
 	(void) unused_obj;
 
-	dbstore_sync_flush(db_keydata);
-	values_sync();
+	dht_storage_sync();
 
 	return TRUE;		/* Keep calling */
 }

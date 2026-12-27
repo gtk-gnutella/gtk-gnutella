@@ -786,6 +786,74 @@ dht_storage_compact(const dbmw_t *dw)
 }
 
 /**
+ * Flush the DBMW and SDBM caches in the DBSTORE worker.
+ *
+ * The session retains the original handles and its close job follows us
+ * in the same queue.  If already closed, let that job do the final flush
+ * and persistence.  Never hold the session lock while accessing a DBMW.
+ */
+static void *
+dht_storage_sync_job(void *arg)
+{
+	dht_storage_t *ds = arg;
+	dbmw_t *kd = NULL;
+	struct values_storage vs;
+
+	dht_storage_check(ds);
+	g_assert(!thread_is_main());
+
+	spinlock(&dht_st_lck);
+	if (DHT_STORAGE_ACTIVE == ds->state) {
+		kd = ds->keys;
+		vs = ds->values;
+	}
+	spinunlock(&dht_st_lck);
+
+	if (kd != NULL) {
+		g_assert(vs.value != NULL && vs.raw != NULL);
+		dbstore_sync_flush(kd);
+		dbstore_sync_flush(vs.value);
+		dbstore_sync_flush(vs.raw);
+	}
+
+	return NULL;
+}
+
+/**
+ * Request synchronization of the adopted databases.
+ *
+ * Only the main thread schedules this job.  The queue rejects duplicates
+ * for the same session, which can occur if synchronization or compaction
+ * takes longer than the callout period.
+ */
+void
+dht_storage_sync(void)
+{
+	dht_storage_t *ds = dht_st;
+
+	dht_storage_check(ds);
+	g_assert(thread_is_main());
+
+	if (!dht_st_active)
+		return;
+
+	spinlock(&dht_st_lck);
+	g_assert(DHT_STORAGE_ACTIVE == ds->state);
+	g_assert(dht_st_owner == ds);
+	ds->refs++;
+	spinunlock(&dht_st_lck);
+
+	if (
+		!jq_insert_full(dbstore_job_queue(), dht_storage_sync_job,
+			ds, dht_storage_done, ds)
+	) {
+		dht_storage_unref(ds);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage synchronization queued (session=%p)", (void *) ds);
+	}
+}
+
+/**
  * Submit an allocator job if the store has not been opened yet or the
  * reserved range is low.  Acquire exclusive ownership of the persistent
  * storage before scheduling the first startup job.  If a previous DHT
