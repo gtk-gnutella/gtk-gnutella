@@ -390,8 +390,8 @@ struct thread_element {
 	unsigned stid;					/**< Small thread ID */
 	uint64 generation;				/**< Successive users of this small ID */
 	time_t last_seen;				/**< Last seen time for discovered thread */
-	const void *last_sp;			/**< Last stack pointer seen */
-	const void *top_sp;				/**< Highest stack pointer seen */
+	uintptr_t last_sp;				/**< Last stack pointer seen */
+	uintptr_t top_sp;				/**< Highest stack pointer seen */
 	const char *name;				/**< Thread name, explicitly set */
 	size_t stack_size;				/**< For created threads, 0 otherwise */
 	void *stack;					/**< Allocated stack (including guard) */
@@ -1145,22 +1145,15 @@ thread_stack_update(struct thread_element *te)
 	 * Yes, we are storing local variable addresses here, but we are never
 	 * de-referencing them, all we want is their address, precisely.
 	 */
-#if HAS_GCC(12, 0)
-	G_IGNORE_PUSH(-Wdangling-pointer=);
-#endif
 
-	te->last_sp = &te;
+	te->last_sp = (uintptr_t) &te;
 	if (thread_sp_direction > 0) {
-		if G_UNLIKELY(ptr_cmp(&te, te->top_sp) > 0)
-			te->top_sp = &te;
+		if G_UNLIKELY((uintptr_t) &te > te->top_sp)
+			te->top_sp = (uintptr_t) &te;
 	} else {
-		if G_UNLIKELY(ptr_cmp(&te, te->top_sp) < 0)
-			te->top_sp = &te;
+		if G_UNLIKELY((uintptr_t) &te < te->top_sp)
+			te->top_sp = (uintptr_t) &te;
 	}
-
-#if HAS_GCC(12, 0)
-	G_IGNORE_POP;
-#endif
 }
 
 /**
@@ -1172,7 +1165,7 @@ thread_stack_init_shape(struct thread_element *te, const void *sp)
 	thread_qid_t qid = thread_quasi_id_fast(sp);
 
 	te->low_qid = te->high_qid = te->top_qid = qid;
-	te->top_sp = &te;
+	te->top_sp = (uintptr_t) &te;
 	thread_stack_update(te);
 }
 
@@ -1231,13 +1224,13 @@ thread_qid_cache_set(unsigned idx, struct thread_element *te, thread_qid_t qid)
 	if (thread_sp_direction > 0) {
 		if G_UNLIKELY(qid > te->top_qid)
 			te->top_qid = qid;
-		if G_UNLIKELY(ptr_cmp(&te, te->top_sp) > 0)
-			te->top_sp = &te;
+		if G_UNLIKELY((uintptr_t) &te > te->top_sp)
+			te->top_sp = (uintptr_t) &te;
 	} else {
 		if G_UNLIKELY(qid < te->top_qid)
 			te->top_qid = qid;
-		if G_UNLIKELY(ptr_cmp(&te, te->top_sp) < 0)
-			te->top_sp = &te;
+		if G_UNLIKELY((uintptr_t) &te < te->top_sp)
+			te->top_sp = (uintptr_t) &te;
 	}
 
 	/*
@@ -1245,7 +1238,7 @@ thread_qid_cache_set(unsigned idx, struct thread_element *te, thread_qid_t qid)
 	 * of another thread, assuming it enters our thread runtime frequently.
 	 */
 
-	te->last_sp = &te;
+	te->last_sp = (uintptr_t) &te;
 }
 
 /**
@@ -2342,8 +2335,8 @@ thread_element_reset(struct thread_element *te)
 	te->low_qid = te->low_sig_qid = (thread_qid_t) -1;
 	te->high_qid = te->high_sig_qid = 0;
 	te->top_qid = 0;
-	te->last_sp = NULL;
-	te->top_sp = NULL;
+	te->last_sp = 0;
+	te->top_sp = 0;
 	ATOMIC_SET(&te->valid, FALSE);	/* Flags element incorrectly instantiated */
 	te->creating = FALSE;
 	te->exiting = FALSE;
@@ -2577,7 +2570,7 @@ thread_element_tie(struct thread_element *te, thread_t t, const void *base)
 	g_assert((te->high_qid - te->low_qid + 1) * thread_pagesize
 		== te->stack_size);
 
-	te->top_sp = &te;
+	te->top_sp = (uintptr_t) &te;
 
 	/*
 	 * On Windows unforturnately two things happpen:
@@ -12877,12 +12870,12 @@ thread_info_copy(thread_info_t *info, struct thread_element *te)
 	info->stid = te->stid;
 	info->join_id = te->join_requested ? te->joining_id : THREAD_INVALID_ID;
 	info->name = te->name;
-	info->last_sp = te->last_sp;
+	info->last_sp = (const void *) te->last_sp;
 	info->bottom_sp = te->stack_base != NULL ?
 		te->stack_base : thread_sp_direction > 0 ?
 		ulong_to_pointer(te->low_qid << thread_pageshift) :
 		ulong_to_pointer((te->high_qid + 1) << thread_pageshift);
-	info->top_sp = te->top_sp;
+	info->top_sp = (const void *) te->top_sp;
 	info->stack_base = te->stack_base;
 	info->stack_size = te->stack_size;
 	info->locks = thread_element_lock_count(te);
@@ -13176,6 +13169,9 @@ thread_dump_thread_element_log(logagent_t *la, unsigned options, unsigned stid)
 #define DUMPF(fmt, field) \
 	log_info(la, "THREAD %19s = " fmt, #field, te->field)
 
+#define DUMPP(fmt, field) \
+	log_info(la, "THREAD %19s = " fmt, #field, (void *) te->field)
+
 #define DUMPV(fmt, field, value) \
 	log_info(la, "THREAD %19s = " fmt, #field, value)
 
@@ -13191,8 +13187,8 @@ thread_dump_thread_element_log(logagent_t *la, unsigned options, unsigned stid)
 	DUMPF("%zu", top_qid);
 	DUMPF("%zu", low_sig_qid);
 	DUMPF("%zu", high_sig_qid);
-	DUMPF("%p",  last_sp);
-	DUMPF("%p",  top_sp);
+	DUMPP("%p",  last_sp);
+	DUMPP("%p",  top_sp);
 	DUMPF("\"%s\"",  name);
 	DUMPF("%zu", stack_size);
 	DUMPF("%p",  stack);
@@ -13316,6 +13312,7 @@ thread_dump_thread_element_log(logagent_t *la, unsigned options, unsigned stid)
 #undef DUMPB
 #undef DUMPL
 #undef DUMPV
+#undef DUMPP
 #undef DUMPF
 
 done:
