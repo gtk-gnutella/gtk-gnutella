@@ -325,6 +325,40 @@ dht_superblock_check(const struct dht_superblock * const sb)
 	g_assert(DHT_SUPERBLOCK_MAGIC == sb->magic);
 }
 
+/**
+ * Give a textual representation of the superblock state.
+ */
+static const char *
+keys_superblock_state_to_string(enum superblock_state state)
+{
+	switch (state) {
+	case DHT_SB_STARTING:	return "starting";
+	case DHT_SB_OPENED:		return "opened";
+	case DHT_SB_ACTIVE:		return "active";
+	case DHT_SB_CLOSED:		return "closed";
+	}
+
+	return "unknown";
+}
+
+/**
+ * Log the new superblock state.
+ *
+ * Call after releasing dht_sb_lck, passing the state we just set rather
+ * than reading it back: another thread may already have changed it.
+ */
+static void
+keys_superblock_log_state(const struct dht_superblock *sb,
+	enum superblock_state state)
+{
+	dht_superblock_check(sb);
+
+	if (GNET_PROPERTY(dht_storage_debug)) {
+		g_debug("DHT superblock state: %s (session=%p)",
+			keys_superblock_state_to_string(state), (const void *) sb);
+	}
+}
+
 static spinlock_t dht_sb_lck = SPINLOCK_INIT;
 static struct dht_superblock *dht_sb;
 
@@ -2386,10 +2420,10 @@ keys_superblock_start(struct dht_superblock *sb)
 	}
 	spinunlock(&dht_sb_lck);
 
-	if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage %s (session=%p)",
-			NULL == kd ? "recovered, awaiting adoption" : "closed during startup",
-			(void *) sb);
+	if (NULL == kd) {
+		keys_superblock_log_state(sb, DHT_SB_OPENED);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage closed during startup (session=%p)", (void *) sb);
 	}
 
 discard:
@@ -2932,6 +2966,7 @@ keys_superblock_periodic(void *unused)
 	if (kd != NULL) {
 		dbmw_t *value = vs.value, *raw = vs.raw;
 
+		keys_superblock_log_state(sb, DHT_SB_ACTIVE);
 		dbmw_unref(&db_keydata);
 		db_keydata = kd;
 		values_storage_adopt(&vs);
@@ -2996,9 +3031,7 @@ keys_superblock_init(void)
 	sb->state = DHT_SB_STARTING;
 	dht_sb = sb;
 
-	if (GNET_PROPERTY(dht_storage_debug))
-		g_debug("DHT storage initializing asynchronously (session=%p)",
-			(void *) sb);
+	keys_superblock_log_state(sb, DHT_SB_STARTING);
 
 	dht_sb_ev = cq_periodic_main_add(1000, keys_superblock_periodic, NULL);
 	keys_superblock_schedule(sb);
@@ -3045,6 +3078,8 @@ keys_superblock_close(dbmw_t **kd, struct values_storage *vs)
 	}
 	sb->state = DHT_SB_CLOSED;
 	spinunlock(&dht_sb_lck);
+
+	keys_superblock_log_state(sb, DHT_SB_CLOSED);
 
 	dht_sb = NULL;
 	keys_db_active = FALSE;
