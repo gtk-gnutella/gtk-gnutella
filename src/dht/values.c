@@ -65,6 +65,7 @@
 #include "values.h"
 #include "acct.h"
 #include "keys.h"
+#include "storage.h"
 #include "kmsg.h"
 #include "knode.h"
 #include "kuid.h"
@@ -1398,8 +1399,8 @@ values_periodic_compact(void *unused_obj)
 {
 	(void) unused_obj;
 
-	keys_storage_compact(db_rawdata);
-	keys_storage_compact(db_valuedata);
+	dht_storage_compact(db_rawdata);
+	dht_storage_compact(db_valuedata);
 
 	return TRUE;		/* Keep calling */
 }
@@ -1969,7 +1970,7 @@ values_publish(const knode_t *kn, const dht_value_t *v)
 			vd.original = FALSE;
 		}
 
-		dbkey = keys_allocate_dbkey();
+		dbkey = dht_storage_allocate_dbkey();
 		if (0 == dbkey)
 			return STORE_SC_DB_IO;	/* No durably reserved ID available */
 		vd.id = *v->id;				/* struct copy */
@@ -2244,7 +2245,7 @@ values_store(const knode_t *kn, const dht_value_t *v, bool token)
 	 * We can attempt to publish/remove the value.
 	 */
 
-	if (!keys_storage_ready()) {
+	if (!dht_storage_ready()) {
 		status = STORE_SC_DB_IO;	/* Still opening/restoring storage */
 		goto done;
 	}

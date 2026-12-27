@@ -40,6 +40,8 @@ SRC = \
 	routing.c \
 	rpc.c \
 	stable.c \
+	storage.c \
+	superblock.c \
 	tcache.c \
 	token.c \
 	ulq.c \

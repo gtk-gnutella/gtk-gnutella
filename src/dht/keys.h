@@ -32,9 +32,10 @@
  */
 
 #ifndef _dht_keys_h_
-#define _dht_keys h_
+#define _dht_keys_h_
 
 #include "kuid.h"
+#include "storage.h"
 #include "values.h"
 
 #define MAX_VALUES_PER_KEY	16	/**< Max amount of values allowed under key */
@@ -45,10 +46,22 @@
 
 void keys_init(void);
 void keys_close(void);
-bool keys_storage_ready(void);
-bool keys_storage_pending(void);
-void keys_storage_compact(const struct dbmw *dw);
-uint64 keys_allocate_dbkey(void);
+/*
+ * Key database and recovery interface, used by storage.c.
+ */
+
+struct keys_recovery;
+
+struct dbmw *keys_storage_open(const char *dir, bool incore);
+bool keys_storage_reset(const char *dir);
+void keys_storage_adopt(struct dbmw *dw);
+void keys_storage_close(struct dbmw **dw, const char *dir);
+size_t keys_storage_count(void);
+bool keys_recovery_run(const dht_storage_t *storage, const kuid_t *our_kuid,
+	struct dbmw *dw, const struct values_storage *vs, uint64 limit,
+	struct keys_recovery **rp);
+void keys_recovery_adopt(struct keys_recovery **rp);
+void keys_recovery_free(struct keys_recovery **rp);
 
 bool keys_exists(const kuid_t *key);
 bool keys_is_store_loaded(const kuid_t *id);

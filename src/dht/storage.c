@@ -1,0 +1,1006 @@
+/*
+ * Copyright (c) 2026, Raphael Manfredi
+ *
+ *----------------------------------------------------------------------
+ * This file is part of gtk-gnutella.
+ *
+ *  gtk-gnutella is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  gtk-gnutella is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with gtk-gnutella; if not, write to the Free Software
+ *  Foundation, Inc.:
+ *      51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ *----------------------------------------------------------------------
+ */
+
+/**
+ * @ingroup dht
+ * @file
+ *
+ * DHT storage sessions and asynchronous maintenance.
+ *
+ * Storage is split into three files known as K/V/R:
+ *
+ * - K: the keys published. Each key references data in V/R through a DB key.
+ * - V: the values published (metadata only).
+ * - R: the raw data associated  with a value.
+ *
+ * Both V/R files are indexed by the same DB key, a 64-bit value whose
+ * range is managed by the DHT superblock. That way, upon restart, we do
+ * not need to scan the already allocated DB keys to start generating new
+ * DB keys.
+ *
+ * @author Raphael Manfredi
+ * @date 2026
+ */
+
+#include "common.h"
+
+#include "storage.h"
+#include "keys.h"
+#include "routing.h"
+#include "superblock.h"
+#include "values.h"
+
+#include "if/core/settings.h"
+#include "if/dht/dht.h"
+#include "if/gnet_property.h"
+#include "if/gnet_property_priv.h"
+
+#include "core/gnet_stats.h"
+
+#include "lib/bg.h"
+#include "lib/cq.h"
+#include "lib/crash.h"
+#include "lib/dbmw.h"
+#include "lib/dbstore.h"
+#include "lib/halloc.h"
+#include "lib/hstrfn.h"
+#include "lib/jq.h"
+#include "lib/log.h"
+#include "lib/path.h"
+#include "lib/spinlock.h"
+#include "lib/stringify.h"
+#include "lib/thread.h"
+#include "lib/walloc.h"
+
+#include "lib/override.h"		/* Must be the last header included */
+
+#define DHT_DBKEY_LOW		1024U
+
+enum dht_storage_state {
+	DHT_STORAGE_STARTING,			/**< Opening or recovering the store */
+	DHT_STORAGE_OPENED,				/**< Ready for main-thread adoption */
+	DHT_STORAGE_ACTIVE,				/**< Store adopted */
+	DHT_STORAGE_CLOSED				/**< No further publication allowed */
+};
+
+enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
+
+/**
+ * DHT storage session, with ownership shared by the main thread and jq jobs.
+ *
+ * The lock protects state, references, range, database pointers and
+ * the recovery and scan handoffs.  Each worker owns its results until
+ * it hands them off to the main thread.
+ * The path, local KUID and storage configuration are immutable.
+ * Never hold the lock across an I/O operation or a DBMW call.
+ */
+struct dht_storage {
+	enum dht_storage_magic magic;		/**< Magic number */
+	enum dht_storage_state state;		/**< Logical DHT storage state */
+	char *dir;
+	char *path;
+	bool incore;
+	kuid_t our_kuid;					/**< Local KUID at session creation */
+	uint64 next;					/**< Next DB key to allocate */
+	uint64 high;					/**< Synchronized exclusive limit */
+	unsigned slot;					/**< Slot holding high */
+	unsigned refs;					/**< Reference count */
+	dbmw_t *keys;					/**< Unpublished or closing key database */
+	struct values_storage values;	/**< Unpublished or closing V/R */
+	struct keys_recovery *recovery;	/**< Unpublished key index and quotas */
+	struct values_scan *scan;		/**< Scan in progress or to reclaim */
+	bgtask_t *scan_task;			/**< Main-thread reclamation task */
+	bool scan_running;				/**< Worker still owns scan data / V ref */
+};
+
+static inline void
+dht_storage_check(const dht_storage_t * const ds)
+{
+	g_assert(ds != NULL);
+	g_assert(DHT_STORAGE_MAGIC == ds->magic);
+}
+
+/**
+ * Give a textual representation of the storage state.
+ */
+static const char *
+dht_storage_state_to_string(enum dht_storage_state state)
+{
+	switch (state) {
+	case DHT_STORAGE_STARTING:	return "starting";
+	case DHT_STORAGE_OPENED:		return "opened";
+	case DHT_STORAGE_ACTIVE:		return "active";
+	case DHT_STORAGE_CLOSED:		return "closed";
+	}
+
+	return "unknown";
+}
+
+/**
+ * Log the new storage state.
+ *
+ * Call after releasing dht_st_lck, passing the state we just set rather
+ * than reading it back: another thread may already have changed it.
+ */
+static void
+dht_storage_log_state(const dht_storage_t *ds,
+	enum dht_storage_state state)
+{
+	dht_storage_check(ds);
+
+	if (GNET_PROPERTY(dht_storage_debug)) {
+		g_debug("DHT storage state: %s (session=%p)",
+			dht_storage_state_to_string(state), (const void *) ds);
+	}
+}
+
+static spinlock_t dht_st_lck = SPINLOCK_INIT;
+static dht_storage_t *dht_st;
+
+/*
+ * Only this session can access the superblock and persistent K/V/R
+ * databases.  It may be closed, with asynchronous work still pending.
+ * This is a non-owning pointer, protected by dht_st_lck, cleared only
+ * upon final release.
+ */
+static dht_storage_t *dht_st_owner;
+static cperiodic_t *dht_st_ev;
+static bool dht_st_active;			/**< Main thread only */
+
+/**
+ * Return whether local DHT storage has been restored in the main thread.
+ * Until then, lookups see an empty store and STORE requests are rejected.
+ */
+bool
+dht_storage_ready(void)
+{
+	return dht_st_active;
+}
+
+/**
+ * Is persistent storage still owned by a DHT session?
+ *
+ * After keys_close(), an owner can remain until outstanding storage jobs
+ * and reclamation tasks have released their references.
+ */
+bool
+dht_storage_pending(void)
+{
+	bool pending;
+
+	spinlock(&dht_st_lck);
+	pending = dht_st_owner != NULL;
+	spinunlock(&dht_st_lck);
+
+	return pending;
+}
+
+/**
+ * Is the storage session still starting?
+ */
+bool
+dht_storage_starting(const dht_storage_t *ds)
+{
+	bool active;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	active = DHT_STORAGE_STARTING == ds->state;
+	spinunlock(&dht_st_lck);
+
+	return active;
+}
+
+/**
+ * Open and reconcile the persistent store in the background, reserving
+ * an initial range.
+ *
+ * The databases are private to this job until publication.  If the allocator
+ * metadata is invalid or absent, the old stores must first be durably
+ * discarded before the databases are opened.
+ * Never perform a maximum-ID scan to initialize the allocator.
+ */
+static void
+dht_storage_start(dht_storage_t *ds)
+{
+	enum superblock_status status;
+	struct values_storage vs;
+	struct keys_recovery *recovery;
+	dbmw_t *kd;
+	uint64 start, high;
+	unsigned slot;
+
+	dht_storage_check(ds);
+
+	status = dht_superblock_read(ds->path, &high, &slot);
+	if (DHT_SB_ERROR == status)
+		goto failed;
+
+	if (DHT_SB_INVALID == status) {
+		s_warning("DHT superblock missing or invalid: "
+			"discarding persisted storage");
+
+		if (
+			!keys_storage_reset(ds->dir) ||
+			!values_storage_reset(ds->dir) ||
+			!dht_superblock_sync_dir(ds->dir)
+		)
+			goto failed;
+
+		start = 1;
+
+		if (!dht_superblock_create(ds->path, &high, &slot))
+			goto failed;
+		if (!dht_superblock_sync_dir(ds->dir))
+			goto failed;
+	} else {
+		/*
+		 * A previous attempt may have created the file but not yet
+		 * synchronized its directory.  Do so before making IDs usable.
+		 */
+		if (!dht_superblock_sync_dir(ds->dir))
+			goto failed;
+
+		if (DHT_SB_RECOVER == status) {
+			/*
+			 * The invalid slot may have been the last acknowledged
+			 * reservation.  Discard that entire range by reserving
+			 * it again, without making its IDs available.
+			 *
+			 * Only once this repair has been synchronized may we
+			 * overwrite the surviving slot for the next reservation.
+			 * On repair failure, retry startup without touching the
+			 * three databases.
+			 */
+
+			if (!dht_superblock_reserve(ds->path, &high, &slot))
+				goto failed;
+
+			s_warning("DHT superblock repaired slot=%u, high=%s: "
+				"skipping one reservation", slot, uint64_to_gstring(high));
+		}
+
+		start = high;
+		if (!dht_superblock_reserve(ds->path, &high, &slot)) {
+			s_warning("DHT cannot reserve DB keys: %m");
+			/* Existing values can still be restored and updated. */
+		}
+	}
+
+	ZERO(&vs);
+	recovery = NULL;
+	kd = keys_storage_open(ds->dir, ds->incore);
+	values_storage_open(&vs, ds->dir, ds->incore);
+
+	if (NULL == kd || NULL == vs.value || NULL == vs.raw)
+		goto recovery_failed;
+
+	if (
+		1 != start &&
+		!keys_recovery_run(ds, &ds->our_kuid, kd, &vs,
+			start, &recovery)
+	)
+		goto recovery_failed;
+
+	/*
+	 * Publish the private databases, index, accounting and range together.
+	 * Do not touch the objects again after the handoff.
+	 */
+
+	spinlock(&dht_st_lck);
+	if (DHT_STORAGE_STARTING == ds->state) {
+		ds->keys = kd;
+		ds->values = vs;
+		ds->recovery = recovery;
+		ds->next = start;
+		ds->high = high;
+		ds->slot = slot;
+		ds->state = DHT_STORAGE_OPENED;
+		kd = NULL;
+		ZERO(&vs);
+		recovery = NULL;
+	}
+	spinunlock(&dht_st_lck);
+
+	if (NULL == kd) {
+		dht_storage_log_state(ds, DHT_STORAGE_OPENED);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage closed during startup (session=%p)", (void *) ds);
+	}
+
+discard:
+	keys_recovery_free(&recovery);
+	dbmw_unref(&kd);
+	values_storage_discard(&vs);
+	return;
+
+recovery_failed:
+	if (dht_storage_starting(ds))
+		s_warning("DHT cannot reconcile persisted storage, will retry");
+	goto discard;
+
+failed:
+	s_warning("DHT cannot initialize superblock at \"%s\": %m", ds->path);
+}
+
+/**
+ * Background allocator job.  Once startup has completed, it deals with
+ * the superblock only and never accesses a live DHT database.
+ *
+ * jq deduplicates jobs with the same function and storage session argument.
+ * No allocator lock is held during an I/O operation.
+ */
+static void *
+dht_storage_job(void *arg)
+{
+	dht_storage_t *ds = arg;
+	enum dht_storage_state state;
+	uint64 old_high, high, next;
+	unsigned slot;
+
+	dht_storage_check(ds);
+	g_assert(!thread_is_main());	/* Runs in another thread */
+
+	spinlock(&dht_st_lck);
+	g_assert(dht_st_owner == ds);
+	state = ds->state;
+	old_high = high = ds->high;
+	slot = ds->slot;
+	next = ds->next;
+	spinunlock(&dht_st_lck);
+
+	if (DHT_STORAGE_STARTING == state) {
+		dht_storage_start(ds);
+	} else if (DHT_STORAGE_ACTIVE == state) {
+		if (dht_superblock_reserve(ds->path, &high, &slot)) {
+			spinlock(&dht_st_lck);
+			if (DHT_STORAGE_ACTIVE == ds->state) {
+				ds->high = high;
+				ds->slot = slot;
+			}
+			spinunlock(&dht_st_lck);
+
+			if (GNET_PROPERTY(dht_storage_debug)) {
+				size_t left = (size_t) (old_high - next);
+				g_debug("DHT superblock reserved new DB keys (slot=%u, high=%s)"
+					": had only %zu DB key%s left",
+					slot, uint64_to_gstring(high), PLURAL(left));
+			}
+		} else {
+			s_warning_once_per(LOG_PERIOD_MINUTE,
+				"DHT cannot reserve new DB keys (slot=%u, high=%s): %m",
+				slot, uint64_to_gstring(high));
+		}
+	}
+
+	return NULL;
+}
+
+/**
+ * Close detached K/V/R handles, with persistence when a directory is
+ * supplied.  There must be no outstanding DBMW users of these handles.
+ * This can run in a storage worker after a close-time handoff.
+ */
+static void
+dht_storage_close_databases(dbmw_t **kd, struct values_storage *vs,
+	const char *dir)
+{
+	values_storage_close(vs, dir);
+	keys_storage_close(kd, dir);
+}
+
+/**
+ * Release one reference to the storage session.  The main thread
+ * retains its reference until all its database handles are closed or
+ * handed to a storage worker.  Each accepted job retains a reference
+ * until its completion callback or the end of the task it hands over to.
+ *
+ * Any still-unpublished databases are discarded, not saved.  Only after
+ * all such handles have been released can another session open the
+ * persistent files, even when the DHT was already re-enabled.
+ */
+void
+dht_storage_unref(dht_storage_t *ds)
+{
+	bool last;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(ds->refs > 0);
+	last = 0 == --ds->refs;
+	if (last) {
+		g_assert(DHT_STORAGE_CLOSED == ds->state);
+		g_assert(NULL == ds->scan);
+		g_assert(NULL == ds->scan_task);
+		g_assert(!ds->scan_running);
+	}
+	spinunlock(&dht_st_lck);
+
+	if (last) {
+		bool owner;
+
+		keys_recovery_free(&ds->recovery);
+		dbmw_unref(&ds->keys);
+		values_storage_discard(&ds->values);
+
+		spinlock(&dht_st_lck);
+		owner = dht_st_owner == ds;
+		if (owner)
+			dht_st_owner = NULL;
+		spinunlock(&dht_st_lck);
+
+		if (owner && GNET_PROPERTY(dht_storage_debug))
+			g_debug("DHT storage session %p released", (void *) ds);
+
+		HFREE_NULL(ds->dir);
+		HFREE_NULL(ds->path);
+		ds->magic = 0;
+		WFREE(ds);
+	}
+}
+
+/**
+ * Release the storage session reference after jq has removed the job identity.
+ * No particular notification thread is required.
+ */
+static void
+dht_storage_done(void *unused, void *arg)
+{
+	(void) unused;
+	dht_storage_unref(arg);
+}
+
+/**
+ * Run the value expiration scan in the DBSTORE worker.  The scan operates
+ * only on its own V reference, not on any live keyinfo or database globals.
+ *
+ * Drop that reference before handing the result back to the main thread.
+ * If the session was closed while the scan was outstanding, the main
+ * thread will have handed over the original K/V/R handles instead.  In
+ * that case discard the candidates and persist/close those handles here.
+ * The session reference is held until jq notifies completion, when it
+ * can be handed over to the main-thread reclamation task.
+ */
+static void *
+dht_storage_scan_job(void *arg)
+{
+	dht_storage_t *ds = arg;
+	struct values_scan *scan;
+	struct values_storage vs;
+	dbmw_t *kd = NULL;
+	bool active, closed;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(dht_st_owner == ds);
+	g_assert(ds->scan_running);
+	scan = ds->scan;
+	active = DHT_STORAGE_ACTIVE == ds->state;
+	spinunlock(&dht_st_lck);
+
+	values_scan_run(scan, active);
+
+	spinlock(&dht_st_lck);
+	ds->scan_running = FALSE;
+	closed = DHT_STORAGE_CLOSED == ds->state;
+	if (closed) {
+		kd = ds->keys;
+		vs = ds->values;
+		ds->keys = NULL;
+		ZERO(&ds->values);
+		ds->scan = NULL;
+	}
+	spinunlock(&dht_st_lck);
+
+	if (closed) {
+		values_scan_free(scan);
+		g_assert(kd != NULL);
+		if (GNET_PROPERTY(dht_storage_debug))
+			g_debug("DHT storage closing asynchronously (session=%p)",
+				(void *) ds);
+		dht_storage_close_databases(&kd, &vs, ds->dir);
+	}
+
+	return NULL;
+}
+
+/**
+ * Reclaim candidates on the main background scheduler, with one tick per
+ * DB key reconsidered.  The scheduler adapts the slice to the measured
+ * cost.
+ *
+ * Never use the live databases if the session has been closed: cancellation
+ * of a task need not always be synchronous.
+ */
+static bgret_t
+dht_storage_scan_step(bgtask_t *bt, void *arg, int ticks)
+{
+	dht_storage_t *ds = arg;
+	struct values_scan *scan;
+	bool active, done;
+	int used = 0;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(ds->scan_task == bt);
+	g_assert(!ds->scan_running);
+	active = DHT_STORAGE_ACTIVE == ds->state;
+	scan = ds->scan;
+	spinunlock(&dht_st_lck);
+
+	if (!active) {
+		bg_task_ticks_used(bt, 0);
+		return BGR_DONE;
+	}
+
+	g_assert(dht_st == ds);
+	done = values_scan_reclaim(scan, ticks, &used);
+	bg_task_ticks_used(bt, used);
+	return done ? BGR_DONE : BGR_MORE;
+}
+
+/**
+ * Discard a completed scan, either when its reclamation task ends or
+ * when task creation was refused.  The caller owns a session reference
+ * and the worker has already released its DBMW reference.
+ */
+static void
+dht_storage_scan_discard(dht_storage_t *ds, bgtask_t *bt)
+{
+	struct values_scan *scan;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(!ds->scan_running);
+	g_assert(ds->scan_task == bt);
+	scan = ds->scan;
+	ds->scan = NULL;
+	ds->scan_task = NULL;
+	spinunlock(&dht_st_lck);
+
+	values_scan_free(scan);
+}
+
+/**
+ * Release the candidate vector on normal completion, cancellation or
+ * scheduler shutdown.  No live database or keyinfo is accessed here.
+ */
+static void
+dht_storage_scan_task_done(bgtask_t *bt, void *arg, bgstatus_t status, void *unused)
+{
+	(void) status;
+	(void) unused;
+	dht_storage_scan_discard(arg, bt);
+}
+
+/**
+ * Release the session reference handed to the task by the job completion
+ * callback.  The scheduler calls this after dht_storage_scan_task_done().
+ */
+static void
+dht_storage_scan_task_free(void *arg)
+{
+	dht_storage_unref(arg);
+}
+
+/**
+ * The thread pool posts job completion back to the submitting thread,
+ * which is the main thread here.  jq has already removed the job identity
+ * and the worker has released its DBMW reference.
+ *
+ * If the session is still active, hand its scan results and the job's
+ * session reference to a task on the main background scheduler.  Keep the
+ * scan attached to the session until the task ends to provide back-pressure.
+ * If the session was closed in the meantime, no task must be started.
+ */
+static void
+dht_storage_scan_done(void *unused, void *arg)
+{
+	dht_storage_t *ds = arg;
+	bool active;
+
+	(void) unused;
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(!ds->scan_running);
+	active = DHT_STORAGE_ACTIVE == ds->state;
+	spinunlock(&dht_st_lck);
+
+	if (active) {
+		bgstep_cb_t step = dht_storage_scan_step;
+		bgtask_t *bt;
+
+		g_assert(dht_st == ds);
+		bt = bg_task_create_stopped(NULL, "DHT expiration reclamation",
+			&step, 1, ds, dht_storage_scan_task_free, dht_storage_scan_task_done, NULL);
+
+		if (bt != NULL) {
+			spinlock(&dht_st_lck);
+			g_assert(ds->scan != NULL);
+			g_assert(NULL == ds->scan_task);
+			ds->scan_task = bt;
+			spinunlock(&dht_st_lck);
+
+			bg_task_run(bt);
+			return;		/* Task now owns the job's session reference */
+		}
+
+		/* The background scheduler has already shut down. */
+		dht_storage_scan_discard(ds, NULL);
+	}
+
+	dht_storage_unref(ds);
+}
+
+/**
+ * Request a background scan of the active SDBM-backed value DBMW.
+ *
+ * Only one candidate vector may be outstanding, including the time spent
+ * consuming results.
+ *
+ * The jq layer still deduplicates jobs with the session as the
+ * stable job argument.
+ *
+ * A rejected submission leaves ownership unchanged.
+ */
+void
+dht_storage_scan_schedule(void)
+{
+	dht_storage_t *ds = dht_st;
+	struct values_scan *scan;
+	bool busy;
+
+	dht_storage_check(ds);
+	g_assert(dht_st_active);
+
+	spinlock(&dht_st_lck);
+	g_assert(DHT_STORAGE_ACTIVE == ds->state);
+	g_assert(dht_st_owner == ds);
+	busy = ds->scan != NULL;
+	spinunlock(&dht_st_lck);
+
+	if (busy)
+		return;
+
+	scan = values_scan_create();
+
+	spinlock(&dht_st_lck);
+	g_assert(NULL == ds->scan);
+	ds->scan = scan;
+	ds->scan_running = TRUE;
+	ds->refs++;
+	spinunlock(&dht_st_lck);
+
+	if (
+		!jq_insert_full(dbstore_job_queue(), dht_storage_scan_job, ds,
+			dht_storage_scan_done, ds)
+	) {
+		spinlock(&dht_st_lck);
+		ds->scan = NULL;
+		ds->scan_running = FALSE;
+		spinunlock(&dht_st_lck);
+		values_scan_free(scan);
+		dht_storage_unref(ds);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage expiration scan queued (session=%p)",
+			(void *) ds);
+	}
+}
+
+/**
+ * Launch an SDBM compaction for an adopted database.
+ *
+ * Keep the storage session alive until the compaction has released its
+ * SDBM reference, even if the main thread closes its DBMW meanwhile.
+ * This prevents a new session from opening the same files too early.
+ *
+ * Only called from the main thread.  Temporary startup DBMWs do not
+ * require compaction.  A refused submission has not consumed the
+ * reference and will not notify us.
+ */
+void
+dht_storage_compact(const dbmw_t *dw)
+{
+	dht_storage_t *ds = dht_st;
+	bool active;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	active = DHT_STORAGE_ACTIVE == ds->state;
+	if (active) {
+		g_assert(dht_st_owner == ds);
+		ds->refs++;
+	}
+	spinunlock(&dht_st_lck);
+
+	if (!active)
+		return;
+
+	if (!dbstore_compact_background_full(dw, dht_storage_done, ds)) {
+		dht_storage_unref(ds);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
+		g_debug("DHT storage compaction queued for \"%s\" (session=%p)",
+			dbmw_name(dw), (void *) ds);
+	}
+}
+
+/**
+ * Submit an allocator job if the store has not been opened yet or the
+ * reserved range is low.  Acquire exclusive ownership of the persistent
+ * storage before scheduling the first startup job.  If a previous DHT
+ * session still owns it, the next main callout will retry.
+ *
+ * The queue itself prevents duplicate jobs.  A refused submission has
+ * not consumed the reference, nor does it release storage ownership.
+ */
+static void
+dht_storage_schedule(dht_storage_t *ds)
+{
+	bool need;
+
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+
+	if (DHT_STORAGE_STARTING == ds->state && NULL == dht_st_owner)
+		dht_st_owner = ds;
+
+	need = ds == dht_st_owner && (
+	 	DHT_STORAGE_STARTING == ds->state ||
+		(
+		 	DHT_STORAGE_ACTIVE == ds->state &&
+			ds->high - ds->next <= DHT_DBKEY_LOW &&
+			dht_superblock_can_reserve(ds->high)
+		)
+	);
+
+	if (need)
+		ds->refs++;
+
+	spinunlock(&dht_st_lck);
+
+	/*
+	 * Allocator jobs take priority over background DBSTORE work (such as
+	 * database compaction), hence we use the main job queue, which has
+	 * a separate thread pool.
+	 */
+
+	if (
+		need &&
+		!jq_insert_full(jq_main(), dht_storage_job, ds, dht_storage_done, ds)
+	)
+		dht_storage_unref(ds);
+}
+
+/**
+ * Obtain a DB key for a new value from the already synchronized range.
+ * Never wait for a reservation.  Trigger replenishment before exhaustion.
+ *
+ * @return the new DB key, or 0 if no key can currently be allocated.
+ */
+uint64
+dht_storage_allocate_dbkey(void)
+{
+	dht_storage_t *ds = dht_st;
+	uint64 key = 0;
+	bool refill;
+
+	g_assert(dht_st_active);
+	dht_storage_check(ds);
+
+	spinlock(&dht_st_lck);
+	g_assert(DHT_STORAGE_ACTIVE == ds->state);
+	if (ds->next < ds->high)
+		key = ds->next++;
+	refill = ds->high - ds->next == DHT_DBKEY_LOW;
+	spinunlock(&dht_st_lck);
+
+	if (refill)
+		dht_storage_schedule(ds);
+
+	return key;
+}
+
+/**
+ * Main-thread handoff of the privately recovered store.  The startup
+ * job has already built its index and quota accounting, so only pointers
+ * and statistics need updating here.
+ *
+ * Also retry failed initialization or reservation jobs periodically,
+ * without requiring another incoming STORE.
+ */
+static bool
+dht_storage_periodic(void *unused)
+{
+	dht_storage_t *ds = dht_st;
+	struct values_storage vs;
+	struct keys_recovery *recovery;
+	dbmw_t *kd = NULL;
+	uint64 start = 0;
+
+	dht_storage_check(ds);
+	g_assert(thread_is_main());	/* Only the main thread can adopt storage */
+
+	(void) unused;
+	ZERO(&vs);
+	recovery = NULL;
+
+	spinlock(&dht_st_lck);
+	if (DHT_STORAGE_OPENED == ds->state) {
+		kd = ds->keys;
+		vs = ds->values;
+		recovery = ds->recovery;
+		ds->keys = NULL;
+		ZERO(&ds->values);
+		ds->recovery = NULL;
+		start = ds->next;
+		ds->state = DHT_STORAGE_ACTIVE;
+	}
+	spinunlock(&dht_st_lck);
+
+	if (kd != NULL) {
+		/* First transition to the DHT_STORAGE_ACTIVE state */
+		dbmw_t *value = vs.value, *raw = vs.raw;
+
+		dht_storage_log_state(ds, DHT_STORAGE_ACTIVE);
+		keys_storage_adopt(kd);
+		values_storage_adopt(&vs);
+		/*
+		 * A newly initialized superblock was committed only after all
+		 * three databases were discarded.  There is nothing to restore.
+		 */
+		if (1 != start) {
+			keys_recovery_adopt(&recovery);
+		} else {
+			gnet_stats_set_general(GNR_DHT_KEYS_HELD, 0);
+			gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
+			gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
+		}
+		dht_st_active = TRUE;
+
+		if (1 != start && !crash_was_restarted()) {
+			dht_storage_compact(raw);
+			dht_storage_compact(value);
+			dht_storage_compact(kd);
+		}
+
+		if (GNET_PROPERTY(dht_storage_debug)) {
+			size_t nkeys = keys_storage_count();
+			size_t nvalues = values_count();
+
+			g_debug("DHT storage ready: %zu value%s spread over %zu key%s",
+				PLURAL(nvalues), PLURAL(nkeys));
+		}
+
+		if (GNET_PROPERTY(dht_values_debug)) {
+			g_debug("DHT VALUES first allocated value DB-key will be %s",
+				uint64_to_string(start));
+		}
+	}
+
+	dht_storage_schedule(ds);
+	return TRUE;
+}
+
+/**
+ * Begin a new allocator session with an asynchronous startup job.
+ * The copied configuration belongs to the session, not to settings or
+ * to the main thread's lifetime.
+ */
+void
+dht_storage_init(void)
+{
+	dht_storage_t *ds;
+
+	g_assert(NULL == dht_st);
+	g_assert(NULL == dht_st_ev);
+	g_assert(!dht_st_active);
+
+	WALLOC0(ds);
+	ds->magic = DHT_STORAGE_MAGIC;
+	ds->refs = 1;
+	ds->dir = h_strdup(settings_dht_db_dir());
+	ds->path = make_pathname(ds->dir, "dht_superblock");
+	ds->incore = GNET_PROPERTY(dht_storage_in_memory);
+	ds->our_kuid = *get_our_kuid();
+	ds->state = DHT_STORAGE_STARTING;
+	dht_st = ds;
+
+	dht_storage_log_state(ds, DHT_STORAGE_STARTING);
+
+	dht_st_ev = cq_periodic_main_add(1000, dht_storage_periodic, NULL);
+	dht_storage_schedule(ds);
+}
+
+/**
+ * Close the storage session without waiting for a job.  A running allocator
+ * job may finish reserving IDs, but cannot publish them to a closed session.
+ *
+ * If a DBMW scan is outstanding, atomically hand the original K/V/R handles
+ * to that worker, which will close them after releasing its own reference.
+ * Otherwise close the handles here, in the main thread.
+ * A completed candidate vector is no longer useful: cancel the reclamation
+ * task if it owns the vector, otherwise discard the vector ourselves.
+ *
+ * @return the main thread's session reference, to be released after
+ * completing the key and value management cleanup.
+ */
+dht_storage_t *
+dht_storage_close(dbmw_t **kd, struct values_storage *vs)
+{
+	dht_storage_t *ds = dht_st;
+	struct values_scan *scan = NULL;
+	bgtask_t *bt = NULL;
+	bool persist = dht_st_active;
+
+	dht_storage_check(ds);
+
+	cq_periodic_remove(&dht_st_ev);
+
+	spinlock(&dht_st_lck);
+	if (ds->scan_running) {
+		g_assert(DHT_STORAGE_ACTIVE == ds->state);
+		g_assert(NULL == ds->keys);
+		g_assert(NULL == ds->values.value && NULL == ds->values.raw);
+		ds->keys = *kd;
+		ds->values = *vs;
+		*kd = NULL;
+		ZERO(vs);
+	} else if (ds->scan_task != NULL) {
+		bt = ds->scan_task;	/* The task will dispose of its own scan */
+	} else {
+		scan = ds->scan;
+		ds->scan = NULL;
+	}
+	ds->state = DHT_STORAGE_CLOSED;
+	spinunlock(&dht_st_lck);
+
+	dht_storage_log_state(ds, DHT_STORAGE_CLOSED);
+
+	dht_st = NULL;
+	dht_st_active = FALSE;
+
+	if (bt != NULL)
+		bg_task_cancel(bt);
+
+	values_scan_free(scan);
+
+	if (GNET_PROPERTY(dht_storage_debug)) {
+		g_debug("DHT storage closing (session=%p%s)", (void *) ds,
+			NULL == *kd && persist ? ", deferred to worker" : "");
+	}
+
+	/* The scan worker may already own the three database handles. */
+	dht_storage_close_databases(kd, vs, persist ? ds->dir : NULL);
+
+	return ds;
+}
+
+/* vi: set ts=4 sw=4 cindent: */

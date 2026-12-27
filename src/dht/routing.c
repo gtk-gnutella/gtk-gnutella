@@ -4949,15 +4949,6 @@ dht_close(bool exiting)
 	gnet_prop_set_guint32_val(PROP_DHT_BOOT_STATUS, DHT_BOOT_NONE);
 }
 
-/**
- * Is DHT storage still in use, even after dht_close() was called?
- */
-bool
-dht_storage_pending(void)
-{
-	return keys_storage_pending();
-}
-
 /***
  *** RPC calls for routing table management.
  ***/
