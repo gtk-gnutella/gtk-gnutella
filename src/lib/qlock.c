@@ -127,16 +127,17 @@ qlock_set_contention_trace(bool on)
 }
 
 static inline void
-qlock_grab_account(const qlock_t *q, const char *file, unsigned line)
+qlock_grab_account(const qlock_t *q, const char *file, unsigned line,
+	const void *element)
 {
-	thread_lock_got(q, THREAD_LOCK_QLOCK, file, line, NULL);
+	thread_lock_got(q, THREAD_LOCK_QLOCK, file, line, element);
 }
 
 static inline void
 qlock_grab_account_swap(const qlock_t *q, const char *file, unsigned line,
-	const void *plock)
+	const void *plock, const void *element)
 {
-	thread_lock_got_swap(q, THREAD_LOCK_QLOCK, file, line, plock, NULL);
+	thread_lock_got_swap(q, THREAD_LOCK_QLOCK, file, line, plock, element);
 }
 
 static inline void
@@ -346,15 +347,18 @@ typedef void (qlock_cb_t)(const void *, uint, const char *, uint);
  * @param deadlocked	callback to invoke when we decide we deadlocked
  * @param file			file where lock is being grabbed from
  * @param line			line where lock is being grabbed from
+ *
+ * @return the opaque thread element for a queued acquisition (NULL if none).
+ * The caller must end grant protection once the lock metadata is set.
  */
-static void
+static const void *
 qlock_loop(qlock_t *q,
 	qlock_cb_t deadlock, qlock_cb_t deadlocked,
 	const char *file, unsigned line)
 {
 	unsigned events;
 	gentime_t start;
-	const void *element;
+	const void *element, *grant;
 	bool warned;
 	tm_t tmout;
 	unsigned stid = thread_small_id();
@@ -383,7 +387,7 @@ qlock_loop(qlock_t *q,
 
 	if G_UNLIKELY(qlock_pass_through) {
 		qlock_direct(q);
-		return;
+		return NULL;
 	}
 
 	/*
@@ -416,7 +420,7 @@ qlock_loop(qlock_t *q,
 	if (atomic_acquire(&q->held)) {
 		if (0 == q->waiters) {
 			QLOCK_UNLOCK(q);
-			return;		/* Got the lock, no need to wait */
+			return NULL;	/* Got the lock, no need to wait */
 		}
 
 		/*
@@ -430,6 +434,14 @@ qlock_loop(qlock_t *q,
 
 		/* FALL THROUGH */
 	}
+
+	/*
+	 * Once we publish our waiting record, another thread can grant us the
+	 * lock at any time.  Until that acquisition is accounted for, we must
+	 * not process thread signals or suspend normally.
+	 */
+
+	grant = thread_lock_grant_begin();
 
 	/*
 	 * Register current thread at the tail of the waiting list.
@@ -584,7 +596,8 @@ qlock_loop(qlock_t *q,
 	}
 
 done:
-	thread_lock_waiting_done(element, q);
+	if G_LIKELY(element != NULL)
+		thread_lock_waiting_done(element, q);
 
 	/*
 	 * Restore old cancel state now that we got the lock.
@@ -592,6 +605,8 @@ done:
 
 	if (THREAD_CANCEL_DISABLE != state)
 		thread_cancel_set_state(state, NULL);
+
+	return grant;
 }
 
 static void
@@ -717,23 +732,27 @@ qlock_destroy(qlock_t *q)
 /**
  * Grab a plain qlock.
  */
-static inline void
+static inline const void *
 qlock_grab_plain(qlock_t *q, const char *file, unsigned line)
 {
+	const void *grant = NULL;
+
 	g_assert(QLOCK_PLAIN_MAGIC == q->magic);
 
 	if G_UNLIKELY(!atomic_acquire(&q->held))
-		qlock_loop(q, qlock_deadlock, qlock_deadlocked, file, line);
+		grant = qlock_loop(q, qlock_deadlock, qlock_deadlocked, file, line);
 
 	qlock_set_owner(q, file, line);
+	return grant;
 }
 
 /**
  * Grab a recursive qlock.
  */
-static inline void
+static inline const void *
 qlock_grab_recursive(qlock_t *q, const char *file, unsigned line)
 {
+	const void *grant = NULL;
 	uint stid = thread_small_id();
 
 	g_assert(QLOCK_RECURSIVE_MAGIC == q->magic);
@@ -741,24 +760,31 @@ qlock_grab_recursive(qlock_t *q, const char *file, unsigned line)
 	if (qlock_recursive_is_owned(q, stid)) {
 		qlock_recursive_get(q);
 	} else {
-		if (!atomic_acquire(&q->held))
-			qlock_loop(q, qlock_deadlock, qlock_deadlocked, file, line);
+		if (!atomic_acquire(&q->held)) {
+			grant = qlock_loop(q, qlock_deadlock, qlock_deadlocked, file, line);
+		}
 		q->depth = 1;
 		qlock_set_owner(q, file, line);
 	}
+
+	return grant;
 }
 
 /**
  * Grab a qlock from said location but do not account for it even if it
  * is not hidden.
+ *
+ * @return the opaque thread element for immediate lock accounting, if known.
  */
-static void
+static const void *
 qlock_grab_no_account_from(
 	qlock_t *q, bool hidden,
 	const char *file, unsigned line)
 {
+	const void *grant;
+
 	if (QLOCK_RECURSIVE_MAGIC == q->magic) {
-		qlock_grab_recursive(q, file, line);
+		grant = qlock_grab_recursive(q, file, line);
 		if (1 == q->depth) {
 			q->hidden = booleanize(hidden);
 		} else if G_UNLIKELY(q->hidden != booleanize(hidden)) {
@@ -768,9 +794,19 @@ qlock_grab_no_account_from(
 				qlock_origin(q), hidden ? "hidden" : "tracked", file, line);
 		}
 	} else {
-		qlock_grab_plain(q, file, line);
+		grant = qlock_grab_plain(q, file, line);
 		q->hidden = booleanize(hidden);
 	}
+
+	/*
+	 * The lock metadata is now consistent and thread_lock_got() can release
+	 * the lock if necessary before processing signals or suspension.
+	 */
+
+	if G_UNLIKELY(grant != NULL)
+		thread_lock_grant_end(grant);
+
+	return grant;
 }
 
 /**
@@ -779,12 +815,14 @@ qlock_grab_no_account_from(
 void
 qlock_grab_from(qlock_t *q, bool hidden, const char *file, unsigned line)
 {
+	const void *element;
+
 	qlock_check(q);
 
-	qlock_grab_no_account_from(q, hidden, file, line);
+	element = qlock_grab_no_account_from(q, hidden, file, line);
 
 	if G_LIKELY(!hidden)
-		qlock_grab_account(q, file, line);
+		qlock_grab_account(q, file, line, element);
 }
 
 /**
@@ -879,7 +917,7 @@ qlock_grab_try_from(qlock_t *q,
 	}
 
 	if G_LIKELY(!hidden && locked)
-		qlock_grab_account(q, file, line);
+		qlock_grab_account(q, file, line, NULL);
 
 	return locked;
 }
@@ -891,8 +929,12 @@ void
 qlock_grab_swap_from(qlock_t *q, const void *plock,
 	const char *file, unsigned line)
 {
-	qlock_grab_from(q, TRUE, file, line);
-	qlock_grab_account_swap(q, file, line, plock);
+	const void *element;
+
+	qlock_check(q);
+
+	element = qlock_grab_no_account_from(q, TRUE, file, line);
+	qlock_grab_account_swap(q, file, line, plock, element);
 }
 
 /**
@@ -907,7 +949,7 @@ qlock_grab_swap_try_from(qlock_t *q, const void *plock,
 	qlock_check(q);
 
 	if (qlock_grab_try_from(q, TRUE, file, line)) {
-		qlock_grab_account_swap(q, file, line, plock);
+		qlock_grab_account_swap(q, file, line, plock, NULL);
 		return TRUE;
 	}
 
