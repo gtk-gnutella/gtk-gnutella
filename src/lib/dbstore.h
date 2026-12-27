@@ -79,6 +79,11 @@ dbmw_t *dbstore_open(const char *name, const char *dir, const char *base,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
 	bool incore);
 
+dbmw_t *dbstore_open_strict(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore);
+
 void dbstore_sync(dbmw_t *dw);
 void dbstore_flush(dbmw_t *dw);
 void dbstore_sync_flush(dbmw_t *dw);

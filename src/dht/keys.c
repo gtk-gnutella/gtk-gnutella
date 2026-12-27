@@ -102,7 +102,6 @@
 #include "lib/glib-missing.h"
 #include "lib/halloc.h"
 #include "lib/hikset.h"
-#include "lib/hset.h"
 #include "lib/hstrfn.h"
 #include "lib/jq.h"
 #include "lib/log.h"
@@ -276,27 +275,36 @@ enum superblock_status {
 	DHT_SB_VALID			/**< Both slots valid */
 };
 enum superblock_state {
-	DHT_SB_STARTING,			/**< Still opening the store */
+	DHT_SB_STARTING,			/**< Opening or recovering the store */
 	DHT_SB_OPENED,				/**< Ready for main-thread adoption */
 	DHT_SB_ACTIVE,				/**< Store adopted */
 	DHT_SB_CLOSED				/**< No further publication allowed */
+};
+
+/**
+ * Key index and quota accounting prepared by the startup worker.
+ */
+struct keys_recovery {
+	hikset_t *index;
+	struct values_recovery *values;
 };
 
 enum dht_sb_magic { DHT_SUPERBLOCK_MAGIC = 0x0c04e102 };
 
 /**
  * DHT storage session, with ownership shared by the main thread and jq jobs.
- * The lock protects state, references, range, database pointers and the
- * scan handoff.  The scan worker owns the candidate data until it drops
- * its DBMW reference and gives the results back to the main thread.
- * The path and storage configuration are immutable.  Never hold the lock
- * across an I/O operation or a DBMW call.
+ * The lock protects state, references, range, database pointers and
+ * the recovery and scan handoffs.  Each worker owns its results until
+ * it hands them off to the main thread.
+ * The path, local KUID and storage configuration are immutable.
+ * Never hold the lock across an I/O operation or a DBMW call.
  */
 struct dht_superblock {
 	enum dht_sb_magic magic;		/**< Magic number */
 	char *dir;
 	char *path;
 	bool incore;
+	kuid_t our_kuid;					/**< Local KUID at session creation */
 	enum superblock_state state;
 	unsigned refs;
 	uint64 next;					/**< Next DB key to allocate */
@@ -304,6 +312,7 @@ struct dht_superblock {
 	unsigned slot;					/**< Slot holding high */
 	dbmw_t *keys;					/**< Unpublished or closing key database */
 	struct values_storage values;	/**< Unpublished or closing V/R */
+	struct keys_recovery recovery;	/**< Unpublished key index and quotas */
 	struct values_scan *scan;	/**< Scan in progress or to reclaim */
 	bgtask_t *scan_task;		/**< Main-thread reclamation task */
 	bool scan_running;			/**< Worker still owns scan data / V ref */
@@ -1631,143 +1640,241 @@ keys_periodic_kball(cqueue_t *cq, void *unused_obj)
 	keys_update_kball();
 }
 
-struct keys_create_context {
-	const kuid_t *our_kuid;
-	hset_t *dbkeys;				/* Value/raw data DB keys (atoms) */
-	uint64 dbkey_limit;			/* Prior session's exclusive limit */
+static void keys_free_kv(void *val, void *u_x);
+
+/**
+ * Free a key index and the keyinfo entries it owns.
+ */
+static void
+keys_free_index(hikset_t **set)
+{
+	if (*set != NULL) {
+		hikset_foreach(*set, keys_free_kv, NULL);
+		hikset_free_null(set);
+	}
+}
+
+/**
+ * Dispose of a private recovery result, possibly only partially built.
+ */
+static void
+keys_recovery_clear(struct keys_recovery *r)
+{
+	keys_free_index(&r->index);
+	values_recovery_free(&r->values);
+}
+
+/**
+ * Has the DHT been closed whilst the startup job was running?
+ */
+static bool
+keys_recovery_active(const struct dht_superblock *sb)
+{
+	bool active;
+
+	dht_superblock_check(sb);
+
+	spinlock(&dht_sb_lck);
+	active = DHT_SB_STARTING == sb->state;
+	spinunlock(&dht_sb_lck);
+
+	return active;
+}
+
+struct keys_recovery_context {
+	struct dht_superblock *sb;
+	dbmw_t *dw;
+	const struct values_storage *vs;
+	struct keys_recovery *recovery;
+	uint64 dbkey_limit;
+	time_t now;
+	bool ok;
 };
 
 /**
- * DBMW foreach iterator to reload keyinfo.
+ * Recover one key and its still valid associations.  Leave healthy
+ * keydata untouched: only rewrite a key if some of its values were
+ * removed or their expiration time needed correcting.
  *
- * @return TRUE if persisted entry can be deleted.
+ * The snapshot key is independent from the DBMW cache, and no DBMW
+ * lock is held when checking the two value databases.
  */
-static bool G_COLD
-reload_ki(void *key, void *value, size_t u_len, void *data)
+static void
+keys_recovery_key(void *key, void *arg)
 {
-	struct keys_create_context *ctx = data;
-	const struct keydata *kd = value;
+	struct keys_recovery_context *ctx = arg;
 	const kuid_t *id = key;
+	const struct keydata *data;
+	struct keydata old, kd;
 	struct keyinfo *ki;
-	size_t common;
-	time_t next_expire = TIME_T_MAX, last_expire = 0, now = tm_time();
+	time_t next_expire = TIME_T_MAX;
+	size_t len;
 	unsigned i;
+	bool changed = FALSE;
 
-	(void) u_len;
+	if (!ctx->ok)
+		return;
 
-	if (0 == kd->values)
-		return TRUE;
-
-	/*
-	 * Check whether key has expired: if all the values associated with it
-	 * have expired, there will be no need to recreate the keyinfo and
-	 * retrieve the associated value data.
-	 */
-
-	for (i = 0; i < kd->values; i++) {
-		last_expire = MAX(last_expire, kd->expire[i]);
+	if (!keys_recovery_active(ctx->sb)) {
+		ctx->ok = FALSE;
+		return;
 	}
 
-	if (delta_time(now, last_expire) >= 0)
-		return TRUE;
+	data = dbmw_read_lock(ctx->dw, id, &len);
+	if (NULL == data) {
+		bool failed = dbmw_get_ioerr(ctx->dw) != 0 ||
+			(errno != 0 && EINVAL != errno);
 
-	/*
-	 * We're going to keep at least one of the values, prepare keyinfo.
-	 */
-
-	common = kuid_common_prefix(ctx->our_kuid, id);
-	ki = allocate_keyinfo(id, common);
-	hikset_insert_key(keys, &ki->kuid);
-
-	/*
-	 * Values will be inserted later, just prepare the DB keys we need to
-	 * load to restore them.
-	 */
-
-	for (i = 0; i < kd->values; i++) {
-		uint64 dbkey = kd->dbkeys[i];
-
-		if (delta_time(now, kd->expire[i]) >= 0)
-			continue;		/* This value has already expired */
-
-		if (0 == dbkey || dbkey >= ctx->dbkey_limit)
-			continue;		/* ID never reserved in the previous session */
-
-		next_expire = MIN(next_expire, kd->expire[i]);
-
-		if (!hset_contains(ctx->dbkeys, &dbkey)) {
-			const uint64 *dbatom = atom_uint64_get(&dbkey);
-			hset_insert(ctx->dbkeys, dbatom);
+		dbmw_key_unlock(ctx->dw, id);	/* Locked even on failure */
+		if (failed) {
+			ctx->ok = FALSE;
+			return;
 		}
+		goto remove;
 	}
 
-	ki->next_expire = next_expire;
-
-	return FALSE;		/* Keep keydata */
-}
-
-static void G_COLD
-keys_free_dbkey(const void *key, void *u_data)
-{
-	const uint64 *dbkey = key;
-
-	(void) u_data;
-	atom_uint64_free(dbkey);
-}
-
-/**
- * Set iterator to remove keys with no values.
- */
-static bool G_COLD
-keys_discard_if_empty(void *key, void *u_data)
-{
-	struct keyinfo *ki = key;
-
-	keyinfo_check(ki);
-	(void) u_data;
-
-	if (0 == ki->values) {
-		if (GNET_PROPERTY(dht_keys_debug) > 1) {
-			g_debug("DHT KEYS no values retrieved for key %s, discarding",
-				kuid_to_hex_string(ki->kuid));
-		}
-
-		keys_reclaim(ki, FALSE);
-		return TRUE;
+	if (len != sizeof old || data->values > MAX_VALUES) {
+		dbmw_key_unlock(ctx->dw, id);
+		goto remove;
 	}
 
-	return FALSE;		/* Keep key */
-}
-
-/**
- * DBMW iterator to delete keys with no values.
- */
-static bool G_COLD
-keys_delete_if_empty(void *u_key, void *value, size_t u_len, void *u_data)
-{
-	struct keydata *kd = value;
-
-	(void) u_data;
-	(void) u_len;
-	(void) u_key;
-
-	return 0 == kd->values;
-}
-
-/**
- * DBMW iterator to reset key data.
- */
-static void G_COLD
-keys_reset_keydata(void *key, void *u_data)
-{
-	struct keyinfo *ki = key;
-	struct keydata kd;
-
-	keyinfo_check(ki);
-	(void) u_data;
-
+	old = *data;
+	dbmw_key_unlock(ctx->dw, id);
 	ZERO(&kd);
-	write_keydata(ki->kuid, &kd);
+
+	for (i = 0; i < old.values; i++) {
+		uint64 dbkey = old.dbkeys[i];
+		enum values_recovery_status status;
+		time_t expire;
+
+		if (
+			0 == dbkey || dbkey >= ctx->dbkey_limit ||
+			delta_time(ctx->now, old.expire[i]) >= 0
+		)
+			continue;
+
+		/* Creator IDs must be unique and sorted within a key. */
+
+		if (
+			kd.values != 0 &&
+			kuid_cmp(&kd.creators[kd.values - 1], &old.creators[i]) >= 0
+		)
+			continue;
+
+		status = values_recovery_retain(ctx->recovery->values, ctx->vs,
+			id, &old.creators[i], dbkey, ctx->now, &expire);
+
+		if (DHT_RECOVERY_ERROR == status) {
+			ctx->ok = FALSE;
+			return;
+		}
+
+		if (DHT_RECOVERY_DROP == status)
+			continue;
+
+		if (expire != old.expire[i]) {
+			g_warning("DHT KEYS expiration mismatch for key %s, DB key %s",
+				kuid_to_hex_string(id), uint64_to_string(dbkey));
+			changed = TRUE;
+		}
+
+		kd.creators[kd.values] = old.creators[i];
+		kd.dbkeys[kd.values] = dbkey;
+		kd.expire[kd.values++] = expire;
+		next_expire = MIN(next_expire, expire);
+	}
+
+	if (0 == kd.values)
+		goto remove;
+
+	if (changed || kd.values != old.values) {
+		dbmw_lock(ctx->dw);
+		dbmw_write(ctx->dw, id, VARLEN(kd));
+		ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+		dbmw_unlock(ctx->dw);
+		if (!ctx->ok)
+			return;
+	}
+
+	ki = allocate_keyinfo(id, kuid_common_prefix(&ctx->sb->our_kuid, id));
+	ki->values = kd.values;
+	ki->next_expire = next_expire;
+	hikset_insert_key(ctx->recovery->index, &ki->kuid);
+	return;
+
+remove:
+	dbmw_lock(ctx->dw);
+	dbmw_delete(ctx->dw, id);
+	ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+	dbmw_unlock(ctx->dw);
+}
+
+/**
+ * Recover a private store before making it available to the main thread.
+ * First reconcile the key database and build the complete set of values
+ * to retain.  Only then can we safely purge unreferenced V/R records.
+ *
+ * On I/O failure, retry startup instead of purging data based on a
+ * partial scan.  Nothing in this routine refers to the live DHT store.
+ */
+static bool
+keys_recovery_run(struct dht_superblock *sb, dbmw_t *dw,
+	const struct values_storage *vs, uint64 limit, struct keys_recovery *r)
+{
+	struct keys_recovery_context ctx;
+	pslist_t *list;
+
+	r->index = hikset_create(
+		offsetof(struct keyinfo, kuid), HASH_KEY_FIXED, KUID_RAW_SIZE);
+	r->values = values_recovery_create();
+
+	ctx.sb = sb;
+	ctx.dw = dw;
+	ctx.vs = vs;
+	ctx.recovery = r;
+	ctx.dbkey_limit = limit;
+	ctx.now = tm_time();
+	ctx.ok = TRUE;
+
+	if (GNET_PROPERTY(dht_storage_debug) > 1)
+		g_debug("DHT storage reconciling persisted keys and values");
+
+	list = dbmw_all_keys(dw);
+	if (NULL == list && errno != 0)
+		return FALSE;
+
+	pslist_foreach(list, keys_recovery_key, &ctx);
+	dbmw_free_all_keys(dw, list);
+
+	if (
+		!ctx.ok || !keys_recovery_active(sb) ||
+		dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_SYNC_MAP) < 0 ||
+		dbmw_get_ioerr(dw) != 0 ||
+		dbmw_dirty_count(dw) != 0 || dbmw_lost_writes(dw) != 0 ||
+		hikset_count(r->index) != dbmw_count(dw) ||
+		dbmw_get_ioerr(dw) != 0
+	)
+		return FALSE;
+
+	return values_recovery_finish(r->values, vs);
+}
+
+/**
+ * Transfer recovered key information and value accounting to the main
+ * thread, replacing the empty in-core index.
+ */
+static void
+keys_recovery_adopt(struct keys_recovery *r)
+{
+	g_assert(r->index != NULL);
+	g_assert(0 == hikset_count(keys));
+
+	keys_free_index(&keys);
+	keys = r->index;
+	r->index = NULL;
+	values_recovery_adopt(&r->values);
+	gnet_stats_set_general(GNR_DHT_KEYS_HELD, hikset_count(keys));
+	gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
 }
 
 /**
@@ -1795,78 +1902,6 @@ keys_compact(void *unused_obj)
 	keys_storage_compact(db_keydata);
 
 	return TRUE;		/* Keep calling */
-}
-
-/**
- * Recreate keyinfo data from persisted information.
- * Only DB keys below the previous session's exclusive allocation limit
- * can be kept.
- */
-static void G_COLD
-keys_init_keyinfo(uint64 dbkey_limit)
-{
-	struct keys_create_context ctx;
-
-	if (GNET_PROPERTY(dht_keys_debug)) {
-		size_t count = dbmw_count(db_keydata);
-		g_debug("DHT KEYS scanning %u persisted key%s",
-			(unsigned) PLURAL(count));
-	}
-
-	ctx.our_kuid = get_our_kuid();
-	ctx.dbkeys = hset_create(HASH_KEY_FIXED, sizeof(uint64));
-	ctx.dbkey_limit = dbkey_limit;
-
-	dbmw_foreach_remove(db_keydata, reload_ki, &ctx);
-
-	if (GNET_PROPERTY(dht_keys_debug)) {
-		size_t count = dbmw_count(db_keydata);
-		g_debug("DHT KEYS kept %u key%s, now loading associated values",
-			(unsigned) PLURAL(count));
-	}
-
-	/*
-	 * FIXME:
-	 * Unfortunately, we have to reset the keydata database for each of
-	 * the keys we're going to recreate, because the logic adding values
-	 * back to the key will fill each of the keydata appropriately, and it
-	 * expects the amount of values in the keyinfo and the keydata to match.
-	 *
-	 * Therefore, we need to rename the old keydata database, open a new one,
-	 * write empty keydata values in it, then discard the old keydata if
-	 * everything goes well.  In case of a crash in the middle of the
-	 * restoration, we'll be able to recover by opening the old keydata first
-	 * if it exists.
-	 *
-	 * It is far from critical though: if we reset the keydata database and
-	 * we crash in the middle of the restore, then we'll lose all the persisted
-	 * keys and values and will simply restart with an empty storage.
-	 *
-	 * Given the contorsions needed to fix that, and the little value for
-	 * the user, just leaving a FIXME note.
-	 *		--RAM, 2012-11-17
-	 */
-
-	hikset_foreach(keys, keys_reset_keydata, NULL);
-	values_init_data(ctx.dbkeys);
-
-	hset_foreach(ctx.dbkeys, keys_free_dbkey, NULL);
-	hset_free_null(&ctx.dbkeys);
-
-	hikset_foreach_remove(keys, keys_discard_if_empty, NULL);
-	dbmw_foreach_remove(db_keydata, keys_delete_if_empty, NULL);
-
-	if (!crash_was_restarted())
-		keys_compact(NULL);
-
-	g_soft_assert_log(hikset_count(keys) == dbmw_count(db_keydata),
-		"keys reloaded: %zu, key data persisted: %zu",
-		hikset_count(keys), dbmw_count(db_keydata));
-
-	if (GNET_PROPERTY(dht_keys_debug))
-		g_debug("DHT KEYS reloaded %zu key%s", PLURAL(hikset_count(keys)));
-
-	gnet_stats_set_general(GNR_DHT_KEYS_HELD, hikset_count(keys));
 }
 
 /**
@@ -1901,6 +1936,7 @@ keys_storage_pending(void)
  * Open the key database, independently from the live database pointer.
  * A NULL directory requests an empty, temporary in-core database.
  * Mark the DBMW thread-safe before any DHT access to its cache.
+ * Return NULL on failure to open the persisted database.
  */
 static dbmw_t *
 keys_storage_open(const char *dir, bool incore)
@@ -1914,11 +1950,12 @@ keys_storage_open(const char *dir, bool incore)
 		dw = dbstore_create(db_keywhat, NULL, db_keybase,
 			kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, TRUE);
 	} else {
-		dw = dbstore_open(db_keywhat, dir, db_keybase,
+		dw = dbstore_open_strict(db_keywhat, dir, db_keybase,
 			kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, incore);
 	}
 
-	dbmw_thread_safe(dw);
+	if (dw != NULL)
+		dbmw_thread_safe(dw);
 	return dw;
 }
 
@@ -2241,11 +2278,12 @@ keys_superblock_reserve(const char *path, uint64 *high, unsigned *slot)
 }
 
 /**
- * Open the persistent store in the background, reserving an initial range.
+ * Open and reconcile the persistent store in the background, reserving
+ * an initial range.
  *
  * The databases are private to this job until publication.  If the allocator
  * metadata is invalid or absent, the old stores must first be durably
- * discarded, including when dbstore_open() would have fallen back to RAM.
+ * discarded before the databases are opened.
  * Never perform a maximum-ID scan to initialize the allocator.
  */
 static void
@@ -2253,6 +2291,7 @@ keys_superblock_start(struct dht_superblock *sb)
 {
 	enum superblock_status status;
 	struct values_storage vs;
+	struct keys_recovery recovery;
 	dbmw_t *kd;
 	uint64 start, high;
 	unsigned slot;
@@ -2317,16 +2356,18 @@ keys_superblock_start(struct dht_superblock *sb)
 	}
 
 	ZERO(&vs);
+	ZERO(&recovery);
 	kd = keys_storage_open(sb->dir, sb->incore);
 	values_storage_open(&vs, sb->dir, sb->incore);
 
-	g_assert(kd != NULL);
-	g_assert(vs.value != NULL);
-	g_assert(vs.raw != NULL);
+	if (NULL == kd || NULL == vs.value || NULL == vs.raw)
+		goto recovery_failed;
+
+	if (1 != start && !keys_recovery_run(sb, kd, &vs, start, &recovery))
+		goto recovery_failed;
 
 	/*
-	 * Publish the private objects and range together.  The main thread
-	 * will take ownership before rebuilding its in-core key information.
+	 * Publish the private databases, index, accounting and range together.
 	 * Do not touch the objects again after the handoff.
 	 */
 
@@ -2334,28 +2375,36 @@ keys_superblock_start(struct dht_superblock *sb)
 	if (DHT_SB_STARTING == sb->state) {
 		sb->keys = kd;
 		sb->values = vs;
+		sb->recovery = recovery;
 		sb->next = start;
 		sb->high = high;
 		sb->slot = slot;
 		sb->state = DHT_SB_OPENED;
 		kd = NULL;
 		ZERO(&vs);
+		ZERO(&recovery);
 	}
 	spinunlock(&dht_sb_lck);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 1) {
 		g_debug("DHT storage %s (session=%p)",
-			NULL == kd ? "opened, awaiting adoption" : "closed during startup",
+			NULL == kd ? "recovered, awaiting adoption" : "closed during startup",
 			(void *) sb);
 	}
 
+discard:
+	keys_recovery_clear(&recovery);
 	dbmw_unref(&kd);
 	values_storage_discard(&vs);
 	return;
 
+recovery_failed:
+	if (keys_recovery_active(sb))
+		s_warning("DHT cannot reconcile persisted storage, will retry");
+	goto discard;
+
 failed:
-	s_warning_once_per(LOG_PERIOD_MINUTE,
-		"DHT cannot initialize superblock at \"%s\": %m", sb->path);
+	s_warning("DHT cannot initialize superblock at \"%s\": %m", sb->path);
 }
 
 /**
@@ -2374,6 +2423,7 @@ keys_superblock_job(void *arg)
 	unsigned slot;
 
 	dht_superblock_check(sb);
+	g_assert(!thread_is_main());	/* Runs in another thread */
 
 	spinlock(&dht_sb_lck);
 	g_assert(dht_sb_owner == sb);
@@ -2458,6 +2508,7 @@ keys_superblock_unref(struct dht_superblock *sb)
 	if (last) {
 		bool owner;
 
+		keys_recovery_clear(&sb->recovery);
 		dbmw_unref(&sb->keys);
 		values_storage_discard(&sb->values);
 
@@ -2842,10 +2893,9 @@ keys_allocate_dbkey(void)
 }
 
 /**
- * Main-thread handoff of the privately opened databases.  Only the main
- * thread can change the live database pointers or rebuild the key index
- * and quota accounting.  This first implementation retains the existing
- * synchronous restoration; a later checkpoint will replace that traversal.
+ * Main-thread handoff of the privately recovered store.  The startup
+ * job has already built its index and quota accounting, so only pointers
+ * and statistics need updating here.
  *
  * Also retry failed initialization or reservation jobs periodically,
  * without requiring another incoming STORE.
@@ -2855,26 +2905,33 @@ keys_superblock_periodic(void *unused)
 {
 	struct dht_superblock *sb = dht_sb;
 	struct values_storage vs;
+	struct keys_recovery recovery;
 	dbmw_t *kd = NULL;
 	uint64 start = 0;
 
 	dht_superblock_check(sb);
+	g_assert(thread_is_main());	/* Only main thread can change db_keydata */
 
 	(void) unused;
 	ZERO(&vs);
+	ZERO(&recovery);
 
 	spinlock(&dht_sb_lck);
 	if (DHT_SB_OPENED == sb->state) {
 		kd = sb->keys;
 		vs = sb->values;
+		recovery = sb->recovery;
 		sb->keys = NULL;
 		ZERO(&sb->values);
+		ZERO(&sb->recovery);
 		start = sb->next;
 		sb->state = DHT_SB_ACTIVE;
 	}
 	spinunlock(&dht_sb_lck);
 
 	if (kd != NULL) {
+		dbmw_t *value = vs.value, *raw = vs.raw;
+
 		dbmw_unref(&db_keydata);
 		db_keydata = kd;
 		values_storage_adopt(&vs);
@@ -2883,13 +2940,19 @@ keys_superblock_periodic(void *unused)
 		 * three databases were discarded.  There is nothing to restore.
 		 */
 		if (1 != start) {
-			keys_init_keyinfo(start);
+			keys_recovery_adopt(&recovery);
 		} else {
 			gnet_stats_set_general(GNR_DHT_KEYS_HELD, 0);
 			gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
 			gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
 		}
 		keys_db_active = TRUE;
+
+		if (1 != start && !crash_was_restarted()) {
+			keys_storage_compact(raw);
+			keys_storage_compact(value);
+			keys_storage_compact(kd);
+		}
 
 		if (GNET_PROPERTY(dht_storage_debug)) {
 			size_t nkeys = hikset_count(keys);
@@ -2929,6 +2992,7 @@ keys_superblock_init(void)
 	sb->dir = h_strdup(settings_dht_db_dir());
 	sb->path = make_pathname(sb->dir, "dht_superblock");
 	sb->incore = GNET_PROPERTY(dht_storage_in_memory);
+	sb->our_kuid = *get_our_kuid();
 	sb->state = DHT_SB_STARTING;
 	dht_sb = sb;
 
@@ -3203,10 +3267,7 @@ keys_close(void)
 	keys_storage_close(&db_keydata, &vs, persist ? sb->dir : NULL);
 	values_close();
 
-	if (keys) {
-		hikset_foreach(keys, keys_free_kv, NULL);
-		hikset_free_null(&keys);
-	}
+	keys_free_index(&keys);
 
 	kuid_atom_free_null(&kball.furthest);
 	kuid_atom_free_null(&kball.closest);

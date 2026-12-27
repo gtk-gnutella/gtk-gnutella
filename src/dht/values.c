@@ -81,7 +81,6 @@
 #include "lib/atoms.h"
 #include "lib/bstr.h"
 #include "lib/cq.h"
-#include "lib/crash.h"
 #include "lib/cstr.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
@@ -94,6 +93,7 @@
 #include "lib/mempcpy.h"
 #include "lib/parse.h"
 #include "lib/pmsg.h"
+#include "lib/pslist.h"
 #include "lib/str.h"
 #include "lib/stringify.h"
 #include "lib/tm.h"
@@ -1034,8 +1034,6 @@ values_db_write(dbmw_t *dw, const uint64 *dbkey, void *data, size_t length)
  *
  * The main thread is the sole writer of live DHT records.  As with
  * values_db_write(), this routine locks only its target DBMW.
- * The exclusive startup traversal is a special case where the caller
- * already holds a lock on another DBMW.
  */
 static void
 values_db_delete(dbmw_t *dw, const uint64 *dbkey)
@@ -1373,6 +1371,7 @@ values_scan_free(struct values_scan *scan)
 		return;
 
 	values_scan_check(scan);
+
 	dbmw_unref(&scan->dw);
 	HFREE_NULL(scan->ids);
 	scan->magic = 0;
@@ -2361,126 +2360,259 @@ values_get(uint64 dbkey, dht_value_type_t type)
 	return v;
 }
 
+enum values_recovery_magic { VALUES_RECOVERY_MAGIC = 0x2d0b72e1U };
+
 /**
- * DBMW iterator callback to reload the values from the sepcified DB keys.
- *
- * @return TRUE if entry must be deleted.
+ * Private value accounting built by the startup job.  The set records
+ * exactly the DB keys which survived the key database traversal.
  */
-static bool G_COLD
-values_reload(void *key, void *value, size_t u_len, void *data)
+struct values_recovery {
+	enum values_recovery_magic magic;
+	acct_net_t *per_ip;
+	acct_net_t *per_class_c;
+	hset_t *dbkeys;
+	size_t count;
+};
+
+static inline void
+values_recovery_check(const struct values_recovery *vr)
 {
-	const uint64 *dbk = key;
-	const struct valuedata *vd = value;
-	const hset_t *dbkeys = data;
-	uint64 vk;
-	bool full, loaded;
+	g_assert(vr != NULL);
+	g_assert(VALUES_RECOVERY_MAGIC == vr->magic);
+}
 
-	(void) u_len;
+/**
+ * Release a DB key atom held in a set.
+ */
+static void
+values_free_dbkey(const void *key, void *u_data)
+{
+	const uint64 *dbkey = key;
 
-	/*
-	 * If the DB key is not in the set to keep, delete it and remove any
-	 * raw data associated with it (same DB key between the two databases).
-	 */
+	(void) u_data;
 
-	if (!hset_contains(dbkeys, dbk))
-		goto delete_value;
+	atom_uint64_free(dbkey);
+}
 
-	/*
-	 * If the raw data does not exist for this value, then we have a corrupted
-	 * value or raw SDBM file.  Delete the value.
-	 */
+/**
+ * Allocate accounting independent from the currently installed store.
+ */
+struct values_recovery *
+values_recovery_create(void)
+{
+	struct values_recovery *vr;
 
-	if (!dbmw_exists(db_rawdata, dbk)) {
-		g_warning("DHT VALUE ignoring persisted value pk=%s, sk=%s: lost data",
-			kuid_to_hex_string(&vd->id), kuid_to_hex_string2(&vd->cid));
-		return TRUE;
+	WALLOC0(vr);
+	vr->magic = VALUES_RECOVERY_MAGIC;
+	vr->per_ip = acct_net_create();
+	vr->per_class_c = acct_net_create();
+	vr->dbkeys = hset_create(HASH_KEY_FIXED, sizeof(uint64));
+	return vr;
+}
+
+/**
+ * Distinguish invalid or missing data from a failed database read.
+ * An I/O error must not cause us to discard otherwise valid records.
+ */
+static enum values_recovery_status
+values_recovery_missing(const dbmw_t *dw)
+{
+	if (dbmw_get_ioerr(dw) != 0 || (errno != 0 && EINVAL != errno))
+		return DHT_RECOVERY_ERROR;
+
+	return DHT_RECOVERY_DROP;
+}
+
+/**
+ * Check a persisted association against both value databases.  Only count
+ * values which actually belong to the supplied primary and secondary keys,
+ * have not expired, and have their complete raw data.
+ *
+ * The databases are private to the startup job.  No DBMW lock is held
+ * whilst accessing another database.
+ */
+enum values_recovery_status
+values_recovery_retain(struct values_recovery *vr,
+	const struct values_storage *vs, const kuid_t *id, const kuid_t *cid,
+	uint64 dbkey, time_t now, time_t *expire)
+{
+	const struct valuedata *data;
+	struct valuedata vd;
+	size_t len;
+	enum values_recovery_status status;
+
+	values_recovery_check(vr);
+
+	if (vr->count >= MAX_VALUES || hset_contains(vr->dbkeys, &dbkey))
+		return DHT_RECOVERY_DROP;
+
+	data = dbmw_read_lock(vs->value, &dbkey, &len);
+	if (NULL == data) {
+		status = values_recovery_missing(vs->value);
+		dbmw_key_unlock(vs->value, &dbkey);
+		return status;
 	}
 
-	/*
-	 * Normally, keys must be unique in the database, but if the file was
-	 * corrupted then we may find ourselves with duplicates.  So be careful.
-	 */
-
-	vk = keys_has(&vd->id, &vd->cid, FALSE);
-
-	if (0 != vk) {
-		g_warning("DHT VALUE ignoring duplicate persisted value pk=%s, sk=%s",
-			kuid_to_hex_string(&vd->id), kuid_to_hex_string2(&vd->cid));
-		goto delete_value;
+	if (len != sizeof vd) {
+		dbmw_key_unlock(vs->value, &dbkey);
+		return DHT_RECOVERY_DROP;
 	}
 
-	/*
-	 * Check that value has not expired.
-	 */
+	vd = *data;
+	dbmw_key_unlock(vs->value, &dbkey);
 
-	if (delta_time(tm_time(), vd->expire) >= 0)
-		goto delete_value;
+	if (
+		!kuid_eq(id, &vd.id) || !kuid_eq(cid, &vd.cid) ||
+		delta_time(now, vd.expire) >= 0 ||
+		0 == vd.length || vd.length >= DHT_VALUE_MAX_LEN
+	)
+		return DHT_RECOVERY_DROP;
 
-	/*
-	 * Ensure key is not full.  If the database is corrupted, then we may
-	 * attempt to load more values than the key can hold.
-	 *
-	 * NOTE: we do not allow key expiration to kick-in whilst we reload
-	 * values from the database.  That could create re-entrant queries on
-	 * the databases we are iterating over currently, and create assertion
-	 * failures.
-	 * 		--RAM, 2018-04-08
-	 */
-
-	keys_get_status(&vd->id, &full, &loaded, FALSE);
-
-	if (full) {
-		g_warning("DHT VALUE ignoring persisted value pk=%s, sk=%s: full key!",
-			kuid_to_hex_string(&vd->id), kuid_to_hex_string2(&vd->cid));
-		goto delete_value;
+	if (NULL == dbmw_read_lock(vs->raw, &dbkey, &len)) {
+		status = values_recovery_missing(vs->raw);
+		dbmw_key_unlock(vs->raw, &dbkey);
+		return status;
 	}
+	dbmw_key_unlock(vs->raw, &dbkey);
 
-	/*
-	 * Add the value to the key and update quota statistics as we would when
-	 * receiving a DHT publish request.
-	 */
+	if (len != vd.length)
+		return DHT_RECOVERY_DROP;
 
-	keys_add_value(&vd->id, &vd->cid, *dbk, vd->expire);
-	acct_net_update(values_per_class_c, vd->addr, NET_CLASS_C_MASK, +1);
-	acct_net_update(values_per_ip, vd->addr, NET_IPv4_MASK, +1);
+	hset_insert(vr->dbkeys, atom_uint64_get(&dbkey));
+	acct_net_update(vr->per_ip, vd.addr, NET_IPv4_MASK, +1);
+	acct_net_update(vr->per_class_c, vd.addr, NET_CLASS_C_MASK, +1);
+	vr->count++;
+	*expire = vd.expire;
 
-	return FALSE;		/* Keep value entry */
+	return DHT_RECOVERY_KEEP;
+}
 
-delete_value:
-	values_db_delete(db_rawdata, dbk);
+struct values_purge_context {
+	dbmw_t *dw;
+	const hset_t *keep;
+	bool ok;
+};
+
+/**
+ * Delete a value or raw data record that no retained key references.
+ */
+static void
+values_recovery_purge_key(void *key, void *arg)
+{
+	struct values_purge_context *ctx = arg;
+
+	if (ctx->ok && !hset_contains(ctx->keep, key)) {
+		values_db_delete(ctx->dw, key);
+		ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+	}
+}
+
+/**
+ * Purge a private database once we have a complete set of retained IDs.
+ * Snapshot the keys rather than deserialize every orphan.  Flush the
+ * deletions and verify that no write was lost and the count matches.
+ */
+static bool
+values_recovery_purge(struct values_recovery *vr, dbmw_t *dw)
+{
+	struct values_purge_context ctx;
+	pslist_t *list;
+
+	list = dbmw_all_keys(dw);
+	if (NULL == list && errno != 0)
+		return FALSE;
+
+	ctx.dw = dw;
+	ctx.keep = vr->dbkeys;
+	ctx.ok = TRUE;
+	pslist_foreach(list, values_recovery_purge_key, &ctx);
+	dbmw_free_all_keys(dw, list);
+
+	return
+		ctx.ok &&
+		dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_SYNC_MAP) >= 0 &&
+		0 == dbmw_get_ioerr(dw) &&
+		0 == dbmw_dirty_count(dw) && 0 == dbmw_lost_writes(dw) &&
+		vr->count == dbmw_count(dw) && 0 == dbmw_get_ioerr(dw);
+}
+
+/**
+ * Release retained ID atoms.  They are no longer needed once all three
+ * databases have matching references.
+ */
+static void
+values_recovery_free_ids(struct values_recovery *vr)
+{
+	if (vr->dbkeys != NULL) {
+		hset_foreach(vr->dbkeys, values_free_dbkey, NULL);
+		hset_free_null(&vr->dbkeys);
+	}
+}
+
+/**
+ * Finish recovery by purging unreferenced raw data and value metadata.
+ * Called only after key recovery has completed successfully.
+ */
+bool
+values_recovery_finish(struct values_recovery *vr,
+	const struct values_storage *vs)
+{
+	values_recovery_check(vr);
+
+	if (
+		!values_recovery_purge(vr, vs->raw) ||
+		!values_recovery_purge(vr, vs->value)
+	)
+		return FALSE;
+
+	values_recovery_free_ids(vr);
 	return TRUE;
 }
 
 /**
- * DBMW iterator callback to purge raw data not bearing the sepcified DB keys.
- *
- * @return TRUE if entry must be deleted.
+ * Free accounting not handed off to the main thread.
  */
-static bool G_COLD
-values_raw_purge(void *key, void *u_value, size_t u_len, void *data)
+void
+values_recovery_free(struct values_recovery **vrp)
 {
-	const uint64 *dbk = key;
-	const hset_t *dbkeys = data;		/* Contains the DB keys to keep */
+	struct values_recovery *vr = *vrp;
 
-	(void) u_value;
-	(void) u_len;
+	if (NULL == vr)
+		return;
 
-	if (!hset_contains(dbkeys, dbk))
-		return TRUE;
+	values_recovery_check(vr);
+	values_recovery_free_ids(vr);
+	if (vr->per_ip != NULL)
+		acct_net_free_null(&vr->per_ip);
+	if (vr->per_class_c != NULL)
+		acct_net_free_null(&vr->per_class_c);
+	vr->magic = 0;
+	WFREE(vr);
+	*vrp = NULL;
+}
 
-	/*
-	 * Just because a DB key is present in the "raw database" and is among
-	 * the specified keys to reload does not mean that DB key was present
-	 * in the "value database".
-	 */
+/**
+ * Install the recovered accounting in the main thread.  The temporary
+ * store has remained empty, so there is no accounting to merge.
+ */
+void
+values_recovery_adopt(struct values_recovery **vrp)
+{
+	struct values_recovery *vr = *vrp;
 
-	if (!dbmw_exists(db_valuedata, dbk)) {
-		g_warning("DHT VALUE missing value information for DB key %s",
-			uint64_to_string(*dbk));
-		return TRUE;
-	}
+	values_recovery_check(vr);
+	g_assert(NULL == vr->dbkeys);
+	g_assert(0 == values_managed);
+	g_assert(vr->count <= MAX_VALUES);
 
-	return FALSE;	/* Keep the entry: in the set, and value exists */
+	acct_net_free_null(&values_per_ip);
+	acct_net_free_null(&values_per_class_c);
+	values_per_ip = vr->per_ip;
+	values_per_class_c = vr->per_class_c;
+	vr->per_ip = vr->per_class_c = NULL;
+	values_managed = vr->count;
+	gnet_stats_set_general(GNR_DHT_VALUES_HELD, values_managed);
+	values_recovery_free(vrp);
 }
 
 /**
@@ -2498,6 +2630,7 @@ values_sync(void)
  * temporary in-core databases, used before the startup job has finished.
  * No global database pointer is modified here: the caller owns the result.
  * Both DBMW objects are made thread-safe before being used by the DHT.
+ * A failed open leaves the corresponding database pointer NULL.
  */
 void
 values_storage_open(struct values_storage *vs, const char *dir, bool incore)
@@ -2520,16 +2653,18 @@ values_storage_open(struct values_storage *vs, const char *dir, bool incore)
 			db_rawbase, raw_kv, no_packing, RAW_DB_CACHE_SIZE,
 			uint64_mem_hash, uint64_mem_eq, TRUE);
 	} else {
-		vs->value = dbstore_open(db_valwhat, dir,
+		vs->value = dbstore_open_strict(db_valwhat, dir,
 			db_valbase, value_kv, value_packing, VALUES_DB_CACHE_SIZE,
 			uint64_mem_hash, uint64_mem_eq, incore);
-		vs->raw = dbstore_open(db_rawwhat, dir,
+		vs->raw = dbstore_open_strict(db_rawwhat, dir,
 			db_rawbase, raw_kv, no_packing, RAW_DB_CACHE_SIZE,
 			uint64_mem_hash, uint64_mem_eq, incore);
 	}
 
-	dbmw_thread_safe(vs->value);
-	dbmw_thread_safe(vs->raw);
+	if (vs->value != NULL)
+		dbmw_thread_safe(vs->value);
+	if (vs->raw != NULL)
+		dbmw_thread_safe(vs->raw);
 }
 
 /**
@@ -2594,6 +2729,7 @@ values_storage_adopt(struct values_storage *vs)
 	g_assert(0 == values_managed);
 	g_assert(vs->value != NULL);
 	g_assert(vs->raw != NULL);
+	g_assert(thread_is_main());
 
 	dbmw_unref(&db_valuedata);
 	dbmw_unref(&db_rawdata);
@@ -2642,76 +2778,6 @@ values_init(void)
 }
 
 /**
- * Reload values whose DB keys are supplied in the set, and discard others.
- *
- * @param dbkeys		set of DB keys to reload
- */
-void G_COLD
-values_init_data(const hset_t *dbkeys)
-{
-	g_assert(dbkeys != NULL);
-
-	if (GNET_PROPERTY(dht_values_debug)) {
-		g_debug("DHT VALUES attempting to reload %zu value%s out of %zu",
-			PLURAL(hset_count(dbkeys)),
-			dbmw_count(db_valuedata));
-	}
-
-	/*
-	 * When we are called, the keys have been reloaded from the database
-	 * and we now have to insert the values in the keys by looking only at
-	 * the specified DB keys.
-	 *
-	 * This is still an exclusive startup operation: no background job
-	 * may access these DBMW objects while the callbacks access several
-	 * databases from within a strict traversal.
-	 */
-
-	dbmw_foreach_remove(db_valuedata, values_reload,
-		deconstify_pointer(dbkeys));
-
-	/*
-	 * Purge any raw data that should not be there any longer.
-	 */
-
-	dbmw_foreach_remove(db_rawdata, values_raw_purge,
-		deconstify_pointer(dbkeys));
-
-	/*
-	 * Update statistics, perform sanity checks.
-	 */
-
-	values_managed = dbmw_count(db_rawdata);
-	gnet_stats_set_general(GNR_DHT_VALUES_HELD, values_managed);
-
-	g_soft_assert_log(dbmw_count(db_rawdata) == dbmw_count(db_valuedata),
-		"raw data count: %zu, value count: %zu",
-		dbmw_count(db_rawdata), dbmw_count(db_valuedata));
-
-	if (GNET_PROPERTY(dht_values_debug)) {
-		g_debug("DHT VALUES reloaded %zu value%s",
-			PLURAL(dbmw_count(db_valuedata)));
-	}
-
-	/*
-	 * Adjust database size.
-	 */
-
-	if (!crash_was_restarted())
-		values_periodic_compact(NULL);
-}
-
-static void
-expired_free_k(const void *key, void *u_data)
-{
-	const uint64 *dbkey = key;
-
-	(void) u_data;
-
-	atom_uint64_free(dbkey);
-}
-
-/**
  * Close main-thread values management after detaching the persistent
  * databases.  The expiration history and accounting are never shared
  * with background storage jobs, hence can be freed immediately.
@@ -2731,7 +2797,7 @@ values_close(void)
 
 	gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
 
-	hset_foreach(expired, expired_free_k, NULL);
+	hset_foreach(expired, values_free_dbkey, NULL);
 	hset_free_null(&expired);
 }
 

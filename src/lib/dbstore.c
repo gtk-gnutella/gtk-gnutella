@@ -215,27 +215,27 @@ dbstore_create(const char *name, const char *dir, const char *base,
 /**
  * Opens or create a disk database with an SDBM back-end.
  *
- * If we can't access the SDBM files on disk, we'll transparently use
- * an in-core version.
+ * Optionally refuse the RAM fallback or an incomplete copy to RAM.
+ * Related databases must not be reconciled from incomplete information.
  *
  * @param name				the name of the storage created, for logs
  * @param dir				the directory where SDBM files will be put
  * @param base				the base name of SDBM files
- * @param flags				the sdbm_open() flags
  * @param kv				key/value description
  * @param packing			key/value serialization description
  * @param cache_size		Amount of items to cache (0 = no cache, 1 = default)
  * @param hash_func			Key hash function
  * @param eq_func			Key equality test function
- * @param incore			If TRUE, allow fallback to a RAM-only database
+ * @param incore			If TRUE, load the database into RAM
+ * @param strict			If TRUE, fail rather than use incomplete data
  *
- * @return the DBMW wrapping object.
+ * @return the DBMW wrapping object, NULL on failure in strict mode.
  */
-dbmw_t *
-dbstore_open(const char *name, const char *dir, const char *base,
+static dbmw_t *
+dbstore_open_internal(const char *name, const char *dir, const char *base,
 	dbstore_kv_t kv, dbstore_packing_t packing,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
-	bool incore)
+	bool incore, bool strict)
 {
 	dbmw_t *dw;
 
@@ -246,6 +246,11 @@ dbstore_open(const char *name, const char *dir, const char *base,
 
 	dw = dbstore_create_internal(name, dir, base, O_CREAT | O_RDWR,
 			kv, packing, cache_size, hash_func, eq_func, FALSE);
+
+	if (strict && DBMAP_SDBM != dbmw_map_type(dw)) {
+		dbmw_destroy(dw, TRUE);
+		return NULL;
+	}
 
 	if (dw != NULL && dbstore_debug > 0) {
 		size_t count = dbmw_count(dw);
@@ -273,6 +278,11 @@ dbstore_open(const char *name, const char *dir, const char *base,
 		if (!dbmw_copy(dw, dram)) {
 			s_warning("DBSTORE could not load DBMW \"%s\" (%u key%s) from %s",
 				dbmw_name(dw), (unsigned) PLURAL(count), base);
+			if (strict) {
+				dbmw_destroy(dram, TRUE);
+				dbmw_destroy(dw, TRUE);
+				return NULL;
+			}
 		}
 
 		dbmw_destroy(dw, TRUE);
@@ -286,6 +296,33 @@ dbstore_open(const char *name, const char *dir, const char *base,
 	}
 
 	return dw;
+}
+
+/**
+ * Open a database, falling back to RAM if persistent storage is unavailable.
+ */
+dbmw_t *
+dbstore_open(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore)
+{
+	return dbstore_open_internal(name, dir, base, kv, packing,
+		cache_size, hash_func, eq_func, incore, FALSE);
+}
+
+/**
+ * Open a database only if its persistent contents can be accessed, even
+ * when the caller wants to load it into RAM.  Return NULL on failure.
+ */
+dbmw_t *
+dbstore_open_strict(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore)
+{
+	return dbstore_open_internal(name, dir, base, kv, packing,
+		cache_size, hash_func, eq_func, incore, TRUE);
 }
 
 /**

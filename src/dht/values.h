@@ -34,6 +34,8 @@
 #ifndef _dht_values_h_
 #define _dht_values_h_
 
+#include "kuid.h"
+
 #include "if/dht/value.h"
 #include "if/dht/lookup.h"
 
@@ -44,9 +46,9 @@
  * Public interface.
  */
 
-struct hset;
 struct dbmw;
 struct values_scan;
+struct values_recovery;
 
 /**
  * Value databases transferred between the main thread and storage jobs.
@@ -63,7 +65,20 @@ void values_storage_open(struct values_storage *vs, const char *dir,
 bool values_storage_reset(const char *dir);
 void values_storage_adopt(struct values_storage *vs);
 void values_storage_discard(struct values_storage *vs);
-void values_init_data(const struct hset *dbkeys);
+enum values_recovery_status {
+	DHT_RECOVERY_KEEP,
+	DHT_RECOVERY_DROP,
+	DHT_RECOVERY_ERROR
+};
+
+struct values_recovery *values_recovery_create(void);
+enum values_recovery_status values_recovery_retain(struct values_recovery *vr,
+	const struct values_storage *vs, const kuid_t *id, const kuid_t *cid,
+	uint64 dbkey, time_t now, time_t *expire);
+bool values_recovery_finish(struct values_recovery *vr,
+	const struct values_storage *vs);
+void values_recovery_adopt(struct values_recovery **vrp);
+void values_recovery_free(struct values_recovery **vrp);
 void values_storage_detach(struct values_storage *vs);
 void values_storage_close(struct values_storage *vs, const char *dir);
 void values_close(void);
