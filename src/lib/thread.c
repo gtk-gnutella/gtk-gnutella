@@ -437,6 +437,7 @@ struct thread_element {
 	unsigned signalled;				/**< Unblocking signal events sent */
 	unsigned sig_generation;		/**< Signal reception generation number */
 	bool sig_disabled;				/**< Cheap way of disabling all signals */
+	unsigned lock_grants;			/**< Queued lock acquisitions in progress */
 	int in_signal_handler;			/**< Counts signal handler nesting */
 	int sleep_interruptible;		/**< Shall a signal interrupt blocking? */
 	uint termination_key;			/**< For releasing the termination dam */
@@ -769,7 +770,8 @@ thread_sig_present(const struct thread_element *te)
 static inline bool
 thread_sig_pending(const struct thread_element *te)
 {
-	return 0 == thread_element_lock_count(te) && thread_sig_present(te);
+	return 0 == thread_element_lock_count(te) && thread_sig_present(te) &&
+		0 == te->lock_grants;
 }
 
 /**
@@ -2370,6 +2372,7 @@ thread_element_reset(struct thread_element *te)
 	te->stack_overflow = FALSE;
 	te->in_syscall = FALSE;
 	te->sig_disabled = FALSE;
+	te->lock_grants = 0;
 	te->recursive_lockwait = FALSE;
 	te->cancl = THREAD_CANCEL_ENABLE;
 	tsig_emptyset(&te->sig_mask);
@@ -5048,10 +5051,11 @@ thread_sig_handle(struct thread_element *te)
 	THREAD_STATS_INCX(sig_handled_count);
 
 	/*
-	 * If we've disabled all signals, don't process now.
+	 * If we've disabled all signals, or a queued acquisition may already
+	 * have been granted without accounting, don't process now.
 	 */
 
-	if G_UNLIKELY(te->sig_disabled)
+	if G_UNLIKELY(te->sig_disabled || te->lock_grants != 0)
 		return FALSE;
 
 	/*
@@ -5311,11 +5315,13 @@ thread_check_suspended_element(struct thread_element *te, bool sigs)
 	if G_UNLIKELY(te->suspend != 0) {
 		size_t cnt = thread_element_lock_count(te);
 
-		if (0 == cnt)
+		if (0 == cnt && 0 == te->lock_grants)
 			delayed |= thread_suspend_self(te);
 		else if (thread_in_crash_mode()) {
-			s_rawwarn("suspending %s which holds %zu lock%s",
-				thread_element_name_raw(te), PLURAL(cnt));
+			s_rawwarn("suspending %s which holds %zu lock%s "
+				"(%u pending grant%s)",
+				thread_element_name_raw(te), PLURAL(cnt),
+				PLURAL(te->lock_grants));
 
 			delayed |= thread_suspend_loop(te);	/* Unconditional */
 		}
@@ -7474,6 +7480,49 @@ thread_lock_is_problematic(void)
 }
 
 /**
+ * Protect a queued lock acquisition against cooperative thread signals and
+ * normal suspension, until its grant can be accounted for.
+ *
+ * A lock may be granted by another thread at any time after enqueueing,
+ * including whilst the waiter is sleeping or recording lock contention.
+ * The grant is not yet reflected in the thread's lock stack.
+ *
+ * The caller may hold a hidden spinlock and must establish the protection
+ * before making its ticket visible.  Use thread_find() to avoid discovering
+ * a new thread whilst on the lock acquisition path.
+ *
+ * @return the opaque thread element, or NULL if not yet available.
+ */
+const void *
+thread_lock_grant_begin(void)
+{
+	struct thread_element *te = NULL;	/* Avoid compiler warning */
+
+	te = thread_find(&te);
+	if G_LIKELY(te != NULL)
+		te->lock_grants++;
+	return te;
+}
+
+/**
+ * End protection of a queued lock acquisition.
+ *
+ * Do not dispatch signals or suspend here: if accounting is requested,
+ * the caller must immediately enter thread_lock_got(), which can release
+ * the acquired lock before processing either of these requests.
+ */
+void
+thread_lock_grant_end(const void *element)
+{
+	struct thread_element *te = deconstify_pointer(element);
+
+	if G_LIKELY(te != NULL) {
+		g_assert(te->lock_grants != 0);
+		te->lock_grants--;
+	}
+}
+
+/**
  * Record a waiting condition on the current thread for the specified lock.
  *
  * This is used in case of deadlocks to be able to figure out where the
@@ -7972,7 +8021,7 @@ thread_lock_got(const void *lock, enum thread_lock_kind kind,
 		 * Suspension will be totally transparent to the user code.
 		 */
 
-		if (0 == thread_element_lock_count(te)) {
+		if (0 == thread_element_lock_count(te) && 0 == te->lock_grants) {
 			if (thread_lock_release(lock, kind)) {
 				thread_suspend_self(te);
 				thread_lock_reacquire(te, lock, kind, file, line);
@@ -8193,7 +8242,10 @@ thread_lock_released(const void *lock, enum thread_lock_kind kind,
 		 * now is a good (and safe) time to do it.
 		 */
 
-		if G_UNLIKELY(te->suspend && 0 == thread_element_lock_count(te))
+		if G_UNLIKELY(
+			te->suspend && 0 == thread_element_lock_count(te) &&
+			(0 == te->lock_grants || thread_in_crash_mode())
+		)
 			thread_suspend_self(te);
 
 		return;
@@ -9050,10 +9102,13 @@ thread_element_in_syscall_set(struct thread_element *te, bool value)
 		THREAD_STATS_INCX(thread_syscalls);
 
 	/*
-	 * We can only set the flag to TRUE if we are not holding any locks.
+	 * We can only set the flag to TRUE if we are not holding any locks,
+	 * including locks that may have been granted but not yet accounted for.
 	 */
 
-	if G_UNLIKELY(value && 0 != thread_element_lock_count(te)) {
+	if G_UNLIKELY(
+		value && (0 != thread_element_lock_count(te) || te->lock_grants != 0)
+	) {
 		THREAD_STATS_INCX(thread_syscalls_with_locks);
 		goto done;
 	}
@@ -11739,7 +11794,8 @@ thread_signal_has_pending(size_t locks)
 {
 	struct thread_element *te = thread_get_element();
 
-	return thread_element_lock_count(te) == locks && thread_sig_present(te);
+	return thread_element_lock_count(te) == locks && thread_sig_present(te) &&
+		0 == te->lock_grants;
 }
 
 /**
@@ -13159,6 +13215,7 @@ thread_dump_thread_element_log(logagent_t *la, unsigned options, unsigned stid)
 	DUMPF("%u",  sig_generation);
 	DUMPF("%d",  in_signal_handler);
 	DUMPB(sig_disabled);
+	DUMPF("%u", lock_grants);
 	DUMPF("%d",  sleep_interruptible);
 	DUMPB(created);
 	DUMPB(discovered);

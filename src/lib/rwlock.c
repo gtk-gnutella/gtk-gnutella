@@ -1139,6 +1139,7 @@ void
 rwlock_rgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 {
 	struct rwlock_waiting wc;
+	const void *grant = NULL;
 	bool got;
 	unsigned stid = thread_small_id();
 
@@ -1169,6 +1170,7 @@ rwlock_rgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 			rw->readers++;
 			got = TRUE;
 		} else {
+			grant = thread_lock_grant_begin();
 			rwlock_add_read_waiter(rw, &wc, stid);
 			got = FALSE;
 		}
@@ -1182,8 +1184,16 @@ rwlock_rgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 
 	rwlock_readers_record(rw, file, line);
 
+	/*
+	 * No signal processing is safe until we can release the granted lock.
+	 * thread_lock_got() can do so before entering the critical section.
+	 */
+
+	if G_UNLIKELY(grant != NULL)
+		thread_lock_grant_end(grant);
+
 	if (account)
-		rwlock_read_account(rw, file, line);
+		thread_lock_got(rw, THREAD_LOCK_RLOCK, file, line, grant);
 
 	/* Ensure there are no overflows */
 
@@ -1223,6 +1233,7 @@ void
 rwlock_wgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 {
 	struct rwlock_waiting wc;
+	const void *grant = NULL;
 	bool got;
 	unsigned stid = thread_small_id();
 
@@ -1253,6 +1264,7 @@ rwlock_wgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 			rw->writers++;
 			got = TRUE;
 		} else {
+			grant = thread_lock_grant_begin();
 			rwlock_add_write_waiter(rw, &wc, stid);
 			got = FALSE;
 		}
@@ -1294,8 +1306,13 @@ rwlock_wgrab(rwlock_t *rw, const char *file, unsigned line, bool account)
 		}
 	}
 
+	/* See rwlock_rgrab() for the grant protection protocol. */
+
+	if G_UNLIKELY(grant != NULL)
+		thread_lock_grant_end(grant);
+
 	if (account)
-		rwlock_write_account(rw, file, line);
+		thread_lock_got(rw, THREAD_LOCK_WLOCK, file, line, grant);
 }
 
 /**
