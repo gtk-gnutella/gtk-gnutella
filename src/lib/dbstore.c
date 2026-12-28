@@ -58,7 +58,7 @@
 
 #include "override.h"		/* Must be the last header included */
 
-#define DBSTORE_POOL_WATCH	60		/* Dispose of inactive threads after 60 s */
+#define DBSTORE_POOL_WATCH	120		/* Dispose of inactive threads after 120 s */
 
 static const mode_t STORAGE_FILE_MODE = S_IRUSR | S_IWUSR; /* 0600 */
 static unsigned dbstore_debug;
