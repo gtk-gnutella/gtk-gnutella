@@ -982,6 +982,9 @@ get_valuedata_internal(uint64 dbkey, struct valuedata *vd, bool missing_ok)
 	size_t length;
 	bool ioerr;
 
+	if (dht_storage_value_retired(dbkey))
+		return FALSE;		/* A detached value is no longer accessible */
+
 	data = dbmw_read_lock(db_valuedata, &dbkey, &length);
 	if (data != NULL) {
 		g_assert(length == sizeof *vd);
@@ -1027,20 +1030,6 @@ values_db_write(dbmw_t *dw, const uint64 *dbkey, void *data, size_t length)
 {
 	dbmw_lock(dw);
 	dbmw_write(dw, dbkey, data, length);
-	dbmw_unlock(dw);
-}
-
-/**
- * Delete a record from either the value or raw data database.
- *
- * The main thread is the sole writer of live DHT records.  As with
- * values_db_write(), this routine locks only its target DBMW.
- */
-static void
-values_db_delete(dbmw_t *dw, const uint64 *dbkey)
-{
-	dbmw_lock(dw);
-	dbmw_delete(dw, dbkey);
 	dbmw_unlock(dw);
 }
 
@@ -1095,27 +1084,11 @@ values_detach(uint64 dbkey, const struct valuedata *vd, bool has_expired)
 }
 
 /**
- * Physically delete a DB key which the main thread has already detached.
- *
- * No keyinfo, quota, expiration or statistics bookkeeping is done here.
- * Each DBMW is locked separately.  The DB key must never be reused by
- * another value in either of these databases.
- */
-static void
-values_delete_detached(dbmw_t *value, dbmw_t *raw, uint64 dbkey)
-{
-	values_db_delete(raw, &dbkey);
-	values_db_delete(value, &dbkey);
-}
-
-/**
  * Remove a live value from the local store.
  *
- * For now, the two stages (logical detachment and physical deletion)
- * are both performed in the main thread.  A non-expiration removal
- * must also forget any previously recorded expiration candidate, so it
- * cannot be reclaimed again.  When reclaiming an expiration candidate,
- * the caller is iterating over the set and will remove that candidate.
+ * Detach the value in the main thread and defer the actual V/R deletion.
+ * A non-expiration removal must also forget its expiration candidate.
+ * When reclaiming an expiration candidate, the iterator removes it.
  *
  * @return TRUE if the value was logically removed.
  */
@@ -1129,7 +1102,7 @@ delete_valuedata_at_key(uint64 dbkey, const struct valuedata *vd,
 	if (!has_expired)
 		values_forget_expired(dbkey);
 
-	values_delete_detached(db_valuedata, db_rawdata, dbkey);
+	dht_storage_retire_value(dbkey);
 	return TRUE;
 }
 
@@ -2164,6 +2137,26 @@ expired:
 }
 
 /**
+ * Check the raw database count against the logical value count.
+ *
+ * A retired value may still have its raw record, or its deletion may
+ * have completed without the main thread having been notified yet.
+ * With no retirements outstanding the two counts must match exactly.
+ */
+static void
+values_check_count(void)
+{
+	size_t retired = dht_storage_retired_count();
+	size_t count = dbmw_count(db_rawdata);
+
+	g_assert_log(
+		count >= (size_t) values_managed &&
+		count - values_managed <= retired,
+		"rawdata count=%zu, values_managed=%d, retired=%zu",
+		count, values_managed, retired);
+}
+
+/**
  * Store DHT value sent out by remote node.
  *
  * @param kn		the node who sent out the STORE request
@@ -2180,9 +2173,7 @@ values_store(const knode_t *kn, const dht_value_t *v, bool token)
 	knode_check(kn);
 	g_assert(v);
 
-	g_assert_log(dbmw_count(db_rawdata) == (size_t) values_managed,
-		"rawdata count=%zu, values_managed=%d",
-		dbmw_count(db_rawdata), values_managed);
+	values_check_count();
 
 	if (GNET_PROPERTY(dht_storage_debug) > 1) {
 		g_debug("DHT STORE %s as %s v%u.%u (%u byte%s) created by %s (%s)",
@@ -2252,9 +2243,7 @@ values_store(const knode_t *kn, const dht_value_t *v, bool token)
 
 	status =  0 == v->length ? values_remove(kn, v) : values_publish(kn, v);
 
-	g_assert_log(dbmw_count(db_rawdata) == (size_t) values_managed,
-		"rawdata count=%zu, values_managed=%d",
-		dbmw_count(db_rawdata), values_managed);
+	values_check_count();
 
 	/* FALL THROUGH */
 
@@ -2503,7 +2492,9 @@ values_recovery_purge_key(void *key, void *arg)
 	struct values_purge_context *ctx = arg;
 
 	if (ctx->ok && !hset_contains(ctx->keep, key)) {
-		values_db_delete(ctx->dw, key);
+		dbmw_lock(ctx->dw);
+		dbmw_delete(ctx->dw, key);
+		dbmw_unlock(ctx->dw);
 		ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
 	}
 }

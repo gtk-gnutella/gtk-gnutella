@@ -49,6 +49,9 @@ bool dht_storage_starting(const dht_storage_t *storage);
 uint64 dht_storage_allocate_dbkey(void);
 void dht_storage_compact(const struct dbmw *dw);
 void dht_storage_sync(void);
+void dht_storage_retire_value(uint64 dbkey);
+bool dht_storage_value_retired(uint64 dbkey);
+size_t dht_storage_retired_count(void);
 void dht_storage_scan_schedule(void);
 
 #endif /* _dht_storage_h_ */

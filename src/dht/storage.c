@@ -57,13 +57,16 @@
 
 #include "core/gnet_stats.h"
 
+#include "lib/atoms.h"
 #include "lib/bg.h"
 #include "lib/cq.h"
 #include "lib/crash.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
 #include "lib/halloc.h"
+#include "lib/hashing.h"
 #include "lib/hstrfn.h"
+#include "lib/hset.h"
 #include "lib/jq.h"
 #include "lib/log.h"
 #include "lib/path.h"
@@ -75,6 +78,7 @@
 #include "lib/override.h"		/* Must be the last header included */
 
 #define DHT_DBKEY_LOW		1024U
+#define DHT_DELETE_BATCH	256U	/**< Bound main-thread completion work */
 
 enum dht_storage_state {
 	DHT_STORAGE_STARTING,			/**< Opening or recovering the store */
@@ -84,6 +88,19 @@ enum dht_storage_state {
 };
 
 enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
+
+/**
+ * A value detached from its key, awaiting deletion in V/R.
+ *
+ * The main thread collects these entries into a list, which it hands
+ * over to the DBSTORE worker for deletion.  The worker records whether
+ * the deletion succeeded before returning the list to the main thread.
+ */
+struct dht_retired_value {
+	struct dht_retired_value *next;
+	uint64 dbkey;
+	bool deleted;
+};
 
 /**
  * DHT storage session, with ownership shared by the main thread and jq jobs.
@@ -99,6 +116,9 @@ enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
  * The close job is queued behind all such database work.
  *
  * The path, local KUID and storage configuration are immutable.
+ * The retirement lists and retired-ID set are main-thread owned, except
+ * for a submitted batch which is owned by its worker until notification.
+ * At close the unsubmitted list is transferred to the close job.
  * Never hold the lock across an I/O operation or a DBMW call.
  */
 struct dht_storage {
@@ -119,6 +139,14 @@ struct dht_storage {
 	struct values_scan *scan;		/**< Scan in progress or to reclaim */
 	bgtask_t *scan_task;			/**< Main-thread reclamation task */
 	bool scan_running;				/**< Worker still owns scan data / V ref */
+
+	/* Main-thread retirement bookkeeping, transferred at close. */
+	hset_t *retired;				/**< DB keys not yet confirmed deleted */
+	struct dht_retired_value *deletes;	/**< Unsubmitted deletions */
+	struct dht_retired_value *retry;		/**< Failed deletions */
+	struct dht_retired_value *retry_tail;	/**< Last failed deletion */
+	struct dht_retired_value *deleting;	/**< Batch owned by DBSTORE job */
+	cevent_t *delete_ev;				/**< Deferred batch submission */
 };
 
 static inline void
@@ -406,6 +434,119 @@ dht_storage_job(void *arg)
 }
 
 /**
+ * Delete a retired record and confirm its logical absence from DBMW.
+ *
+ * DBMW deletion returns no status.  An uncached deletion may fail, so
+ * check the result before we forget the retired ID.  A cached deletion
+ * will be flushed to disk by the normal DBMW synchronization.
+ */
+static bool
+dht_storage_delete_record(dbmw_t *dw, const void *key)
+{
+	dbmw_lock(dw);
+	dbmw_delete(dw, key);
+	dbmw_unlock(dw);
+
+	return !dbmw_exists(dw, key) && 0 == errno;
+}
+
+/**
+ * Delete a batch of detached values.  No DB key is ever reused within
+ * the retained store, so there is no need to consult the key index.
+ * Never hold a lock on both V and R at the same time.
+ */
+static void
+dht_storage_delete_values(dht_storage_t *ds, struct dht_retired_value *list)
+{
+	struct dht_retired_value *v;
+	size_t deleted = 0, failed = 0;
+
+	for (v = list; v != NULL; v = v->next) {
+		bool raw, value;
+
+		raw = dht_storage_delete_record(ds->values.raw, &v->dbkey);
+		value = dht_storage_delete_record(ds->values.value, &v->dbkey);
+		v->deleted = raw && value;
+
+		if (v->deleted)
+			deleted++;
+		else
+			failed++;
+
+		if (GNET_PROPERTY(dht_storage_debug) > 4)
+			g_debug("DHT storage deletion of DB key %s: R=%s, V=%s",
+				uint64_to_string(v->dbkey),
+				raw ? "gone" : "failed", value ? "gone" : "failed");
+	}
+
+	if (failed)
+		s_warning("DHT storage could not delete %zu retired value%s "
+			"(session=%p)", PLURAL(failed), (void *) ds);
+
+	if (
+		GNET_PROPERTY(dht_storage_debug) > 1 ||
+		(GNET_PROPERTY(dht_storage_debug) && deleted >= 64)
+	) {
+		g_debug("DHT storage deleted %zu retired value%s, %zu failed "
+			"(session=%p)", PLURAL(deleted), failed, (void *) ds);
+	}
+}
+
+/**
+ * Include failed deletions in the next maintenance pass.
+ * Do not repeatedly retry a failing record while fresh work is pending.
+ */
+static void
+dht_storage_delete_retry(dht_storage_t *ds)
+{
+	if (ds->retry != NULL) {
+		ds->retry_tail->next = ds->deletes;
+		ds->deletes = ds->retry;
+		ds->retry = ds->retry_tail = NULL;
+	}
+}
+
+/**
+ * Finish deletions not yet submitted when the DHT was closed.
+ *
+ * The main thread no longer appends to this list and all the earlier
+ * DBSTORE jobs have finished.  Startup recovery can dispose of any
+ * records that could not be removed at close.
+ */
+static void
+dht_storage_delete_pending(dht_storage_t *ds)
+{
+	struct dht_retired_value *v, *next;
+
+	dht_storage_delete_retry(ds);
+
+	if (NULL == ds->deletes)
+		return;
+
+	if (GNET_PROPERTY(dht_storage_debug))
+		g_debug("DHT storage processing pending deletions at close (session=%p)",
+			(void *) ds);
+
+	dht_storage_delete_values(ds, ds->deletes);
+
+	for (v = ds->deletes; v != NULL; v = next) {
+		next = v->next;
+		WFREE(v);
+	}
+	ds->deletes = NULL;
+}
+
+/**
+ * Release one retired DB-key atom from the set.
+ */
+static void
+dht_storage_free_dbkey(const void *key, void *unused)
+{
+	(void) unused;
+	atom_uint64_free(key);
+}
+
+/**
  * Close detached K/V/R handles, with persistence when a directory is
  * supplied.  There must be no outstanding DBMW users of these handles.
  * This can run in a storage worker after a close-time handoff.
@@ -432,6 +573,12 @@ dht_storage_dispose(dht_storage_t *ds)
 	dht_storage_check(ds);
 
 	keys_recovery_free(&ds->recovery);
+	dht_storage_delete_pending(ds);
+	/* A closed session's retired IDs are no longer consulted. */
+	if (ds->retired != NULL) {
+		hset_foreach(ds->retired, dht_storage_free_dbkey, NULL);
+		hset_free_null(&ds->retired);
+	}
 	dht_storage_close_databases(&ds->keys, &ds->values,
 		ds->persist ? ds->dir : NULL);
 }
@@ -469,6 +616,8 @@ dht_storage_unref(dht_storage_t *ds)
 
 		/* In the normal case the close job has released these already. */
 		dht_storage_dispose(ds);
+		g_assert(NULL == ds->deleting);
+		g_assert(NULL == ds->delete_ev);
 
 		spinlock(&dht_st_lck);
 		owner = dht_st_owner == ds;
@@ -785,6 +934,200 @@ dht_storage_compact(const dbmw_t *dw)
 	}
 }
 
+static void dht_storage_delete_submit(dht_storage_t *ds);
+
+/**
+ * Physically remove the submitted batch, even if the session has been
+ * logically closed.  The close job follows this one in the same queue.
+ */
+static void *
+dht_storage_delete_job(void *arg)
+{
+	dht_storage_t *ds = arg;
+
+	dht_storage_check(ds);
+	g_assert(!thread_is_main());
+	dht_storage_delete_values(ds, ds->deleting);
+	return NULL;
+}
+
+/**
+ * Forget successfully deleted IDs, or retain failed deletions for
+ * another attempt.  Keep the retired IDs visible to the main thread
+ * until this notification, not just until the worker finishes.
+ *
+ * A newly collected batch may be submitted now.  Do not immediately
+ * retry failures: the next periodic sync will do so.  Once closed,
+ * never enqueue more work on the old databases.
+ */
+static void
+dht_storage_delete_done(void *unused, void *arg)
+{
+	dht_storage_t *ds = arg;
+	struct dht_retired_value *v, *next;
+	bool active, more;
+
+	(void) unused;
+	dht_storage_check(ds);
+	g_assert(thread_is_main());
+
+	active = dht_st == ds && dht_st_active;
+	more = active && ds->deletes != NULL;
+
+	for (v = ds->deleting; v != NULL; v = next) {
+		next = v->next;
+
+		if (!v->deleted && active) {
+			v->next = ds->retry;
+			ds->retry = v;
+			if (NULL == ds->retry_tail)
+				ds->retry_tail = v;
+		} else {
+			/* At close, the set is handed over to the close job. */
+			if (active) {
+				const void *key;
+				bool found;
+
+				found = hset_contains_extended(ds->retired, &v->dbkey, &key);
+				g_assert(found);
+				hset_remove(ds->retired, &v->dbkey);
+				atom_uint64_free(key);
+			}
+			WFREE(v);
+		}
+	}
+	ds->deleting = NULL;
+
+	if (more)
+		dht_storage_delete_submit(ds);
+
+	dht_storage_unref(ds);
+}
+
+/**
+ * Hand the accumulated retirements over to the DBSTORE queue.
+ *
+ * One bounded batch at a time is sufficient.  If a batch is already
+ * in flight, leave new entries for its completion callback.  Bounding
+ * the batch also bounds the main-thread completion work.  Queue refusal
+ * leaves the list available for a later submission or for close.
+ */
+static void
+dht_storage_delete_submit(dht_storage_t *ds)
+{
+	struct dht_retired_value *tail;
+	unsigned n;
+
+	dht_storage_check(ds);
+	g_assert(thread_is_main());
+	g_assert(dht_st == ds && dht_st_active);
+
+	cq_cancel(&ds->delete_ev);
+
+	if (ds->deleting != NULL || NULL == ds->deletes)
+		return;
+
+	ds->deleting = ds->deletes;
+	tail = ds->deleting;
+	for (n = 1; n < DHT_DELETE_BATCH && tail->next != NULL; n++)
+		tail = tail->next;
+	ds->deletes = tail->next;
+	tail->next = NULL;
+
+	spinlock(&dht_st_lck);
+	ds->refs++;
+	spinunlock(&dht_st_lck);
+
+	if (
+		!jq_insert_full(dbstore_job_queue(), dht_storage_delete_job,
+			ds, dht_storage_delete_done, ds)
+	) {
+		tail->next = ds->deletes;
+		ds->deletes = ds->deleting;
+		ds->deleting = NULL;
+		s_warning("DHT storage deletion job refused (session=%p)", (void *) ds);
+		dht_storage_unref(ds);
+	} else if (GNET_PROPERTY(dht_storage_debug) > 2) {
+		g_debug("DHT storage deletion batch of %u queued (session=%p)",
+			n, (void *) ds);
+	}
+}
+
+/**
+ * Submit accumulated retirements outside the key/value traversal which
+ * discovered them.  No periodic polling is needed.
+ */
+static void
+dht_storage_delete_event(cqueue_t *cq, void *arg)
+{
+	dht_storage_t *ds = arg;
+
+	dht_storage_check(ds);
+	cq_zero(cq, &ds->delete_ev);
+	dht_storage_delete_submit(ds);
+}
+
+/**
+ * Record a DB key which the main thread has logically detached.
+ *
+ * Until the worker confirms its removal, even a stale keydata copy
+ * must not be allowed to read or rewrite the retired value.
+ */
+void
+dht_storage_retire_value(uint64 dbkey)
+{
+	dht_storage_t *ds = dht_st;
+	struct dht_retired_value *v;
+
+	dht_storage_check(ds);
+	g_assert(thread_is_main());
+	g_assert(dht_st_active);
+	g_assert(dbkey != 0);
+
+	if (NULL == ds->retired)
+		ds->retired = hset_create_any(uint64_hash, NULL, uint64_eq);
+
+	g_assert(!hset_contains(ds->retired, &dbkey));
+	hset_insert(ds->retired, atom_uint64_get(&dbkey));
+
+	WALLOC0(v);
+	v->dbkey = dbkey;
+	v->next = ds->deletes;
+	ds->deletes = v;
+
+	if (GNET_PROPERTY(dht_storage_debug) > 4)
+		g_debug("DHT storage retired DB key %s", uint64_to_string(dbkey));
+
+	if (NULL == ds->deleting && NULL == ds->delete_ev)
+		ds->delete_ev = cq_main_insert(1, dht_storage_delete_event, ds);
+}
+
+/**
+ * Is this DB key already detached, but not confirmed deleted yet?
+ * Only the main thread consults or modifies the retired-ID set.
+ */
+bool
+dht_storage_value_retired(uint64 dbkey)
+{
+	g_assert(thread_is_main());
+
+	return dht_st != NULL && dht_st->retired != NULL &&
+		hset_contains(dht_st->retired, &dbkey);
+}
+
+/**
+ * Upper bound on the number of detached records still present in V/R.
+ * Some may already have been deleted, with notification still pending.
+ */
+size_t
+dht_storage_retired_count(void)
+{
+	g_assert(thread_is_main());
+
+	return dht_st != NULL && dht_st->retired != NULL ?
+		hset_count(dht_st->retired) : 0;
+}
+
 /**
  * Flush the DBMW and SDBM caches in the DBSTORE worker.
  *
@@ -836,6 +1179,10 @@ dht_storage_sync(void)
 
 	if (!dht_st_active)
 		return;
+
+	/* Retry unsubmitted or failed retirements before flushing. */
+	dht_storage_delete_retry(ds);
+	dht_storage_delete_submit(ds);
 
 	spinlock(&dht_st_lck);
 	g_assert(DHT_STORAGE_ACTIVE == ds->state);
@@ -1071,6 +1418,7 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 	dht_storage_check(ds);
 
 	cq_periodic_remove(&dht_st_ev);
+	cq_cancel(&ds->delete_ev);
 
 	spinlock(&dht_st_lck);
 	if (DHT_STORAGE_ACTIVE == ds->state) {
