@@ -1104,6 +1104,8 @@ sdbm_unlink(DBM *db)
 	if G_UNLIKELY(db == NULL)
 		return;
 
+	sdbm_check(db);
+
 	sdbm_synchronize(db);
 
 	if (!sdbm_can_release(db, G_STRFUNC, "unlink")) {
@@ -1251,6 +1253,7 @@ rebuild_delete(DBM *db, datum key)
 	int saved_errno = errno;
 
 	assert_sdbm_locked(db);
+
 	if (db->rdb != NULL && 0 == db->rebuild_error) {
 		if (NULL == key.dptr) {
 			sdbm_rebuild_fail(db, EIO);
@@ -1537,8 +1540,11 @@ inserted:
 		 * needs to hold the freshest copy of the data.
 		 */
 
+		g_assert(SDBM_MAGIC == db->rdb->magic);
+
 		if (-1 == storepair(db->rdb, key, val, DBM_REPLACE, NULL))
 			sdbm_rebuild_fail(db, errno);
+
 		errno = saved_errno;
 	}
 
