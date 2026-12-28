@@ -545,8 +545,14 @@ rwlock_wait_queue_dump(const rwlock_t *rw)
 	if (wc != NULL) {
 		s_rawinfo("waiting queue for rwlock %p (%u item%s):",
 			rw, PLURAL(rw->waiters));
+	} else if (0 != rw->waiters || 0 != rw->write_waiters ||
+		NULL != rw->wait_tail)
+	{
+		s_rawwarn("inconsistent empty waiting queue for rwlock %p "
+			"(waiters=%u, write_waiters=%u, tail=%p)",
+			rw, rw->waiters, rw->write_waiters, rw->wait_tail);
 	} else {
-		s_rawwarn("waiting queue for rwlock %p is empty?", rw);
+		s_rawinfo("waiting queue for rwlock %p is empty", rw);
 	}
 
 #ifdef RWLOCK_WRITER_DEBUG
@@ -593,7 +599,7 @@ rwlock_wait_queue_dump(const rwlock_t *rw)
 	while (wc != NULL) {
 		if (RWLOCK_WAITING_MAGIC != wc->magic) {
 			s_rawwarn("corrupted waiting queue for rwlock %p", rw);
-			return;
+			break;
 		}
 		s_rawinfo("%s %s %s-lock %p",
 			thread_safe_id_name(wc->stid),
