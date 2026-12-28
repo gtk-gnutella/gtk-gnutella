@@ -200,10 +200,10 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 	 * Transfer files.
 	 */
 
-	fd_forget_and_close(&ndb->dirf);
-	fd_forget_and_close(&ndb->pagf);
-	fd_forget_and_close(&db->dirf);
-	fd_forget_and_close(&db->pagf);
+	fd_close(&ndb->dirf);
+	fd_close(&ndb->pagf);
+	fd_close(&db->dirf);
+	fd_close(&db->pagf);
 
 #ifdef BIGDATA
 	big_close(ndb);
