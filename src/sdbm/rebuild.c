@@ -103,29 +103,120 @@ sdbm_attr_propagate(DBM *ndb, const DBM *db)
 }
 
 /**
+ * Validate an asynchronous rebuild before installing the new database.
+ *
+ * The original database must be locked, and replication must still be
+ * active.  This routine can be called several times when the database
+ * lock is temporarily relinquished during the rebuilding process.
+ *
+ * @param db        the original database
+ * @param ndb       the rebuilt database
+ *
+ * @return 0 if OK, the error code otherwise.
+ */
+static int
+sdbm_rebuild_validate(const DBM *db, const DBM *ndb)
+{
+    assert_sdbm_locked(db);
+    g_assert(ndb != NULL);
+    g_assert(db->rdb == ndb);
+
+    if (db->rebuild_error != 0)
+        return db->rebuild_error;
+
+    if (
+        sdbm_error(db) || sdbm_error(ndb) ||
+        ndb->read_errors || ndb->write_errors || ndb->bad_pages
+    )
+        return EIO;
+
+    if (db->loose_iterators ||
+        (db->flags & (DBM_ITERATING | DBM_KEYCHECK)))
+        return EBUSY;
+
+    return 0;
+}
+
+static void
+sdbm_rebuild_discard(DBM *db, DBM *ndb)
+{
+    assert_sdbm_locked(db);
+    g_assert(ndb != NULL);
+    g_assert(NULL == db->rdb || ndb == db->rdb);
+
+    if (db->rdb == ndb) {
+        db->rdb = NULL;
+        db->rebuild_error = 0;
+    }
+
+    sdbm_unlink(ndb);
+}
+
+/**
  * Flush the rebuilt database before replacing the original files.
  *
  * There is no need to synchronize critical writes whilst rebuilding into
  * temporary files: a single synchronization of each file suffices once the
  * copy is complete, before any of the original files are removed.
  *
+ * @param db		the main database holding the lock
+ * @param ndb		the rebuilt database
+ * @param atomic	if TRUE, do not relinquish the lock during sync
+ *
  * @return 0 if OK, -1 on failure with errno set.
  */
 static int
-sdbm_rebuild_sync(DBM *ndb)
+sdbm_rebuild_sync(DBM *db, DBM *ndb, bool atomic)
 {
+	assert_sdbm_locked(db);
+
+	/*
+	 * When atomic is FALSE, we rotate the lock before each data sync.
+	 */
+
+	if (!atomic)
+		sdbm_synchronize_yield(db);
+
 #ifdef BIGDATA
 	if (ndb->big != NULL) {
 		int datf = big_datfno(ndb);
 
 		if (datf != -1 && -1 == fd_fdatasync(datf))
 			return -1;
+
+		if (!atomic)
+			sdbm_synchronize_yield(db);
 	}
 #endif
 	if (-1 == fd_fdatasync(ndb->pagf))
 		return -1;
+
+	if (!atomic)
+		sdbm_synchronize_yield(db);
+
 	if (-1 == fd_fdatasync(ndb->dirf))
 		return -1;
+
+	return 0;
+}
+
+/**
+ * Synchronize the possibly cached pages to disk.
+ *
+ * @param db		the main database holding the lock
+ * @param ndb		the rebuilt database
+ * @param atomic	if TRUE, do not relinquish the lock during data syncs
+ *
+ * @return 0 if OK, the error code otherwise.
+ */
+static int
+sdbm_rebuild_full_sync(DBM *db, DBM *ndb, bool atomic)
+{
+	if (
+		(ssize_t) -1 == sdbm_sync(ndb) ||
+		((db->flags & DBM_SYNC) && -1 == sdbm_rebuild_sync(db, ndb, atomic))
+	)
+		return errno != 0 ? errno : EIO;
 
 	return 0;
 }
@@ -146,17 +237,39 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 {
 	int error = 0, openflags;
 	bool dat_opened = FALSE;
+	bool was_async = db->rdb != NULL && ndb == db->rdb;
 
 	assert_sdbm_locked(db);
 	g_assert(1 == ndb->refcnt);
 
-	if (
-		(ssize_t) -1 == sdbm_sync(ndb) ||
-		((db->flags & DBM_SYNC) && -1 == sdbm_rebuild_sync(ndb))
-	) {
-		error = errno != 0 ? errno : EIO;
-		sdbm_unlink(ndb);
-		return error;
+	if (0 != (error = sdbm_rebuild_full_sync(db, ndb, !was_async)))
+		goto discard;
+
+	/*
+	 * Before publishing the installation journal, if the rebuilding
+	 * was asynchronous (i.e. db->rdb is non-NULL), then yield the
+	 * synchronization lock a last time, then perform a last atomic
+	 * disk synchronization, which should be much faster as it is unlikely
+	 * we see many changes to the replicated database.
+	 */
+
+	if (was_async) {
+		sdbm_synchronize_yield(db);
+
+		/*
+		 * We will no longer relinquish the lock until commitment.
+		 *
+		 * However, since we relinquished the lock before, we need to
+		 * revalidate as * there could have been some I/O errors on the
+		 * source or replacement database given that db->rdb has not been
+		 * cleared yet.
+		 */
+
+		if (0 != (error = sdbm_rebuild_validate(db, ndb)))
+			goto discard;
+
+		if (0 != (error = sdbm_rebuild_full_sync(db, ndb, TRUE)))
+			goto discard;
 	}
 
 	/*
@@ -173,13 +286,15 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 			ext, dat_opened, 0 != (db->flags & DBM_SYNC))
 	) {
 		error = errno != 0 ? errno : EIO;
-		sdbm_unlink(ndb);
-		return error;
+		goto discard;
 	}
+
+	/* Now we're committed to installing the new rebuilt database */
+
 	db->rebuild_installing = TRUE;
+	db->rdb = NULL;
 
 	g_assert(NULL == ndb->rdb);
-	db->rdb = NULL;
 
 #ifdef THREADS
 	g_assert(NULL == ndb->lock);		/* Since `ndb' was not thread-safe */
@@ -200,10 +315,10 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 	 * Transfer files.
 	 */
 
-	fd_forget_and_close(&ndb->dirf);
-	fd_forget_and_close(&ndb->pagf);
-	fd_forget_and_close(&db->dirf);
-	fd_forget_and_close(&db->pagf);
+	fd_close(&ndb->dirf);
+	fd_close(&ndb->pagf);
+	fd_close(&db->dirf);
+	fd_close(&db->pagf);
 
 #ifdef BIGDATA
 	big_close(ndb);
@@ -262,6 +377,10 @@ sdbm_replace_descriptor(DBM *db, DBM *ndb, const char *ext)
 	if (db->flags & DBM_BROKEN)
 		s_warning("sdbm: \"%s\" is now broken", sdbm_name(db));
 
+	return error;
+
+discard:
+	sdbm_rebuild_discard(db, ndb);
 	return error;
 }
 
@@ -401,15 +520,12 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 		sdbm_loose_foreach_stats(db, DBM_F_ALLKEYS, rebuild_copy, db, stats);
 		sdbm_synchronize(db);
 
-		db->rdb = NULL;		/* We're done copying, database locked again */
-
 		/*
 		 * If there was an I/O error flagged during the copy, then we do not
 		 * want to keep the rebuilt database.
 		 */
 
 		error = db->rebuild_error;
-		db->rebuild_error = 0;
 		if (0 == error)
 			error = stats->error;
 		if (
@@ -417,15 +533,12 @@ sdbm_rebuild_internal(DBM *db, bool async, struct sdbm_loose_stats *stats)
 				stats->unreadable_pages || stats->malformed_pages ||
 				stats->unreadable_keys || stats->unreadable_values ||
 				reads != db->read_errors || writes != db->write_errors ||
-				removed != db->removed_keys || bad != db->bad_pages ||
-				sdbm_error(db) || sdbm_error(ndb) ||
-				ndb->read_errors || ndb->write_errors || ndb->bad_pages
+				removed != db->removed_keys || bad != db->bad_pages
 			)
 		)
 			error = EIO;
-		if (0 == error && (db->loose_iterators ||
-			(db->flags & (DBM_ITERATING | DBM_KEYCHECK))))
-			error = EBUSY;
+		if (0 == error)
+			error = sdbm_rebuild_validate(db, ndb);
 		if (error != 0)
 			goto error;
 
@@ -492,7 +605,7 @@ error:
 	 */
 
 	if (ndb != NULL)
-		sdbm_unlink(ndb);
+		sdbm_rebuild_discard(db, ndb);
 
 	if (!db->rebuild_installing)
 		tmp_remove(db, ext);

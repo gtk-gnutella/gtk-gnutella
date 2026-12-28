@@ -1104,6 +1104,8 @@ sdbm_unlink(DBM *db)
 	if G_UNLIKELY(db == NULL)
 		return;
 
+	sdbm_check(db);
+
 	sdbm_synchronize(db);
 
 	if (!sdbm_can_release(db, G_STRFUNC, "unlink")) {
@@ -1251,6 +1253,7 @@ rebuild_delete(DBM *db, datum key)
 	int saved_errno = errno;
 
 	assert_sdbm_locked(db);
+
 	if (db->rdb != NULL && 0 == db->rebuild_error) {
 		if (NULL == key.dptr) {
 			sdbm_rebuild_fail(db, EIO);
@@ -1537,8 +1540,11 @@ inserted:
 		 * needs to hold the freshest copy of the data.
 		 */
 
+		g_assert(SDBM_MAGIC == db->rdb->magic);
+
 		if (-1 == storepair(db->rdb, key, val, DBM_REPLACE, NULL))
 			sdbm_rebuild_fail(db, errno);
+
 		errno = saved_errno;
 	}
 
@@ -3776,6 +3782,74 @@ sdbm_clearerr(DBM *db)
 #endif
 	sdbm_unsynchronize(db);
 	errno = saved_errno;
+}
+
+/**
+ * Get the latest modification time of the files making up the database.
+ *
+ * Hold the SDBM lock across the metadata queries, so an asynchronous
+ * rebuild cannot replace the file descriptors in the middle of the
+ * operation.  The .dat file is optional and may not have been opened
+ * yet.  Do not open it merely to obtain its modification time.
+ *
+ * No dirty pages are flushed and no database I/O status is changed.
+ *
+ * @param db		the database
+ * @param mtime		where to store the latest modification time
+ *
+ * @return TRUE on success, FALSE with errno set on error.  On failure,
+ * the supplied time is left untouched.
+ */
+bool
+sdbm_mtime(DBM *db, time_t *mtime)
+{
+	filestat_t st;
+	time_t latest;
+	int error = errno;
+	bool ok = FALSE;
+
+	sdbm_check(db);
+	g_assert(mtime != NULL);
+	sdbm_synchronize(db);
+
+	if G_UNLIKELY(db->flags & DBM_BROKEN) {
+		errno = EIO;
+		goto done;
+	}
+
+	if (-1 == fstat(db->dirf, &st))
+		goto done;
+	latest = st.st_mtime;
+
+	if (-1 == fstat(db->pagf, &st))
+		goto done;
+	latest = MAX(latest, st.st_mtime);
+
+#ifdef BIGDATA
+	if (db->datname != NULL) {
+		int fd = db->big != NULL ? big_datfno(db) : -1;
+
+		if (fd >= 0) {
+			if (-1 == fstat(fd, &st))
+				goto done;
+			latest = MAX(latest, st.st_mtime);
+		} else if (0 == stat(db->datname, &st)) {
+			latest = MAX(latest, st.st_mtime);
+		} else if (ENOENT != errno) {
+			goto done;
+		}
+	}
+#endif	/* BIGDATA */
+
+	*mtime = latest;
+	ok = TRUE;
+
+done:
+	if (!ok)
+		error = errno;
+	sdbm_unsynchronize(db);
+	errno = error;
+	return ok;
 }
 
 int

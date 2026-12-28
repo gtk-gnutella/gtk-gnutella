@@ -171,6 +171,7 @@
 #include "lib/tmalloc.h"
 #include "lib/tm.h"
 #include "lib/tpool.h"
+#include "lib/tsig.h"
 #include "lib/utf8.h"
 #include "lib/vendors.h"
 #include "lib/vmea.h"
@@ -209,6 +210,9 @@
 #define SLOW_UPDATE_PERIOD		20	/**< Update period for `main_slow_update' */
 #define EXIT_GRACE				30	/**< Seconds to wait before exiting */
 #define ATEXIT_TIMEOUT			20	/**< Final cleanup must not take longer */
+#define DHT_EXIT_GRACE			10	/**< Seconds to wait for DHT storage */
+#define DHT_EXIT_GRACE_FAST		1	/**< Short grace period for fast exits */
+#define DHT_EXIT_POLL			50	/**< Milliseconds between checks */
 
 #define LOAD_HIGH_WATERMARK		95	/**< % amount over which we're overloaded */
 #define LOAD_LOW_WATERMARK		80	/**< lower threshold to clear condition */
@@ -632,6 +636,88 @@ main_dispatch(void)
 	}
 }
 
+/**
+ * Wait for DHT storage jobs to finish before shutting down the thread pools.
+ *
+ * The background scheduler has already been closed.  We must dispatch TEQ
+ * events in the main thread since the completion callbacks release the
+ * remaining storage references.  No network or callout events are needed.
+ *
+ * @param fast		whether this is an accelerated shutdown
+ *
+ * @return TRUE if DHT storage has been released.
+ */
+static bool G_COLD
+main_dht_drain(bool fast)
+{
+	unsigned grace = fast ? DHT_EXIT_GRACE_FAST : DHT_EXIT_GRACE;
+	unsigned retries = grace * 1000 / DHT_EXIT_POLL;
+	tm_t start;
+	tsigset_t set, old;
+
+	if (!dht_storage_pending()) {
+		if (GNET_PROPERTY(dht_storage_debug))
+			g_debug("SHUTDOWN DHT storage already released");
+		return TRUE;
+	}
+
+	/*
+	 * Do not dispatch callbacks from a foreign exit() or a signal handler.
+	 * Only the main thread can consume its own job completion events.
+	 */
+
+	if (
+		from_atexit ||
+		THREAD_MAIN_ID != thread_small_id() ||
+		0 != thread_sighandler_level()
+	) {
+		g_warning("not waiting for DHT storage jobs in this exit context");
+		return FALSE;
+	}
+
+	if (GNET_PROPERTY(shutdown_debug) || GNET_PROPERTY(dht_storage_debug))
+		g_debug("SHUTDOWN waiting at most %u second%s for DHT storage",
+			PLURAL(grace));
+
+	tm_now_exact(&start);
+	tsig_emptyset(&set);
+	tsig_addset(&set, TSIG_TEQ);
+
+	while (dht_storage_pending()) {
+		tm_t now;
+
+		/* Avoid re-entering the TEQ dispatcher through its signal handler. */
+		thread_sigmask(TSIG_BLOCK, &set, &old);
+		teq_dispatch();
+		thread_sigmask(TSIG_SETMASK, &old, NULL);
+
+		if (!dht_storage_pending())
+			break;
+
+		/* Limit retries as well, in case the wall clock moves backwards. */
+		tm_now_exact(&now);
+		if (
+			0 == retries ||
+			tm_cmp(&now, &start) < 0 ||
+			tm_elapsed_f(&now, &start) >= grace
+		)
+			break;
+
+		retries--;
+		thread_sleep_ms(DHT_EXIT_POLL);
+	}
+
+	if (dht_storage_pending()) {
+		g_warning("DHT storage jobs still pending at shutdown");
+		return FALSE;
+	}
+
+	if (GNET_PROPERTY(shutdown_debug) || GNET_PROPERTY(dht_storage_debug))
+		g_debug("SHUTDOWN DHT storage released");
+
+	return TRUE;
+}
+
 /*
  * If they requested abnormal termination after shutdown, comply now.
  */
@@ -683,6 +769,7 @@ gtk_gnutella_exit(int exit_code)
 		!(shutdown_requested && (shutdown_user_flags & GTKG_SHUTDOWN_OFAST));
 	bool crashing =
 		shutdown_requested && (shutdown_user_flags & GTKG_SHUTDOWN_OCRASH);
+	bool dht_drained;
 
 	/*
 	 * In case this routine is part of an automatic restarting sequence,
@@ -745,6 +832,10 @@ gtk_gnutella_exit(int exit_code)
 	DO_BOOL(dht_close, TRUE);
 	DO(ipp_cache_save_all);
 	DO(bg_close);
+
+	exit_step = "main_dht_drain";
+	dht_drained = main_dht_drain(crashing || !byeall);
+
 	DO(jq_close);
 	DO(tpool_close);
 
@@ -759,8 +850,10 @@ gtk_gnutella_exit(int exit_code)
 
 	safe_to_exit = TRUE;	/* Will immediately exit if re-entered */
 
-	if (debugging(0) || signal_received || shutdown_requested)
-		g_info("context files and settings closed properly");
+	if (debugging(0) || signal_received || shutdown_requested) {
+		g_info("context files and settings closed %s",
+			dht_drained ? "properly" : "with incomplete DHT storage shutdown");
+	}
 
 	if (from_atexit)
 		return;
@@ -922,12 +1015,16 @@ gtk_gnutella_exit(int exit_code)
 	 *		--RAM, 2016-10-28
 	 */
 
+	/* Storage workers may not have left cleanly: do not reclaim memory. */
+	if (!dht_drained && OPT(cleanup))
+		g_warning("skipping final cleanup: DHT storage did not drain");
+
 	if (debugging(0) || signal_received || shutdown_requested) {
 		g_info("%s final shutdown sequence...",
-			OPT(cleanup) ? "running" : "skipping");
+			OPT(cleanup) && dht_drained ? "running" : "skipping");
 	}
 
-	if (!OPT(cleanup))
+	if (!OPT(cleanup) || !dht_drained)
 		goto quick_restart;
 
 	/*
@@ -1103,7 +1200,9 @@ gtk_gnutella_exit(int exit_code)
 	DO(signal_close);
 
 quick_restart:
-	g_info("gtk-gnutella shut down %s.", crashing ? "quickly" : "cleanly");
+	g_info("gtk-gnutella shut down %s.",
+		!dht_drained ? "with incomplete DHT storage shutdown" :
+		crashing ? "quickly" : "cleanly");
 
 	if (shutdown_requested) {
 		handle_user_shutdown_request(shutdown_user_mode);

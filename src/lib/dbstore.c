@@ -44,6 +44,7 @@
 #include "atoms.h"
 #include "dbmap.h"
 #include "dbmw.h"
+#include "fd.h"
 #include "file.h"
 #include "getcpucount.h"
 #include "halloc.h"
@@ -214,27 +215,27 @@ dbstore_create(const char *name, const char *dir, const char *base,
 /**
  * Opens or create a disk database with an SDBM back-end.
  *
- * If we can't access the SDBM files on disk, we'll transparently use
- * an in-core version.
+ * Optionally refuse the RAM fallback or an incomplete copy to RAM.
+ * Related databases must not be reconciled from incomplete information.
  *
  * @param name				the name of the storage created, for logs
  * @param dir				the directory where SDBM files will be put
  * @param base				the base name of SDBM files
- * @param flags				the sdbm_open() flags
  * @param kv				key/value description
  * @param packing			key/value serialization description
  * @param cache_size		Amount of items to cache (0 = no cache, 1 = default)
  * @param hash_func			Key hash function
  * @param eq_func			Key equality test function
- * @param incore			If TRUE, allow fallback to a RAM-only database
+ * @param incore			If TRUE, load the database into RAM
+ * @param strict			If TRUE, fail rather than use incomplete data
  *
- * @return the DBMW wrapping object.
+ * @return the DBMW wrapping object, NULL on failure in strict mode.
  */
-dbmw_t *
-dbstore_open(const char *name, const char *dir, const char *base,
+static dbmw_t *
+dbstore_open_internal(const char *name, const char *dir, const char *base,
 	dbstore_kv_t kv, dbstore_packing_t packing,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
-	bool incore)
+	bool incore, bool strict)
 {
 	dbmw_t *dw;
 
@@ -245,6 +246,11 @@ dbstore_open(const char *name, const char *dir, const char *base,
 
 	dw = dbstore_create_internal(name, dir, base, O_CREAT | O_RDWR,
 			kv, packing, cache_size, hash_func, eq_func, FALSE);
+
+	if (strict && DBMAP_SDBM != dbmw_map_type(dw)) {
+		dbmw_destroy(dw, TRUE);
+		return NULL;
+	}
 
 	if (dw != NULL && dbstore_debug > 0) {
 		size_t count = dbmw_count(dw);
@@ -272,6 +278,11 @@ dbstore_open(const char *name, const char *dir, const char *base,
 		if (!dbmw_copy(dw, dram)) {
 			s_warning("DBSTORE could not load DBMW \"%s\" (%u key%s) from %s",
 				dbmw_name(dw), (unsigned) PLURAL(count), base);
+			if (strict) {
+				dbmw_destroy(dram, TRUE);
+				dbmw_destroy(dw, TRUE);
+				return NULL;
+			}
 		}
 
 		dbmw_destroy(dw, TRUE);
@@ -285,6 +296,33 @@ dbstore_open(const char *name, const char *dir, const char *base,
 	}
 
 	return dw;
+}
+
+/**
+ * Open a database, falling back to RAM if persistent storage is unavailable.
+ */
+dbmw_t *
+dbstore_open(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore)
+{
+	return dbstore_open_internal(name, dir, base, kv, packing,
+		cache_size, hash_func, eq_func, incore, FALSE);
+}
+
+/**
+ * Open a database only if its persistent contents can be accessed, even
+ * when the caller wants to load it into RAM.  Return NULL on failure.
+ */
+dbmw_t *
+dbstore_open_strict(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore)
+{
+	return dbstore_open_internal(name, dir, base, kv, packing,
+		cache_size, hash_func, eq_func, incore, TRUE);
 }
 
 /**
@@ -306,14 +344,11 @@ dbstore_sync(dbmw_t *dw)
 }
 
 /**
- * Synchronize a DBMW database, flushing its local cache.
+ * Report the outcome of a local cache flush.
  */
-void
-dbstore_flush(dbmw_t *dw)
+static void
+dbstore_flush_report(dbmw_t *dw, ssize_t n)
 {
-	ssize_t n;
-
-	n = dbmw_sync(dw, DBMW_SYNC_CACHE);
 	if (-1 == n) {
 		g_warning("DBSTORE could not flush cache for DBMW \"%s\": %m",
 			dbmw_name(dw));
@@ -324,6 +359,15 @@ dbstore_flush(dbmw_t *dw)
 }
 
 /**
+ * Synchronize a DBMW database, flushing its local cache.
+ */
+void
+dbstore_flush(dbmw_t *dw)
+{
+	dbstore_flush_report(dw, dbmw_sync(dw, DBMW_SYNC_CACHE));
+}
+
+/**
  * Fully synchronize DBMW database: flush local cache, then the SDBM layer.
  */
 void
@@ -331,6 +375,17 @@ dbstore_sync_flush(dbmw_t *dw)
 {
 	dbstore_flush(dw);		/* Flush cached dirty values... */
 	dbstore_sync(dw);		/* ...then sync database layer */
+}
+
+/**
+ * Synchronize both caches, releasing the DBMW cache lock after considering
+ * at most slice keys.  The underlying DBMAP sync is unchanged.
+ */
+void
+dbstore_sync_flush_sliced(dbmw_t *dw, size_t slice)
+{
+	dbstore_flush_report(dw, dbmw_sync_sliced(dw, DBMW_SYNC_CACHE, slice));
+	dbstore_sync(dw);
 }
 
 /**
@@ -537,27 +592,91 @@ dbstore_compact_async_launch(void *arg)
 }
 
 /**
- * Launch a background DBMW database rebuild.
+ * Launch a background DBMW database rebuild, optionally notifying the
+ * caller upon completion.
  *
- * A job is enqueued in the job queue to request the asynchronous rebuild.
- * This will ensure that we only have one pending rebuild request per DBMW
- * database going on at the same time when this API is used.
+ * The queue rejects duplicate rebuild requests for the same underlying
+ * SDBM.  The completion routine is called after the rebuild job has
+ * released its SDBM reference and jq has removed the job identity.
  *
- * This can be used on a non thread-safe DBMW object, but it will make the
- * underlying SDBM database thread-safe automatically, since there will be
- * some amount of concurrency at that level due to the asynchronous rebuild.
+ * This can be used on a non thread-safe DBMW object, but will make
+ * the underlying SDBM database thread-safe automatically.
+ *
+ * @return TRUE if queued, FALSE if no SDBM or the job was refused.
+ * On FALSE, the completion routine will not be called.
  */
-void
-dbstore_compact_background(const dbmw_t *dw)
+bool
+dbstore_compact_background_full(const dbmw_t *dw,
+	notify_data_fn_t done, void *done_arg)
 {
 	const dbmap_t *dm = dbmw_map(dw);
 	DBM *db = dbmap_sdbm_ref(dm);
 
 	if (NULL == db)
-		return;			/* Not a DBMW backed by an SDBM database */
+		return FALSE;		/* Not a DBMW backed by an SDBM database */
 
-	if (!jq_insert(dbstore_job_queue(), dbstore_compact_async_launch, db))
+	if (
+		!jq_insert_full(dbstore_job_queue(), dbstore_compact_async_launch,
+			db, done, done_arg)
+	) {
 		sdbm_unref(&db);	/* Not given to any thread finally */
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/**
+ * Launch a background DBMW database rebuild without notification.
+ */
+void
+dbstore_compact_background(const dbmw_t *dw)
+{
+	dbstore_compact_background_full(dw, NULL, NULL);
+}
+
+/**
+ * Discard a persisted database and synchronize the truncation of its files.
+ *
+ * Open the SDBM directly (without DBMW's RAM fallback) to allow any pending
+ * rebuild installation to be recovered before clearing the database.  The
+ * page and directory files must be synchronized even if no cached pages
+ * were dirty: sdbm_sync() alone is not a storage-device barrier.
+ *
+ * There must be no other open handle or pending access to this database.
+ * This is a potentially blocking operation, intended for a background job.
+ * The caller is responsible for synchronizing the parent directory if
+ * needed (in particular, before committing new persistent metadata).
+ *
+ * @return TRUE on success, FALSE with errno set on failure.
+ */
+bool
+dbstore_reset(const char *dir, const char *base)
+{
+	char *path = make_pathname(dir, base);
+	DBM *db = sdbm_open(path, O_CREAT | O_TRUNC | O_RDWR, STORAGE_FILE_MODE);
+	bool ok = FALSE;
+	int error = errno;
+
+	HFREE_NULL(path);
+	if (NULL == db)
+		goto done;
+
+	if (0 == sdbm_clear(db) && -1 != sdbm_sync(db)) {
+		int datfd = sdbm_datfno(db);
+
+		ok = 0 == fd_fdatasync(sdbm_pagfno(db)) &&
+			0 == fd_fdatasync(sdbm_dirfno(db)) &&
+			(datfd < 0 || 0 == fd_fdatasync(datfd));
+	}
+	error = errno;
+	sdbm_close(db);
+
+done:
+	if (!ok)
+		errno = error ? error : EIO;
+
+	return ok;
 }
 
 static void

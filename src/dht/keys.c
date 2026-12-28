@@ -74,6 +74,7 @@
 #include "knode.h"
 #include "publish.h"
 #include "routing.h"
+#include "storage.h"
 #include "values.h"
 
 #include "if/dht/kademlia.h"
@@ -89,18 +90,18 @@
 #include "lib/atoms.h"
 #include "lib/bstr.h"
 #include "lib/cq.h"
-#include "lib/crash.h"
 #include "lib/dbmw.h"
 #include "lib/dbstore.h"
 #include "lib/glib-missing.h"
-#include "lib/halloc.h"
 #include "lib/hikset.h"
-#include "lib/hset.h"
+#include "lib/log.h"
 #include "lib/patricia.h"
 #include "lib/pmsg.h"
 #include "lib/pslist.h"
 #include "lib/str.h"
 #include "lib/stringify.h"
+#include "lib/thread.h"
+#include "lib/tm.h"
 #include "lib/walloc.h"
 
 #include "lib/override.h"		/* Must be the last header included */
@@ -340,38 +341,62 @@ keys_is_nearby(const kuid_t *id)
 }
 
 /**
- * Get keydata from database.
+ * Copy keydata from the database into caller-owned storage.
+ *
+ * The record is locked only while making the copy, so the caller may
+ * safely access other databases or re-enter the keys layer afterwards.
+ * Keydata contains no pointers requiring a deep copy.
  *
  * @param id	the KUID of the key
- * @param clone	if TRUE, return a halloc()'ed shallow clone of the data
+ * @param kd	where to copy the keydata
+ *
+ * @return TRUE if the keydata could be retrieved.
  */
-static struct keydata *
-get_keydata(const kuid_t *id, bool clone)
+static bool
+get_keydata(const kuid_t *id, struct keydata *kd)
 {
-	struct keydata *kd;
+	const struct keydata *data;
 	size_t length;
+	bool ioerr;
 
-	kd = dbmw_read(db_keydata, id, &length);
-
-	if (kd == NULL) {
-		if (dbmw_has_ioerr(db_keydata)) {
-			s_warning_once_per(LOG_PERIOD_MINUTE,
-				"DBMW \"%s\" I/O error, bad things could happen...",
-				dbmw_name(db_keydata));
-		} else {
-			s_warning_once_per(LOG_PERIOD_SECOND,
-				"key %s exists but was not found in DBMW \"%s\"",
-				kuid_to_hex_string(id), dbmw_name(db_keydata));
-		}
-		return NULL;
+	data = dbmw_read_lock(db_keydata, id, &length);
+	if (data != NULL) {
+		g_assert(length == sizeof *kd);
+		*kd = *data;
+		dbmw_key_unlock(db_keydata, id);
+		return TRUE;
 	}
 
-	g_assert(length != 0);	/* Since we deserialized keydata correctly */
+	ioerr = errno != 0 && dbmw_get_ioerr(db_keydata) != 0;
+	dbmw_key_unlock(db_keydata, id);	/* Locked even on failure */
 
-	if (clone)
-		kd = hcopy(kd, length);
+	if (ioerr) {
+		s_warning_once_per(LOG_PERIOD_MINUTE,
+			"DBMW \"%s\" I/O error, bad things could happen...",
+			dbmw_name(db_keydata));
+	} else {
+		s_warning_once_per(LOG_PERIOD_SECOND,
+			"key %s exists but was not found in DBMW \"%s\"",
+			kuid_to_hex_string(id), dbmw_name(db_keydata));
+	}
 
-	return kd;
+	return FALSE;
+}
+
+/**
+ * Store caller-owned keydata in the database.
+ *
+ * Only the main thread modifies DHT records, which is why the copy
+ * does not need to be kept locked between retrieval and write-back.
+ * Lock the DBMW for just the unconditional write, without looking up
+ * the key again.
+ */
+static void
+write_keydata(const kuid_t *id, struct keydata *kd)
+{
+	dbmw_lock(db_keydata);
+	dbmw_write(db_keydata, id, PTRLEN(kd));
+	dbmw_unlock(db_keydata);
 }
 
 /**
@@ -427,7 +452,11 @@ lookup_secondary(const struct keydata *kd, const kuid_t *skey)
 }
 
 /**
- * Reclaim key info and data.
+ * Reclaim key info and data.  The key may still hold values when we
+ * discard inconsistent keydata.
+ *
+ * When called from a removal iterator, let the iterator remove the entry
+ * from the set instead of modifying it here.
  *
  * @param ki			the keyinfo to reclaim
  * @param can_remove	whether to remove from the `keys' set
@@ -435,17 +464,25 @@ lookup_secondary(const struct keydata *kd, const kuid_t *skey)
 static void
 keys_reclaim(struct keyinfo *ki, bool can_remove)
 {
-	g_assert(ki);
-	g_assert_log(0 == ki->values || can_remove,
-		"%s(): ki->values=%u, can_remove=%s",
-		G_STRFUNC, ki->values, bool_to_string(can_remove));
+	keyinfo_check(ki);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 2)
 		g_debug("DHT STORE key %s reclaimed", kuid_to_hex_string(ki->kuid));
 
-	dbmw_delete(db_keydata, ki->kuid);
-	if (can_remove)
-		hikset_remove(keys, &ki->kuid);
+	/*
+	 * Keep the reclaimed KUID for deferred deletion.  If called from an
+	 * iterator, the entry is still in the set until the callback returns.
+	 * The deletion job will not be submitted from within this traversal.
+	 */
+
+	dht_storage_retire_key(ki->kuid);
+
+	if (can_remove) {
+		bool found;
+		g_assert(hikset_lookup(keys, ki->kuid) == ki);
+		found = hikset_remove(keys, ki->kuid);
+		g_assert(found);
+	}
 
 	gnet_stats_dec_general(GNR_DHT_KEYS_HELD);
 	if (ki->flags & DHT_KEY_F_CACHED)
@@ -457,36 +494,58 @@ keys_reclaim(struct keyinfo *ki, bool can_remove)
 }
 
 /**
+ * Reclaim a key left empty by a background expiration candidate, from
+ * the main-thread reclamation callout only.  Unlike on-demand expiration,
+ * no caller can still be using its keyinfo here.  Reclaim as the old
+ * periodic sweep would, within the same bounded batch as the value, so
+ * large scans do not leave a burst of empty keys for the next load update.
+ */
+void
+keys_reclaim_empty(const kuid_t *id)
+{
+	struct keyinfo *ki = hikset_lookup(keys, id);
+
+	if (ki != NULL) {
+		keyinfo_check(ki);
+		if (0 == ki->values)
+			keys_reclaim(ki, TRUE);
+	}
+}
+
+/**
  * See whether we can expire values stored under the key.
+ *
+ * @param ki			the key to check
+ * @param now			current time
+ * @param can_remove	whether we can remove the key from the set ourselves
  *
  * @return TRUE if OK, FALSE if keyinfo was reclaimed due to inconsistency.
  */
 static bool
-keys_expire_values(struct keyinfo *ki, time_t now)
+keys_expire_values(struct keyinfo *ki, time_t now, bool can_remove)
 {
-	struct keydata *kd;
+	struct keydata kd;
 	int i;
 	int expired = 0;
 	time_t next_expire = TIME_T_MAX;
 	const char *reason = NULL;
 	char buf[80];
 
-	kd = get_keydata(ki->kuid, FALSE);
-	if (NULL == kd) {
+	if (!get_keydata(ki->kuid, &kd)) {
 		reason = "cannot retrieve associated keydata";
 		goto discard_key;
 	}
 
-	if (kd->values != ki->values) {
+	if (kd.values != ki->values) {
 		str_bprintf(ARYLEN(buf), "expected %u value%s, has %u in keydata",
-			PLURAL(ki->values), kd->values);
+			PLURAL(ki->values), kd.values);
 		reason = buf;
 		goto discard_key;
 	}
 
-	for (i = 0; i < kd->values; i++) {
-		uint64 dbkey = kd->dbkeys[i];
-		time_t expire = kd->expire[i];
+	for (i = 0; i < kd.values; i++) {
+		uint64 dbkey = kd.dbkeys[i];
+		time_t expire = kd.expire[i];
 
 		if (
 			delta_time(now, expire) >= 0 &&
@@ -499,11 +558,11 @@ keys_expire_values(struct keyinfo *ki, time_t now)
 			 * we use a mandatory warning.
 			 */
 
-			if (kd->expire[i] != expire) {
+			if (kd.expire[i] != expire) {
 				g_warning("DHT KEYS mismatching expire time for value #%d in %s"
 					" (held %u, should have been %u)",
 					i, kuid_to_hex_string(ki->kuid),
-					(uint) kd->expire[i], (uint) expire);
+					(uint) kd.expire[i], (uint) expire);
 			}
 		} else {
 			next_expire = MIN(expire, next_expire);
@@ -536,7 +595,7 @@ discard_key:
 		kuid_to_hex_string(ki->kuid), PLURAL(ki->values),
 		reason);
 
-	keys_reclaim(ki, TRUE);
+	keys_reclaim(ki, can_remove);
 	return FALSE;
 }
 
@@ -605,7 +664,7 @@ keys_get_status(const kuid_t *id, bool *full, bool *loaded, bool can_expire)
 		time_t now = tm_time();
 
 		if (now >= ki->next_expire) {
-			if (!keys_expire_values(ki, now))
+			if (!keys_expire_values(ki, now, TRUE))
 				return;		/* Key info reclaimed */
 		}
 	}
@@ -628,7 +687,7 @@ uint64
 keys_has(const kuid_t *id, const kuid_t *cid, bool store)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
+	struct keydata kd;
 	uint64 dbkey;
 
 	ki = hikset_lookup(keys, id);
@@ -638,14 +697,13 @@ keys_has(const kuid_t *id, const kuid_t *cid, bool store)
 	if (store)
 		ki->store_requests++;
 
-	kd = get_keydata(id, FALSE);
-	if (kd == NULL)
+	if (!get_keydata(id, &kd))
 		return 0;
 
-	g_assert_log(ki->values == kd->values,
-		"ki->values=%u, kd->values=%u", ki->values, kd->values);
+	g_assert_log(ki->values == kd.values,
+		"ki->values=%u, kd->values=%u", ki->values, kd.values);
 
-	dbkey = lookup_secondary(kd, cid);
+	dbkey = lookup_secondary(&kd, cid);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 15) {
 		g_debug("DHT lookup secondary for %s/%s => dbkey %s",
@@ -660,40 +718,48 @@ keys_has(const kuid_t *id, const kuid_t *cid, bool store)
  * Remove value from a key, discarding the association between the creator ID
  * and the 64-bit DB key.
  *
- * The keys is known to hold the value already.
+ * Only detach the value if the association still matches the supplied
+ * primary key, creator and DB key.  An expiration candidate may have
+ * become stale since it was collected.
+ *
+ * The main thread is the sole writer of the key association and its
+ * keyinfo.  No value or raw data DBMW is locked here.
  *
  * @param id		the primary key
  * @param cid		the secondary key (creator's ID)
- * @param dbkey		the 64-bit DB key (informational, for assertions)
+ * @param dbkey		the 64-bit DB key expected under the secondary key
+ *
+ * @return TRUE if the association was removed, FALSE if it no longer
+ * matches or the keydata could not be retrieved.
  */
-void
+bool
 keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
+	struct keydata kd;
 	int idx;
 
 	ki = hikset_lookup(keys, id);
 
-	g_assert(ki);
+	if (NULL == ki || !get_keydata(id, &kd))
+		return FALSE;
 
-	kd = get_keydata(id, FALSE);
-	if (NULL == kd)
-		return;
+	g_assert(kd.values <= MAX_VALUES);
+	g_assert_log(ki->values == kd.values,
+		"ki->values=%u, kd->values=%u", ki->values, kd.values);
 
-	g_assert(kd->values != 0);
-	g_assert(kd->values <= MAX_VALUES);
-	g_assert_log(ki->values == kd->values,
-		"ki->values=%u, kd->values=%u", ki->values, kd->values);
+	idx = lookup_secondary_idx(&kd, cid);
 
-	idx = lookup_secondary_idx(kd, cid);
+	if (idx < 0)
+		return FALSE;
 
-	g_assert(idx >= 0 && idx < kd->values);
-	g_assert(dbkey == kd->dbkeys[idx]);
+	g_assert(idx < kd.values);
+	if (dbkey != kd.dbkeys[idx])
+		return FALSE;
 
-	ARRAY_REMOVE(kd->creators, idx, kd->values);
-	ARRAY_REMOVE(kd->dbkeys,   idx, kd->values);
-	ARRAY_REMOVE(kd->expire,   idx, kd->values);
+	ARRAY_REMOVE(kd.creators, idx, kd.values);
+	ARRAY_REMOVE(kd.dbkeys,   idx, kd.values);
+	ARRAY_REMOVE(kd.expire,   idx, kd.values);
 
 	/*
 	 * We do not synchronously delete empty keys.
@@ -708,7 +774,7 @@ keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 	 * Reclaiming of dead keys happens during periodic key load computation.
 	 */
 
-	kd->values--;
+	kd.values--;
 	ki->values--;
 
 	/*
@@ -718,16 +784,18 @@ keys_remove_value(const kuid_t *id, const kuid_t *cid, uint64 dbkey)
 	ki->next_expire = TIME_T_MAX;
 
 	for (idx = 0; idx < ki->values; idx++) {
-		ki->next_expire = MIN(ki->next_expire, kd->expire[idx]);
+		ki->next_expire = MIN(ki->next_expire, kd.expire[idx]);
 	}
 
-	dbmw_write(db_keydata, id, PTRLEN(kd));
+	write_keydata(id, &kd);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 2) {
 		g_debug("DHT STORE key %s now holds only %d/%d value%s, expire in %s",
 			kuid_to_hex_string(id), ki->values, MAX_VALUES, plural(ki->values),
 			compact_time(delta_time(ki->next_expire, tm_time())));
 	}
+
+	return TRUE;
 }
 
 /**
@@ -741,15 +809,13 @@ void
 keys_update_value(const kuid_t *id, const kuid_t *cid, time_t expire)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
+	struct keydata kd;
 
 	ki = hikset_lookup(keys, id);
 	g_assert(ki != NULL);
 
 	ki->next_expire = MIN(ki->next_expire, expire);
-	kd = get_keydata(id, FALSE);
-
-	if (kd != NULL) {
+	if (get_keydata(id, &kd)) {
 		int low = 0, high = ki->values - 1;
 		bool found = FALSE;
 
@@ -759,10 +825,10 @@ keys_update_value(const kuid_t *id, const kuid_t *cid, time_t expire)
 
 			g_assert(mid >= 0 && mid < ki->values);
 
-			c = kuid_cmp(&kd->creators[mid], cid);
+			c = kuid_cmp(&kd.creators[mid], cid);
 
 			if G_UNLIKELY(0 == c) {
-				kd->expire[mid] = expire;
+				kd.expire[mid] = expire;
 				found = TRUE;
 				break;
 			} else if (c < 0) {
@@ -773,7 +839,20 @@ keys_update_value(const kuid_t *id, const kuid_t *cid, time_t expire)
 		}
 
 		if (found) {
-			dbmw_write(db_keydata, id, PTRLEN(kd));
+			int i;
+
+			/*
+			 * Keep the earliest expiration accurate even when republishing
+			 * extends it: an obsolete deadline could trigger a full scan.
+			 */
+			if (kd.values == ki->values) {
+				g_assert(kd.values <= MAX_VALUES);
+				ki->next_expire = TIME_T_MAX;
+				for (i = 0; i < kd.values; i++)
+					ki->next_expire = MIN(ki->next_expire, kd.expire[i]);
+			}
+
+			write_keydata(id, &kd);
 		} else if (GNET_PROPERTY(dht_keys_debug)) {
 			g_warning("DHT KEYS %s(): creator %s not found under %s",
 				G_STRFUNC, kuid_to_hex_string(cid), kuid_to_hex_string2(id));
@@ -815,10 +894,11 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 	uint64 dbkey, time_t expire)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
-	struct keydata new_kd;
+	struct keydata kd;
+	bool new_key;
 
 	ki = hikset_lookup(keys, id);
+	new_key = NULL == ki;
 
 	/*
 	 * If we're storing the first value under a key, we do not have any
@@ -845,11 +925,10 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 
 		hikset_insert_key(keys, &ki->kuid);
 
-		kd = &new_kd;
-		kd->values = 0;						/* will be incremented below */
-		kd->creators[0] = *cid;				/* struct copy */
-		kd->dbkeys[0] = dbkey;
-		kd->expire[0] = expire;
+		ZERO(&kd);
+		kd.creators[0] = *cid;				/* struct copy */
+		kd.dbkeys[0] = dbkey;
+		kd.expire[0] = expire;
 
 		gnet_stats_inc_general(GNR_DHT_KEYS_HELD);
 		if (!in_kball)
@@ -858,14 +937,12 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 		int low = 0;
 		int high = ki->values - 1;
 
-		kd = get_keydata(id, FALSE);
-
-		if (NULL == kd)
+		if (!get_keydata(id, &kd))
 			return;
 
-		g_assert(kd->values < MAX_VALUES);
-		g_assert_log(ki->values == kd->values,
-			"ki->values=%u, kd->values=%u", ki->values, kd->values);
+		g_assert(kd.values < MAX_VALUES);
+		g_assert_log(ki->values == kd.values,
+			"ki->values=%u, kd->values=%u", ki->values, kd.values);
 
 		if (GNET_PROPERTY(dht_storage_debug) > 5) {
 			g_debug("DHT STORE existing key %s (%u common bit%s) "
@@ -881,7 +958,7 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 		 * the key structure to recreate it a little bit later.
 		 */
 
-		if (0 == kd->values)
+		if (0 == kd.values)
 			goto empty;
 
 		/*
@@ -895,7 +972,7 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 
 			g_assert(mid >= 0 && mid < ki->values);
 
-			c = kuid_cmp(&kd->creators[mid], cid);
+			c = kuid_cmp(&kd.creators[mid], cid);
 
 			if G_UNLIKELY(0 == c)
 				g_error("new creator KUID %s must not already be present",
@@ -908,30 +985,30 @@ keys_add_value(const kuid_t *id, const kuid_t *cid,
 
 		/* Make room for inserting new item at `low' */
 
-		ARRAY_FIXED_MAKEROOM(kd->creators, low, kd->values);
-		ARRAY_FIXED_MAKEROOM(kd->dbkeys,   low, kd->values);
-		ARRAY_FIXED_MAKEROOM(kd->expire,   low, kd->values);
+		ARRAY_FIXED_MAKEROOM(kd.creators, low, kd.values);
+		ARRAY_FIXED_MAKEROOM(kd.dbkeys,   low, kd.values);
+		ARRAY_FIXED_MAKEROOM(kd.expire,   low, kd.values);
 
 		/* FALL THROUGH */
 
 	empty:
 		/* Insert new item at `low' */
 
-		kd->creators[low] = *cid;			/* struct copy */
-		kd->dbkeys[low] = dbkey;
-		kd->expire[low] = expire;
+		kd.creators[low] = *cid;			/* struct copy */
+		kd.dbkeys[low] = dbkey;
+		kd.expire[low] = expire;
 
 		ki->next_expire = MIN(ki->next_expire, expire);
 	}
 
-	kd->values++;
+	kd.values++;
 	ki->values++;
 
-	dbmw_write(db_keydata, id, PTRLEN(kd));
+	write_keydata(id, &kd);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 2)
 		g_debug("DHT STORE %s key %s now holds %d/%d value%s",
-			&new_kd == kd ? "new" : "existing",
+			new_key ? "new" : "existing",
 			kuid_to_hex_string(id), ki->values, MAX_VALUES, plural(ki->values));
 }
 
@@ -952,7 +1029,7 @@ int
 keys_get_all(const kuid_t *id, dht_value_t **valvec, int valcnt)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
+	struct keydata kd;
 	int i;
 	int vcnt = valcnt;
 	dht_value_t **vvec = valvec;
@@ -966,19 +1043,18 @@ keys_get_all(const kuid_t *id, dht_value_t **valvec, int valcnt)
 
 	/*
 	 * During values_get(), we may recurse back to keys_remove_value()
-	 * via * delete_valuedata_at_key(), in case we detect that the
+	 * via delete_valuedata_at_key(), in case we detect that the
 	 * database is corrupted.
 	 *
-	 * Therefore, we must clone the returned data structure to be sure
-	 * we will keep iterating over memory we control.
+	 * The local keydata copy lets us keep iterating over memory we
+	 * control when this happens.
 	 */
 
-	kd = get_keydata(id, TRUE);
-	if (kd == NULL)				/* DB failure */
+	if (!get_keydata(id, &kd))			/* DB failure */
 		return 0;
 
-	for (i = 0; i < kd->values && vcnt > 0; i++) {
-		uint64 dbkey = kd->dbkeys[i];
+	for (i = 0; i < kd.values && vcnt > 0; i++) {
+		uint64 dbkey = kd.dbkeys[i];
 		dht_value_t *v;
 
 		g_assert(0 != dbkey);
@@ -992,8 +1068,6 @@ keys_get_all(const kuid_t *id, dht_value_t **valvec, int valcnt)
 		*vvec++ = v;
 		vcnt--;
 	}
-
-	hfree(kd);
 
 	return vvec - valvec;		/* Amount of entries filled */
 }
@@ -1022,7 +1096,7 @@ keys_get(const kuid_t *id, dht_value_type_t type,
 	float *loadptr, bool *cached)
 {
 	struct keyinfo *ki;
-	struct keydata *kd;
+	struct keydata kd;
 	int i;
 	int vcnt = valcnt;
 	dht_value_t **vvec = valvec;
@@ -1048,16 +1122,14 @@ keys_get(const kuid_t *id, dht_value_type_t type,
 
 	/*
 	 * During values_get(), we may recurse back to keys_remove_value()
-	 * via * delete_valuedata_at_key(), in case we detect that the
+	 * via delete_valuedata_at_key(), in case we detect that the
 	 * database is corrupted.
 	 *
-	 * Therefore, we must clone the returned data structure to be sure
-	 * we will keep iterating over memory we control.
+	 * The local keydata copy lets us keep iterating over memory we
+	 * control when this happens.
 	 */
 
-
-	kd = get_keydata(id, TRUE);
-	if (kd == NULL)				/* DB failure */
+	if (!get_keydata(id, &kd))			/* DB failure */
 		return 0;
 
 	/*
@@ -1066,7 +1138,7 @@ keys_get(const kuid_t *id, dht_value_type_t type,
 	 */
 
 	for (i = 0; i < secondary_count && vcnt > 0; i++) {
-		uint64 dbkey = lookup_secondary(kd, secondary[i]);
+		uint64 dbkey = lookup_secondary(&kd, secondary[i]);
 		dht_value_t *v;
 
 		if (0 == dbkey)
@@ -1108,8 +1180,8 @@ keys_get(const kuid_t *id, dht_value_type_t type,
 	 * No secondary keys specified.  Look them all up.
 	 */
 
-	for (i = 0; i < kd->values && vcnt > 0; i++) {
-		uint64 dbkey = kd->dbkeys[i];
+	for (i = 0; i < kd.values && vcnt > 0; i++) {
+		uint64 dbkey = kd.dbkeys[i];
 		dht_value_t *v;
 
 		g_assert(0 != dbkey);
@@ -1142,8 +1214,6 @@ keys_get(const kuid_t *id, dht_value_type_t type,
 	}
 
 done:
-	hfree(kd);		/* Free cloned data */
-
 	if (cached)
 		*cached = (ki->flags & DHT_KEY_F_CACHED) ? TRUE : FALSE;
 
@@ -1219,6 +1289,8 @@ install_periodic_kball(int period)
 struct load_ctx {
 	size_t values;
 	time_t now;
+	bool scan;					/**< Use background expiration */
+	bool due;					/**< At least one key is due */
 };
 
 /**
@@ -1235,11 +1307,14 @@ keys_update_load(void *val, void *u)
 	keyinfo_check(ki);
 
 	/*
-	 * Check for expired values.
+	 * For an SDBM-backed V database, only note whether an expiration
+	 * scan is needed.  Keep the selective expiration path for RAM maps.
 	 */
 
 	if (ctx->now >= ki->next_expire) {
-		if (!keys_expire_values(ki, ctx->now))
+		if (ctx->scan)
+			ctx->due = TRUE;
+		else if (!keys_expire_values(ki, ctx->now, FALSE))
 			return TRUE;		/* ki was freed, delete entry */
 	}
 
@@ -1273,7 +1348,8 @@ keys_update_load(void *val, void *u)
 
 /**
  * Callout queue periodic event for request load updates.
- * Also reclaims dead keys holding no values.
+ * Also reclaims dead keys holding no values and requests a background
+ * scan if any remaining key is due for expiration.
  */
 static bool
 keys_periodic_load(void *unused_obj)
@@ -1282,9 +1358,19 @@ keys_periodic_load(void *unused_obj)
 
 	(void) unused_obj;
 
-	ctx.values = 0;
+	ZERO(&ctx);
 	ctx.now = tm_time();
+	ctx.scan = dht_storage_ready() && values_storage_can_scan();
+	/*
+	 * Do not let a deletion worker examine a keyinfo which the callback
+	 * has freed but the removal iterator has not yet unlinked.
+	 */
+	hikset_lock(keys);
 	hikset_foreach_remove(keys, keys_update_load, &ctx);
+	hikset_unlock(keys);
+
+	if (ctx.scan && ctx.due)
+		dht_storage_scan_schedule();
 
 	g_assert_log(values_count() == ctx.values,
 		"values_count()=%zu, ctx.values=%zu", values_count(), ctx.values);
@@ -1429,139 +1515,266 @@ keys_periodic_kball(cqueue_t *cq, void *unused_obj)
 	keys_update_kball();
 }
 
-struct keys_create_context {
+static void keys_free_kv(void *val, void *u_x);
+
+/**
+ * Free a key index and the keyinfo entries it owns.
+ */
+void
+keys_storage_free_index(hikset_t **set)
+{
+	if (*set != NULL) {
+		hikset_foreach(*set, keys_free_kv, NULL);
+		hikset_free_null(set);
+	}
+}
+
+enum keys_recovery_magic { KEYS_RECOVERY_MAGIC = 0x7d1ef2c1U };
+
+/**
+ * Key index and quota accounting prepared by the startup worker.
+ */
+struct keys_recovery {
+	enum keys_recovery_magic magic;
+	hikset_t *index;
+	struct values_recovery *values;
+};
+
+static inline void
+keys_recovery_check(const struct keys_recovery *r)
+{
+	g_assert(r != NULL);
+	g_assert(KEYS_RECOVERY_MAGIC == r->magic);
+}
+
+/**
+ * Dispose of a private recovery result, possibly only partially built.
+ */
+void
+keys_recovery_free(struct keys_recovery **rp)
+{
+	struct keys_recovery *r = *rp;
+
+	if (NULL == r)
+		return;
+
+	keys_recovery_check(r);
+	keys_storage_free_index(&r->index);
+	values_recovery_free(&r->values);
+	r->magic = 0;
+	WFREE(r);
+	*rp = NULL;
+}
+
+struct keys_recovery_context {
+	const dht_storage_t *storage;
 	const kuid_t *our_kuid;
-	hset_t *dbkeys;				/* Value/raw data DB keys (atoms) */
+	dbmw_t *dw;
+	const struct values_storage *vs;
+	struct keys_recovery *recovery;
+	uint64 dbkey_limit;
+	time_t now;
+	bool ok;
 };
 
 /**
- * DBMW foreach iterator to reload keyinfo.
+ * Recover one key and its still valid associations.  Leave healthy
+ * keydata untouched: only rewrite a key if some of its values were
+ * removed or their expiration time needed correcting.
  *
- * @return TRUE if persisted entry can be deleted.
+ * The snapshot key is independent from the DBMW cache, and no DBMW
+ * lock is held when checking the two value databases.
  */
-static bool G_COLD
-reload_ki(void *key, void *value, size_t u_len, void *data)
+static void
+keys_recovery_key(void *key, void *arg)
 {
-	struct keys_create_context *ctx = data;
-	const struct keydata *kd = value;
+	struct keys_recovery_context *ctx = arg;
 	const kuid_t *id = key;
+	const struct keydata *data;
+	struct keydata old, kd;
 	struct keyinfo *ki;
-	size_t common;
-	time_t next_expire = TIME_T_MAX, last_expire = 0, now = tm_time();
+	time_t next_expire = TIME_T_MAX;
+	size_t len;
 	unsigned i;
+	bool changed = FALSE;
 
-	(void) u_len;
+	if (!ctx->ok)
+		return;
 
-	if (0 == kd->values)
-		return TRUE;
-
-	/*
-	 * Check whether key has expired: if all the values associated with it
-	 * have expired, there will be no need to recreate the keyinfo and
-	 * retrieve the associated value data.
-	 */
-
-	for (i = 0; i < kd->values; i++) {
-		last_expire = MAX(last_expire, kd->expire[i]);
+	if (!dht_storage_starting(ctx->storage)) {
+		ctx->ok = FALSE;
+		return;
 	}
 
-	if (delta_time(now, last_expire) >= 0)
-		return TRUE;
+	data = dbmw_read_lock(ctx->dw, id, &len);
+	if (NULL == data) {
+		bool failed = dbmw_get_ioerr(ctx->dw) != 0 ||
+			(errno != 0 && EINVAL != errno);
 
-	/*
-	 * We're going to keep at least one of the values, prepare keyinfo.
-	 */
-
-	common = kuid_common_prefix(ctx->our_kuid, id);
-	ki = allocate_keyinfo(id, common);
-	hikset_insert_key(keys, &ki->kuid);
-
-	/*
-	 * Values will be inserted later, just prepare the DB keys we need to
-	 * load to restore them.
-	 */
-
-	for (i = 0; i < kd->values; i++) {
-		uint64 dbkey = kd->dbkeys[i];
-
-		if (delta_time(now, kd->expire[i]) >= 0)
-			continue;		/* This value has already expired */
-
-		next_expire = MIN(next_expire, kd->expire[i]);
-
-		if (!hset_contains(ctx->dbkeys, &dbkey)) {
-			const uint64 *dbatom = atom_uint64_get(&dbkey);
-			hset_insert(ctx->dbkeys, dbatom);
+		dbmw_key_unlock(ctx->dw, id);	/* Locked even on failure */
+		if (failed) {
+			ctx->ok = FALSE;
+			return;
 		}
+		goto remove;
 	}
 
-	ki->next_expire = next_expire;
-
-	return FALSE;		/* Keep keydata */
-}
-
-static void G_COLD
-keys_free_dbkey(const void *key, void *u_data)
-{
-	const uint64 *dbkey = key;
-
-	(void) u_data;
-	atom_uint64_free(dbkey);
-}
-
-/**
- * Set iterator to remove keys with no values.
- */
-static bool G_COLD
-keys_discard_if_empty(void *key, void *u_data)
-{
-	struct keyinfo *ki = key;
-
-	keyinfo_check(ki);
-	(void) u_data;
-
-	if (0 == ki->values) {
-		if (GNET_PROPERTY(dht_keys_debug) > 1) {
-			g_debug("DHT KEYS no values retrieved for key %s, discarding",
-				kuid_to_hex_string(ki->kuid));
-		}
-
-		keys_reclaim(ki, FALSE);
-		return TRUE;
+	if (len != sizeof old || data->values > MAX_VALUES) {
+		dbmw_key_unlock(ctx->dw, id);
+		goto remove;
 	}
 
-	return FALSE;		/* Keep key */
-}
-
-/**
- * DBMW iterator to delete keys with no values.
- */
-static bool G_COLD
-keys_delete_if_empty(void *u_key, void *value, size_t u_len, void *u_data)
-{
-	struct keydata *kd = value;
-
-	(void) u_data;
-	(void) u_len;
-	(void) u_key;
-
-	return 0 == kd->values;
-}
-
-/**
- * DBMW iterator to reset key data.
- */
-static void G_COLD
-keys_reset_keydata(void *key, void *u_data)
-{
-	struct keyinfo *ki = key;
-	struct keydata kd;
-
-	keyinfo_check(ki);
-	(void) u_data;
-
+	old = *data;
+	dbmw_key_unlock(ctx->dw, id);
 	ZERO(&kd);
-	dbmw_write(db_keydata, ki->kuid, VARLEN(kd));
+
+	for (i = 0; i < old.values; i++) {
+		uint64 dbkey = old.dbkeys[i];
+		enum values_recovery_status status;
+		time_t expire;
+
+		if (
+			0 == dbkey || dbkey >= ctx->dbkey_limit ||
+			delta_time(ctx->now, old.expire[i]) >= 0
+		)
+			continue;
+
+		/* Creator IDs must be unique and sorted within a key. */
+
+		if (
+			kd.values != 0 &&
+			kuid_cmp(&kd.creators[kd.values - 1], &old.creators[i]) >= 0
+		)
+			continue;
+
+		status = values_recovery_retain(ctx->recovery->values, ctx->vs,
+			id, &old.creators[i], dbkey, ctx->now, &expire);
+
+		if (DHT_RECOVERY_ERROR == status) {
+			ctx->ok = FALSE;
+			return;
+		}
+
+		if (DHT_RECOVERY_DROP == status)
+			continue;
+
+		if (expire != old.expire[i]) {
+			g_warning("DHT KEYS expiration mismatch for key %s, DB key %s",
+				kuid_to_hex_string(id), uint64_to_string(dbkey));
+			changed = TRUE;
+		}
+
+		kd.creators[kd.values] = old.creators[i];
+		kd.dbkeys[kd.values] = dbkey;
+		kd.expire[kd.values++] = expire;
+		next_expire = MIN(next_expire, expire);
+	}
+
+	if (0 == kd.values)
+		goto remove;
+
+	if (changed || kd.values != old.values) {
+		dbmw_lock(ctx->dw);
+		dbmw_write(ctx->dw, id, VARLEN(kd));
+		ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+		dbmw_unlock(ctx->dw);
+		if (!ctx->ok)
+			return;
+	}
+
+	ki = allocate_keyinfo(id, kuid_common_prefix(ctx->our_kuid, id));
+	ki->values = kd.values;
+	ki->next_expire = next_expire;
+	hikset_insert_key(ctx->recovery->index, &ki->kuid);
+	return;
+
+remove:
+	dbmw_lock(ctx->dw);
+	dbmw_delete(ctx->dw, id);
+	ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+	dbmw_unlock(ctx->dw);
+}
+
+/**
+ * Recover a private store before making it available to the main thread.
+ * First reconcile the key database and build the complete set of values
+ * to retain.  Only then can we safely purge unreferenced V/R records.
+ *
+ * On I/O failure, retry startup instead of purging data based on a
+ * partial scan.  Nothing in this routine refers to the live DHT store.
+ * The caller owns the recovery result, even on failure.
+ */
+bool
+keys_recovery_run(const dht_storage_t *storage, const kuid_t *our_kuid,
+	dbmw_t *dw, const struct values_storage *vs, uint64 limit,
+	struct keys_recovery **rp)
+{
+	struct keys_recovery_context ctx;
+	struct keys_recovery *r;
+	pslist_t *list;
+
+	g_assert(NULL == *rp);
+
+	WALLOC0(r);
+	r->magic = KEYS_RECOVERY_MAGIC;
+	*rp = r;
+	r->index = hikset_create(
+		offsetof(struct keyinfo, kuid), HASH_KEY_FIXED, KUID_RAW_SIZE);
+	r->values = values_recovery_create();
+
+	ctx.storage = storage;
+	ctx.our_kuid = our_kuid;
+	ctx.dw = dw;
+	ctx.vs = vs;
+	ctx.recovery = r;
+	ctx.dbkey_limit = limit;
+	ctx.now = tm_time();
+	ctx.ok = TRUE;
+
+	if (GNET_PROPERTY(dht_storage_debug) > 1)
+		g_debug("DHT storage reconciling persisted keys and values");
+
+	list = dbmw_all_keys(dw);
+	if (NULL == list && errno != 0)
+		return FALSE;
+
+	pslist_foreach(list, keys_recovery_key, &ctx);
+	dbmw_free_all_keys(dw, list);
+
+	if (
+		!ctx.ok || !dht_storage_starting(storage) ||
+		dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_SYNC_MAP) < 0 ||
+		dbmw_get_ioerr(dw) != 0 ||
+		dbmw_dirty_count(dw) != 0 || dbmw_lost_writes(dw) != 0 ||
+		hikset_count(r->index) != dbmw_count(dw) ||
+		dbmw_get_ioerr(dw) != 0
+	)
+		return FALSE;
+
+	return values_recovery_finish(r->values, vs);
+}
+
+/**
+ * Transfer recovered key information and value accounting to the main
+ * thread, replacing the empty in-core index.
+ */
+void
+keys_recovery_adopt(struct keys_recovery **rp)
+{
+	struct keys_recovery *r = *rp;
+
+	keys_recovery_check(r);
+	g_assert(r->index != NULL);
+	g_assert(0 == hikset_count(keys));
+
+	keys_storage_free_index(&keys);
+	keys = r->index;
+	hikset_thread_safe(keys);
+	r->index = NULL;
+	values_recovery_adopt(&r->values);
+	keys_recovery_free(rp);
+	gnet_stats_set_general(GNR_DHT_KEYS_HELD, hikset_count(keys));
+	gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
 }
 
 /**
@@ -1572,8 +1785,7 @@ keys_sync(void *unused_obj)
 {
 	(void) unused_obj;
 
-	dbstore_sync_flush(db_keydata);
-	values_sync();
+	dht_storage_sync();
 
 	return TRUE;		/* Keep calling */
 }
@@ -1586,78 +1798,93 @@ keys_compact(void *unused_obj)
 {
 	(void) unused_obj;
 
-	dbstore_compact_background(db_keydata);
+	dht_storage_compact(db_keydata);
 
 	return TRUE;		/* Keep calling */
 }
 
 /**
- * Recreate keyinfo data from persisted information.
+ * Open the key database, independently from the live database pointer.
+ * A NULL directory requests an empty, temporary in-core database.
+ * Mark the DBMW thread-safe before any DHT access to its cache.
+ * Return NULL on failure to open the persisted database.
  */
-static void G_COLD
-keys_init_keyinfo(void)
+dbmw_t *
+keys_storage_open(const char *dir, bool incore)
 {
-	struct keys_create_context ctx;
+	dbstore_kv_t kv = { KUID_RAW_SIZE, NULL, sizeof(struct keydata), 0 };
+	dbstore_packing_t packing =
+		{ serialize_keydata, deserialize_keydata, NULL };
+	dbmw_t *dw;
 
-	if (GNET_PROPERTY(dht_keys_debug)) {
-		size_t count = dbmw_count(db_keydata);
-		g_debug("DHT KEYS scanning %u persisted key%s",
-			(unsigned) PLURAL(count));
+	if (NULL == dir) {
+		dw = dbstore_create(db_keywhat, NULL, db_keybase,
+			kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, TRUE);
+	} else {
+		dw = dbstore_open_strict(db_keywhat, dir, db_keybase,
+			kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq, incore);
 	}
 
-	ctx.our_kuid = get_our_kuid();
-	ctx.dbkeys = hset_create(HASH_KEY_FIXED, sizeof(uint64));
+	if (dw != NULL)
+		dbmw_thread_safe(dw);
+	return dw;
+}
 
-	dbmw_foreach_remove(db_keydata, reload_ki, &ctx);
+/**
+ * Discard the persisted key database before creating a new superblock.
+ */
+bool
+keys_storage_reset(const char *dir)
+{
+	return dbstore_reset(dir, db_keybase);
+}
 
-	if (GNET_PROPERTY(dht_keys_debug)) {
-		size_t count = dbmw_count(db_keydata);
-		g_debug("DHT KEYS kept %u key%s, now loading associated values",
-			(unsigned) PLURAL(count));
+/**
+ * Install the recovered key database in the main thread.
+ */
+void
+keys_storage_adopt(dbmw_t *dw)
+{
+	g_assert(thread_is_main());
+
+	dbmw_unref(&db_keydata);
+	db_keydata = dw;
+}
+
+/**
+ * Close a detached key database, persisting it when a directory is supplied.
+ */
+void
+keys_storage_close(dbmw_t **dw, const char *dir)
+{
+	if (dir != NULL) {
+		dbstore_close(*dw, dir, db_keybase);
+		*dw = NULL;
+	} else {
+		dbmw_unref(dw);
 	}
+}
 
-	/*
-	 * FIXME:
-	 * Unfortunately, we have to reset the keydata database for each of
-	 * the keys we're going to recreate, because the logic adding values
-	 * back to the key will fill each of the keydata appropriately, and it
-	 * expects the amount of values in the keyinfo and the keydata to match.
-	 *
-	 * Therefore, we need to rename the old keydata database, open a new one,
-	 * write empty keydata values in it, then discard the old keydata if
-	 * everything goes well.  In case of a crash in the middle of the
-	 * restoration, we'll be able to recover by opening the old keydata first
-	 * if it exists.
-	 *
-	 * It is far from critical though: if we reset the keydata database and
-	 * we crash in the middle of the restore, then we'll lose all the persisted
-	 * keys and values and will simply restart with an empty storage.
-	 *
-	 * Given the contorsions needed to fix that, and the little value for
-	 * the user, just leaving a FIXME note.
-	 *		--RAM, 2012-11-17
-	 */
+/**
+ * @return the number of keys held in the main-thread index.
+ */
+size_t
+keys_storage_count(void)
+{
+	return hikset_count(keys);
+}
 
-	hikset_foreach(keys, keys_reset_keydata, NULL);
-	values_init_data(ctx.dbkeys);
-
-	hset_foreach(ctx.dbkeys, keys_free_dbkey, NULL);
-	hset_free_null(&ctx.dbkeys);
-
-	hikset_foreach_remove(keys, keys_discard_if_empty, NULL);
-	dbmw_foreach_remove(db_keydata, keys_delete_if_empty, NULL);
-
-	if (!crash_was_restarted())
-		keys_compact(NULL);
-
-	g_soft_assert_log(hikset_count(keys) == dbmw_count(db_keydata),
-		"keys reloaded: %zu, key data persisted: %zu",
-		hikset_count(keys), dbmw_count(db_keydata));
-
-	if (GNET_PROPERTY(dht_keys_debug))
-		g_debug("DHT KEYS reloaded %zu key%s", PLURAL(hikset_count(keys)));
-
-	gnet_stats_set_general(GNR_DHT_KEYS_HELD, hikset_count(keys));
+/**
+ * Give the storage session ownership of the adopted key index.
+ *
+ * Its ownership is transferred to the storage session on adoption,
+ * and it stays alive until all queued K deletions have finished.
+ */
+hikset_t *
+keys_storage_index(void)
+{
+	g_assert(thread_is_main());
+	return keys;
 }
 
 /**
@@ -1667,9 +1894,6 @@ void G_COLD
 keys_init(void)
 {
 	size_t i;
-	dbstore_kv_t kv = { KUID_RAW_SIZE, NULL, sizeof(struct keydata), 0 };
-	dbstore_packing_t packing =
-		{ serialize_keydata, deserialize_keydata, NULL };
 
 	g_assert(NULL == keys_periodic_ev);
 	g_assert(NULL == keys);
@@ -1680,17 +1904,16 @@ keys_init(void)
 
 	keys = hikset_create(
 		offsetof(struct keyinfo, kuid), HASH_KEY_FIXED, KUID_RAW_SIZE);
+	hikset_thread_safe(keys);
 	install_periodic_kball(KBALL_FIRST);
 
-	db_keydata = dbstore_open(db_keywhat, settings_dht_db_dir(), db_keybase,
-		kv, packing, KEYS_DB_CACHE_SIZE, kuid_hash, kuid_eq,
-		GNET_PROPERTY(dht_storage_in_memory));
+	db_keydata = keys_storage_open(NULL, TRUE);
 
 	for (i = 0; i < N_ITEMS(decimation_factor); i++)
 		decimation_factor[i] = pow(KEYS_DECIMATION_BASE, i);
 
 	values_init();
-	keys_init_keyinfo();
+	dht_storage_init();
 	keys_sync_ev = cq_periodic_main_add(KEYS_SYNC_PERIOD, keys_sync, NULL);
 
 	keys_compact_ev = cq_periodic_main_add(KEYS_COMPACT_PERIOD * 1000,
@@ -1852,20 +2075,27 @@ keys_free_kv(void *val, void *u_x)
 }
 
 /**
- * Close local key management.
+ * Close local key management.  The storage session persists the detached
+ * databases in the DBSTORE worker.
  */
 void G_COLD
 keys_close(void)
 {
+	dht_storage_t *storage;
+	struct values_storage vs;
+
+	/*
+	 * The active index belongs to the storage session and will be freed
+	 * after its last K deletion.  Only a temporary index stays here.
+	 */
+	if (dht_storage_ready())
+		keys = NULL;
+
+	values_storage_detach(&vs);
+	storage = dht_storage_close(&db_keydata, &vs);
 	values_close();
 
-	dbstore_close(db_keydata, settings_dht_db_dir(), db_keybase);
-	db_keydata = NULL;
-
-	if (keys) {
-		hikset_foreach(keys, keys_free_kv, NULL);
-		hikset_free_null(&keys);
-	}
+	keys_storage_free_index(&keys);
 
 	kuid_atom_free_null(&kball.furthest);
 	kuid_atom_free_null(&kball.closest);
@@ -1877,6 +2107,8 @@ keys_close(void)
 	cq_periodic_remove(&keys_periodic_ev);
 	cq_periodic_remove(&keys_sync_ev);
 	cq_periodic_remove(&keys_compact_ev);
+
+	dht_storage_unref(storage);	/* No more main-thread handles */
 }
 
 /* vi: set ts=4 sw=4 cindent: */

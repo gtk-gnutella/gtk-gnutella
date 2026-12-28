@@ -1,4 +1,4 @@
-: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-255]
+: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-263]
 : $X-Id$
 
 case $CONFIG in
@@ -52,8 +52,8 @@ SED = $sed
 
 USRINC = $usrinc
 GLIB_CFLAGS =  $glibcflags
-OBJECTS =   \$(OBJ)
 SOURCES =   \$(SRC)
+OBJECTS =   \$(OBJ)
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care
@@ -93,6 +93,8 @@ SRC = \
 	routing.c \
 	rpc.c \
 	stable.c \
+	storage.c \
+	superblock.c \
 	tcache.c \
 	token.c \
 	ulq.c \
@@ -111,10 +113,12 @@ OBJ = \
 	routing.o \
 	rpc.o \
 	stable.o \
+	storage.o \
+	superblock.o \
 	tcache.o \
 	token.o \
 	ulq.o \
-	values.o 
+	values.o
 
 # Those extra flags are expected to be user-defined
 CFLAGS = -I$(TOP) -I.. $(GLIB_CFLAGS) -DCORE_SOURCES -DCURDIR=$(CURRENT)
@@ -247,4 +251,3 @@ Makefiles.SH::
 !NO!SUBS!
 chmod 644 Makefile
 $eunicefix Makefile
-

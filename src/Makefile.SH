@@ -1,4 +1,4 @@
-: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-255]
+: Makefile.SH generated from Jmake.tmpl and Jmakefile [jmake 3.5-263]
 : $X-Id$
 
 case $CONFIG in
@@ -62,16 +62,16 @@ SED = $sed
 
 SUBDIRS = bin core shell dht lib ui if sdbm upnp xml
 USRINC = $usrinc
-SOURCES =   \$(SRC)
-GTK_LDFLAGS =  $gtkldflags
-SOCKER_CFLAGS =  $sockercflags
-SOCKER_LDFLAGS =  $sockerldflags
 GTK_CFLAGS =  $gtkcflags
 GNUTLS_LDFLAGS =  $gnutlsldflags
-OBJECTS =   \$(OBJ) \$(EXTRA)
 GNUTLS_CFLAGS =  $gnutlscflags
+SOURCES =   \$(SRC)
+OBJECTS =   \$(OBJ) \$(EXTRA)
 DBUS_CFLAGS =  $dbuscflags
 DBUS_LDFLAGS =  $dbusldflags
+SOCKER_CFLAGS =  $sockercflags
+SOCKER_LDFLAGS =  $sockerldflags
+GTK_LDFLAGS =  $gtkldflags
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care
@@ -539,4 +539,3 @@ local_deinstall.man::
 !NO!SUBS!
 chmod 644 Makefile
 $eunicefix Makefile
-

@@ -205,7 +205,7 @@ big_close(DBM *db)
 	if (-1 == dbg->fd)
 		return FALSE;
 
-	fd_forget_and_close(&dbg->fd);
+	fd_close(&dbg->fd);
 	return TRUE;
 }
 

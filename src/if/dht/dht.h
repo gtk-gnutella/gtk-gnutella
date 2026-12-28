@@ -37,6 +37,7 @@ struct gnutella_node;
 
 void dht_init(void);
 void dht_close(bool exiting);
+bool dht_storage_pending(void);
 void dht_initialize(bool post_init);
 void dht_reset_kuid(void);
 void dht_ipp_extract(

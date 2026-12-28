@@ -516,6 +516,10 @@ src/dht/rpc.c
 src/dht/rpc.h
 src/dht/stable.c
 src/dht/stable.h
+src/dht/storage.c
+src/dht/storage.h
+src/dht/superblock.c
+src/dht/superblock.h
 src/dht/tcache.c
 src/dht/tcache.h
 src/dht/token.c
@@ -857,7 +861,6 @@ src/lib/istream.h
 src/lib/Jmakefile
 src/lib/jq.c
 src/lib/jq.h
-src/lib/launch-test.c
 src/lib/launch.c
 src/lib/launch.h
 src/lib/launch-test.c

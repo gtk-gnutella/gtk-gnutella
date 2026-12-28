@@ -79,14 +79,23 @@ dbmw_t *dbstore_open(const char *name, const char *dir, const char *base,
 	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
 	bool incore);
 
+dbmw_t *dbstore_open_strict(const char *name, const char *dir, const char *base,
+	dbstore_kv_t kv, dbstore_packing_t packing,
+	size_t cache_size, hash_fn_t hash_func, eq_fn_t eq_func,
+	bool incore);
+
 void dbstore_sync(dbmw_t *dw);
 void dbstore_flush(dbmw_t *dw);
 void dbstore_sync_flush(dbmw_t *dw);
+void dbstore_sync_flush_sliced(dbmw_t *dw, size_t slice);
 void dbstore_close(dbmw_t *dw, const char *dir, const char *base);
 void dbstore_delete(dbmw_t *dw);
 void dbstore_compact(dbmw_t *dw);
 void dbstore_compact_async(dbmw_t *dw);
 void dbstore_compact_background(const dbmw_t *dw);
+bool dbstore_compact_background_full(const dbmw_t *dw,
+	notify_data_fn_t done, void *done_arg);
+bool dbstore_reset(const char *dir, const char *base);
 void dbstore_move(const char *src, const char *dst, const char *base);
 void dbstore_unlink(const char *dir, const char *base);
 struct jqueue *dbstore_job_queue(void);
