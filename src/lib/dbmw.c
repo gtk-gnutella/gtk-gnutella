@@ -243,6 +243,7 @@
 #include "override.h"			/* Must be the last header included */
 
 #define DBMW_CACHE	128			/**< Default amount of items to cache */
+#define DBMW_SYNC_SLICE	16		/**< Cache flush slice for loose iterations */
 #define DBMW_CRC32	0xffffffff	/**< Initial CRC32 value */
 
 enum dbmw_magic          { DBMW_MAGIC = 0x28e7e7d2 };
@@ -5409,7 +5410,20 @@ dbmw_iterate_loose(struct foreach_ctx *ctx, bool removing,
 
 	dbmw_warn_if_not_separate(dw, caller, "loosely iterating over");
 
-	dbmw_sync(dw, DBMW_SYNC_CACHE);
+	/*
+	 * Flush before traversing DBMAP, but avoid keeping the cache read-locked
+	 * throughout the whole flush.  The traversal is loose anyway: a write
+	 * after the flush could also leave a new entry solely in the cache.
+	 *
+	 * There is no benefit in slicing if we are not thread-safe, or if the
+	 * caller already owns the cache write lock.
+	 */
+
+	if (DBMW_IS_WRITE_LOCKED(dw))
+		dbmw_sync(dw, DBMW_SYNC_CACHE);
+	else
+		dbmw_sync_sliced(dw, DBMW_SYNC_CACHE, DBMW_SYNC_SLICE);
+
 	*ioerr = dbmw_get_ioerr(dw);
 
 	pruned = dbmap_loose_foreach_guarded(dw->dm, all,
