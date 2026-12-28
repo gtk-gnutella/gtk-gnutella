@@ -278,6 +278,7 @@ stacktrace_unwind(void *stack[], size_t count, size_t offset)
 {
 	static uint8 in_unwind[THREAD_MAX];
 	void *trace[STACKTRACE_DEPTH_MAX + 5];	/* +5 to leave room for offsets */
+	void **frames;
 	int depth;
 	size_t amount;		/* Amount of entries we can copy in result */
 	size_t i;
@@ -322,8 +323,8 @@ stacktrace_unwind(void *stack[], size_t count, size_t offset)
 
 	/*
 	 * When the size of stack[] is greater than the size of trace[], we
-	 * backtrace directly into stack[], then copy over the result to be
-	 * able to perform the offsetting.
+	 * backtrace directly into stack[].  In that case the result is
+	 * compacted in place, avoiding any overflow of the local trace[].
 	 *
 	 * This is required for "safe" partial unwinding if coming from
 	 * stacktrace_where_cautious_print_offset(): if we get a signal, the
@@ -335,10 +336,11 @@ stacktrace_unwind(void *stack[], size_t count, size_t offset)
 		in_unwind[id] = TRUE;
 
 	if (count >= N_ITEMS(trace)) {
-		depth = backtrace(stack, count);
-		memcpy(trace, stack, depth * sizeof trace[0]);
+		frames = stack;
+		depth = backtrace(frames, MIN(count, (size_t) INT_MAX));
 	} else {
-		depth = backtrace(trace, N_ITEMS(trace));
+		frames = trace;
+		depth = backtrace(frames, N_ITEMS(trace));
 	}
 
 	/*
@@ -352,18 +354,18 @@ stacktrace_unwind(void *stack[], size_t count, size_t offset)
 	if (id >= 0)
 		in_unwind[id] = FALSE;
 
-	if (UNSIGNED(depth) <= idx)
+	if (depth <= 0 || UNSIGNED(depth) <= idx)
 		return 0;
 
-	amount = idx - UNSIGNED(depth);
+	amount = UNSIGNED(depth) - idx;
 	amount = MIN(amount, count);
 
 	/*
 	 * Only copy entries that are likely to be "text" addresses.
 	 */
 
-	for (i = 0; i < amount && valid_ptr(trace[idx]); i++) {
-		stack[i] = trace[idx++];
+	for (i = 0; i < amount && valid_ptr(frames[idx]); i++) {
+		stack[i] = frames[idx++];
 	}
 
 done:
