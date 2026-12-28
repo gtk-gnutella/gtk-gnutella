@@ -880,7 +880,17 @@ thread_backtrace_capture(
 
 	tm_now_exact(&bt->stamp);
 	bt->type = type;
+
+#if defined(MINGW32) && !defined(HAS_BACKTRACE)
+	/*
+	 * On a lock path we can already hold locks, including a lock grant
+	 * not yet accounted for.  Avoid introducing additional locking through
+	 * the MinGW unwinder's symbol lookup or debug logging.
+	 */
+	bt->count = stacktrace_unwind_light(bt->frames, N_ITEMS(bt->frames), 2);
+#else
 	bt->count = stacktrace_unwind(bt->frames, N_ITEMS(bt->frames), 2);
+#endif
 
 	te->in_backtrace = FALSE;
 	if G_LIKELY(!sig_disabled)

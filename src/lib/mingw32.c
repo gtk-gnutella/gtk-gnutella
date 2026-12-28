@@ -7147,9 +7147,15 @@ mingw_init(void)
 	ONCE_FLAG_RUN(mingw_socket_inited, mingw_socket_init);
 }
 
+/*
+ * The macros below are used in unwinding routines with a local "mem" pointer
+ * to the unwind context.  Light unwinds must not resolve symbolic names or
+ * write debugging logs, even if the global backtrace debugging is enabled.
+ */
 #ifdef MINGW_BACKTRACE_DEBUG
 #define BACKTRACE_DEBUG(lvl, ...)	\
-	if ((lvl) & mingw_backtrace_flags) mingw_debug_log(__VA_ARGS__)
+	if (!mem->light && ((lvl) & mingw_backtrace_flags)) \
+		mingw_debug_log(__VA_ARGS__)
 #define BACKTRACE_ENTRY 									\
 G_STMT_START {												\
 	if (mingw_backtrace_debug())							\
@@ -7169,7 +7175,7 @@ G_STMT_START {												\
 } G_STMT_END
 #define BACKTRACE_LOG_LOCK		mutex_lock(&mingw_debuglog.lock)
 #define BACKTRACE_LOG_UNLOCK	mutex_unlock(&mingw_debuglog.lock)
-#define mingw_backtrace_debug()	(mingw_backtrace_flags != 0)
+#define mingw_backtrace_debug()	(!mem->light && mingw_backtrace_flags != 0)
 #define mingw_debug_file		mingw_debuglog.lf
 #else	/* !MINGW_BACKTRACE_DEBUG */
 #define BACKTRACE_DEBUG(...)
@@ -7731,6 +7737,34 @@ mingw_opcode_lea_length(const uint8 *op)
 	return 0;
 }
 
+/*
+ * The pointer checks performed by the MinGW unwinder are heavily clustered:
+ * nearby instruction bytes, return addresses and stack words are repeatedly
+ * examined during one backtrace.  Cache the result of VirtualQuery() per page.
+ *
+ * This cache lives on mingw_stack_unwind()'s stack: it needs no allocation,
+ * locking, thread-local storage or global state, even when unwinding due to
+ * an exception.
+ */
+
+#define MINGW_READABLE_PAGES 32	/* Power of 2, small direct-mapped cache */
+
+struct mingw_readable_page {
+	ulong base;				/* Page-aligned address */
+	uint known:1;			/* We have queried this page */
+	uint readable:1;		/* Result of the query */
+};
+
+struct mingw_unwind_memory {
+	size_t pagesize;
+	ulong pagemask;
+	unsigned pageshift;
+	struct mingw_readable_page page[MINGW_READABLE_PAGES];
+	unsigned hits;
+	unsigned queries;
+	bool light;				/* No symbol locking/loading or debug logging */
+};
+
 /**
  * Is the SUB opcode pointed at by ``op'' targetting ESP?
  *
@@ -7741,9 +7775,12 @@ mingw_opcode_lea_length(const uint8 *op)
  *		--RAM, 2018-10-13
  */
 static bool
-mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov)
+mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov,
+	struct mingw_unwind_memory *mem)
 {
 	uint8 mbyte = op[1];
+
+	(void) mem;				/* May only be used by debugging macros */
 
 	BACKTRACE_ENTRY;
 	BACKTRACE_DEBUG(BACK_F_OTHER,
@@ -7798,34 +7835,6 @@ mingw_opcode_is_sub_esp(const uint8 *op, uint8 ov)
 
 	g_assert_not_reached();
 }
-
-
-/*
- * The pointer checks performed by the MinGW unwinder are heavily clustered:
- * nearby instruction bytes, return addresses and stack words are repeatedly
- * examined during one backtrace.  Cache the result of VirtualQuery() per page.
- *
- * This cache lives on mingw_stack_unwind()'s stack: it needs no allocation,
- * locking, thread-local storage or global state, even when unwinding due to
- * an exception.
- */
-
-#define MINGW_READABLE_PAGES 32	/* Power of 2, small direct-mapped cache */
-
-struct mingw_readable_page {
-	ulong base;				/* Page-aligned address */
-	uint known:1;			/* We have queried this page */
-	uint readable:1;		/* Result of the query */
-};
-
-struct mingw_unwind_memory {
-	size_t pagesize;
-	ulong pagemask;
-	unsigned pageshift;
-	struct mingw_readable_page page[MINGW_READABLE_PAGES];
-	unsigned hits;
-	unsigned queries;
-};
 
 /*
  * Check that the requested byte range is readable, potentially spanning
@@ -8086,7 +8095,7 @@ mingw_find_esp_subtract(const void *start, const void *max, bool at_start,
 		case OPCODE_SUB_1:
 		case OPCODE_SUB_2:
 		case OPCODE_SUB_3:
-			if (mingw_opcode_is_sub_esp(p, op)) {
+			if (mingw_opcode_is_sub_esp(p, op, mem)) {
 				*has_frame = saved_ebp;
 				*savings = pushes;
 				BACKTRACE_RETURN("%p", p);
@@ -8565,7 +8574,9 @@ mingw_get_return_address(const void **next_pc, const void **next_sp,
 	 * will point to the next routine in the code.
 	 */
 
-	p = stacktrace_routine_start(pc - 1);
+	p = mem->light ?
+		stacktrace_routine_start_light(pc - 1) :
+		stacktrace_routine_start(pc - 1);
 
 	if (p != NULL && mingw_unwind_is_readable(mem, p, 1)) {
 		BACKTRACE_DEBUG(BACK_F_NAME | BACK_F_RA,
@@ -8662,7 +8673,7 @@ mingw_get_return_address(const void **next_pc, const void **next_sp,
 				case OPCODE_SUB_1:
 				case OPCODE_SUB_2:
 				case OPCODE_SUB_3:
-					if (mingw_opcode_is_sub_esp(&p[2], p[2])) {
+					if (mingw_opcode_is_sub_esp(&p[2], p[2], mem)) {
 						BACKTRACE_DEBUG(BACK_F_RA,
 							"%s: found PUSH EBP; PUSH; SUB ESP sequence at pc=%p",
 							G_STRFUNC, p);
@@ -8856,23 +8867,27 @@ next_pc:
  * @param buffer	where function addresses are written to
  * @param size		amount of entries in supplied buffer
  * @param c			saved CPU context
- * @param offset	topmost frames to skip
+ * @param skip		topmost frames to skip
+ * @param light		avoid symbol-table locking/loading and debug logging
  */
 static int
-mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
+mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip, bool light)
 {
 	int i = 0;
 	const struct stackframe *sf;
 	const void *sp, *pc, *top, *prev_sp;
-	struct mingw_unwind_memory mem;
+	struct mingw_unwind_memory storage;
+	struct mingw_unwind_memory *mem = &storage;
+
+	ZERO(mem);
+	mem->light = light;
 
 	BACKTRACE_ENTRY;
 
-	ZERO(&mem);
-	mem.pagesize = mingw_getpagesize();
-	mem.pagemask = mem.pagesize - 1;
-	while ((1UL << mem.pageshift) < mem.pagesize)
-		mem.pageshift++;
+	mem->pagesize = mingw_getpagesize();
+	mem->pagemask = mem->pagesize - 1;
+	while ((1UL << mem->pageshift) < mem->pagesize)
+		mem->pageshift++;
 
 	/*
 	 * We used to rely on StackWalk() here, but we no longer do because
@@ -8946,7 +8961,7 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 		BACKTRACE_DEBUG(BACK_F_DRIVER,
 			"%s: i=%d, sp=%p, sf=%p, pc=%p", G_STRFUNC, i, sp, sf, pc);
 
-		if (!mingw_unwind_is_readable(&mem, pc, 1)) {
+		if (!mingw_unwind_is_readable(mem, pc, 1)) {
 			BACKTRACE_DEBUG(BACK_F_DRIVER, "%s: invalid PC, stop!", G_STRFUNC);
 			break;
 		}
@@ -8966,13 +8981,13 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 			sf = NULL;
 		}
 
-		if (!mingw_get_return_address(&pc, &sp, &next, &mem)) {
+		if (!mingw_get_return_address(&pc, &sp, &next, mem)) {
 			if (sf != NULL) {
 				BACKTRACE_DEBUG(BACK_F_DRIVER,
 					"%s: trying to follow sf=%p", G_STRFUNC, sf);
 
 				next = sf->next;
-				if (!mingw_unwind_is_readable(&mem, sf->ret, 1)) {
+				if (!mingw_unwind_is_readable(mem, sf->ret, 1)) {
 					BACKTRACE_DEBUG(BACK_F_DRIVER,
 						"%s: invalid PC=%p in frame", G_STRFUNC, sf->ret);
 					break;
@@ -8992,7 +9007,7 @@ mingw_stack_unwind(void **buffer, int size, CONTEXT *c, int skip)
 					BACKTRACE_DEBUG(BACK_F_DRIVER | BACK_F_PC,
 						"%s: candidate PC=%p", G_STRFUNC, pc);
 
-					if (!mingw_has_call_before(pc, &target, &mem)) {
+					if (!mingw_has_call_before(pc, &target, mem)) {
 						BACKTRACE_DEBUG(BACK_F_DRIVER | BACK_F_PC,
 							"%s: WARNING: no CALL found before PC=%p",
 							G_STRFUNC, pc);
@@ -9113,7 +9128,30 @@ mingw_backtrace(void **buffer, int size, size_t offset)
 	ZERO(&c);
 	RtlCaptureContext(&c);
 
-	return mingw_stack_unwind(buffer, size, &c, offset);
+	return mingw_stack_unwind(buffer, size, &c, offset, FALSE);
+}
+
+/**
+ * Fill supplied buffer with a light backtrace, skipping the topmost frames.
+ *
+ * Do not load symbols, lock the symbol table or emit backtrace debugging logs.
+ * Keep the same capture depth as mingw_backtrace(), so the auto-tuned stack
+ * offset is valid for both entry points.
+ *
+ * @param buffer	where function addresses are written to
+ * @param size		amount of entries in supplied buffer
+ * @param offset	topmost frames to skip
+ * @return amount of entries written into buffer[].
+ */
+int
+mingw_backtrace_light(void **buffer, int size, size_t offset)
+{
+	CONTEXT c;
+
+	ZERO(&c);
+	RtlCaptureContext(&c);
+
+	return mingw_stack_unwind(buffer, size, &c, offset, TRUE);
 }
 
 #ifdef EMULATE_DLADDR
@@ -9643,7 +9681,7 @@ mingw_exception(EXCEPTION_POINTERS *ei)
 		int count;
 
 		count = mingw_stack_unwind(
-			mingw_stack, N_ITEMS(mingw_stack), ei->ContextRecord, 0);
+			mingw_stack, N_ITEMS(mingw_stack), ei->ContextRecord, 0, FALSE);
 
 		stacktrace_stack_safe_print(STDERR_FILENO, stid, mingw_stack, count);
 		if (log_stdout_is_distinct())

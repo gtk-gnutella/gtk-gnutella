@@ -403,6 +403,24 @@ done:
 /* End of wrong indentation */
 }
 
+#if defined(MINGW32) && !defined(HAS_BACKTRACE)
+/**
+ * Unwind current stack from the lock path, avoiding symbol-table locking
+ * and loading in the MinGW unwinder.
+ *
+ * Keep the same offset adjustment and call depth as stacktrace_unwind().
+ */
+NO_INLINE size_t
+stacktrace_unwind_light(void *stack[], size_t count, size_t offset)
+{
+	size_t idx = size_saturate_add(offset, stack_auto_offset);
+
+	g_assert(size_is_non_negative(idx));
+
+	return mingw_backtrace_light(stack, count, idx);
+}
+#endif	/* MINGW32 && !HAS_BACKTRACE */
+
 static sigjmp_buf stacktrace_safe_env[THREAD_MAX];
 
 /**
@@ -853,13 +871,16 @@ error:
 void
 stacktrace_post_init(void)
 {
-#ifdef MALLOC_FRAMES
+#if defined(MALLOC_FRAMES) || (defined(MINGW32) && !defined(HAS_BACKTRACE))
 	/*
 	 * When we keep around allocation frames (to be able to report memory
 	 * leaks later), it is best to load symbols immediately in case the
 	 * program is changed (moved around) during the execution and we find out
 	 * we cannot load the symbols later at exit time, when we have leaks to
 	 * report and cannot map the PC addresses to functions.
+	 *
+	 * The MinGW light unwinder also needs the symbol table prepared in
+	 * advance since it cannot safely cause symbol loading on a lock path.
 	 */
 
 	stacktrace_load_symbols();

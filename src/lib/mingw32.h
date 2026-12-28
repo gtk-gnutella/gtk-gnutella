@@ -861,6 +861,7 @@ uint64 mingw_cpufreq_max(void);
 const char *mingw_getlogin(void);
 int mingw_getpagesize(void);
 int mingw_backtrace(void **buffer, int size, size_t offset);
+int mingw_backtrace_light(void **buffer, int size, size_t offset);
 
 enum mingw_cpufreq {
 	MINGW_CPUFREQ_CURRENT,

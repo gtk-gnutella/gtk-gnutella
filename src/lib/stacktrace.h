@@ -112,6 +112,9 @@ void stacktrace_pc_info(const void *pc, stackinfo_t *info);
 const char *stacktrace_routine_name(const void *pc, bool offset);
 const char *stacktrace_routine_name_light(const void *pc, size_t *offset);
 size_t stacktrace_unwind(void *stack[], size_t count, size_t offset);
+#if defined(MINGW32) && !defined(HAS_BACKTRACE)
+size_t stacktrace_unwind_light(void *stack[], size_t count, size_t offset);
+#endif
 size_t stacktrace_safe_unwind(void *stack[], size_t count, size_t offset);
 
 void stacktrace_where_print_fd(int fd);
