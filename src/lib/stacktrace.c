@@ -55,7 +55,6 @@
 #include "once.h"
 #include "path.h"
 #include "signal.h"
-#include "spinlock.h"
 #include "str.h"
 #include "stringify.h"
 #include "symbols.h"
@@ -86,14 +85,31 @@
 		STACKTRACE_F_MAIN_STOP | STACKTRACE_F_THREAD)
 
 /**
- * Deferred loading support.
+ * The executable's symbol table is loaded once and is then immutable.
+ *
+ * The state covers both the loading claim and the publication of the table.
+ * In particular, LOADING must not be confused with READY, since symbol
+ * loading itself can cause a stack trace.
  */
-static const char *local_path;		/**< Path before a chdir() (ro string) */
-static const char *program_path;	/**< Absolute program path (ro string) */
-static time_t program_mtime;		/**< Last modification time of executable */
+enum stacktrace_symbols_state {
+	STACKTRACE_SYMBOLS_NEW = 0,
+	STACKTRACE_SYMBOLS_LOADING,
+	STACKTRACE_SYMBOLS_READY,
+	STACKTRACE_SYMBOLS_UNAVAILABLE,
+	STACKTRACE_SYMBOLS_CLOSED
+};
+
+static struct stacktrace_symbols {
+	symbols_t *table;
+	const char *local_path;		/* Path before a chdir() (ro string) */
+	const char *program_path;	/* Absolute program path (ro string) */
+	time_t program_mtime;		/* Last modification time of executable */
+	bool deferred;			/* Defer loading until main thread starts */
+	uint state;				/* Atomic loading / publication state */
+	uint users;				/* Atomic count of lightweight lookups */
+} stacktrace_symbols;
+
 static bool stacktrace_crashing;	/**< Use simple stack traces if set */
-static bool symbols_loaded;
-static symbols_t *stacktrace_symbols;
 static bool stacktrace_inited;
 static bfd_env_t *stacktrace_be;	/**< BFD environment for symbolic info */
 
@@ -475,13 +491,70 @@ stacktrace_safe_unwind(void *stack[], size_t count, size_t offset)
 }
 
 /**
+ * Return the published executable symbol table, if available.
+ *
+ * The table cannot be modified once it has been published.  As before,
+ * ordinary stack tracing must have ceased before stacktrace_close() is called.
+ */
+static inline const symbols_t *
+stacktrace_symbols_get(void)
+{
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
+
+	if (STACKTRACE_SYMBOLS_READY != atomic_uint_get(&ss->state))
+		return NULL;
+
+	atomic_mb();	/* The table was initialized before publication */
+	return ss->table;
+}
+
+/**
+ * Release a lightweight lookup reference.
+ */
+static inline void
+stacktrace_symbols_unref(void)
+{
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
+
+	atomic_mb();	/* Finish accessing the table before dropping our reference */
+	atomic_uint_dec(&ss->users);
+}
+
+/**
+ * Acquire a lightweight lookup reference, without taking any locks.
+ *
+ * Register ourselves before checking publication again.  The paired barriers
+ * here and in stacktrace_close() ensure that either the closing thread sees
+ * our reference, or we see that the table has been withdrawn.
+ */
+static const symbols_t *
+stacktrace_symbols_ref(void)
+{
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
+	const symbols_t *st;
+
+	if G_UNLIKELY(STACKTRACE_SYMBOLS_READY != atomic_uint_get(&ss->state))
+		return NULL;
+
+	atomic_uint_inc(&ss->users);
+	atomic_mb();
+
+	st = stacktrace_symbols_get();
+	if G_UNLIKELY(NULL == st)
+		stacktrace_symbols_unref();
+
+	return st;
+}
+
+/**
  * Return self-assessed symbol quality.
  */
 enum symbol_quality
 stacktrace_quality(void)
 {
-	return NULL == stacktrace_symbols ?
-		SYMBOL_Q_GOOD : symbols_quality(stacktrace_symbols);
+	const symbols_t *st = stacktrace_symbols_get();
+
+	return NULL == st ? SYMBOL_Q_GOOD : symbols_quality(st);
 }
 
 /**
@@ -522,40 +595,29 @@ stacktrace_auto_tune(void)
 }
 
 /**
- * Get symbols from the executable.
+ * Load the executable's symbols into a private table.
+ *
+ * Only stacktrace_load_symbols() calls us, after claiming the loading state.
+ * Keep the table private until loading, sorting and quality checks are done.
  */
-static void G_COLD
+static symbols_t * G_COLD
 stacktrace_get_symbols(const char *path, const char *lpath, bool stale)
 {
-	static int done;
-
-	/*
-	 * Make sure we're only doing this once.
-	 *
-	 * This cuts down recursion when there are stack traces to emit during
-	 * symbol loading (e.g. an assertion failure, or a critical message
-	 * requiring a trace).
-	 */
-
-	if (0 != atomic_int_inc(&done))
-		return;
-
-	/*
-	 * In case we're crashing so early that stacktrace_init() has not been
-	 * called, initialize properly.
-	 */
+	symbols_t *st;
 
 	STACKTRACE_SYM_LOCK;
 
-	if (NULL == stacktrace_symbols)
-		stacktrace_symbols = symbols_make(STACKTRACE_DLFT_SYMBOLS, TRUE);
-
-	symbols_load_from(stacktrace_symbols, path, lpath != NULL ? lpath : path);
+	st = symbols_make(STACKTRACE_DLFT_SYMBOLS, TRUE);
+	symbols_load_from(st, path, lpath != NULL ? lpath : path);
 
 	if (stale)
-		symbols_mark_stale(stacktrace_symbols);
+		symbols_mark_stale(st);
+
+	symbols_make_immutable(st);
 
 	STACKTRACE_SYM_UNLOCK;
+
+	return st;
 }
 
 /**
@@ -570,7 +632,9 @@ stacktrace_get_symbols(const char *path, const char *lpath, bool stale)
 void G_COLD
 stacktrace_init(const char *argv0, bool deferred)
 {
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
 	char *path, *apath;
+	const char *ppath;
 	filestat_t buf;
 
 	g_assert(argv0 != NULL);
@@ -579,32 +643,30 @@ stacktrace_init(const char *argv0, bool deferred)
 		return;
 
 	stacktrace_inited = TRUE;
+	ss->deferred = deferred;
 	path = file_program_path(argv0);
-	if (NULL == stacktrace_symbols)
-		stacktrace_symbols = symbols_make(STACKTRACE_DLFT_SYMBOLS, TRUE);
-
 	if (NULL == path) {
 		s_warning("cannot find \"%s\" in PATH, not loading symbols", argv0);
-		goto done;
+		goto unavailable;
 	}
 
 	if (-1 == stat(path, &buf)) {
 		s_warning("%s(): cannot stat \"%s\": %m", G_STRFUNC, path);
 		s_warning("will not be loading symbols for %s", argv0);
-		goto done;
+		goto unavailable;
 	}
 
 	apath = absolute_pathname(path);
-	program_path = ostrdup_readonly(apath);
+	ppath = ostrdup_readonly(apath);
 	HFREE_NULL(apath);
+	ss->local_path = ostrdup_readonly(path);
+	ss->program_mtime = deferred ? buf.st_mtime : 0;
+	ss->program_path = ppath;
 
-	if (deferred) {
-		program_mtime = buf.st_mtime;
-		local_path = ostrdup_readonly(path);
+	if (deferred)
 		goto tune;
-	}
 
-	stacktrace_get_symbols(path, path, FALSE);
+	stacktrace_load_symbols();
 
 	/*
 	 * If running on Windows, call dl_util_get_base() to indirectly call
@@ -617,10 +679,12 @@ stacktrace_init(const char *argv0, bool deferred)
 	if (is_running_on_mingw())
 		(void) dl_util_get_base(stacktrace_init);
 
-	/* FALL THROUGH */
+	goto tune;
 
-done:
-	symbols_loaded = TRUE;		/* Don't attempt again */
+unavailable:
+	/* Do not retry if initialization could not locate the executable. */
+	(void) atomic_uint_xchg_if_eq(&ss->state,
+		STACKTRACE_SYMBOLS_NEW, STACKTRACE_SYMBOLS_UNAVAILABLE);
 
 	/* FALL THROUGH */
 
@@ -635,10 +699,10 @@ tune:
 size_t
 stacktrace_memory_used(void)
 {
+	const symbols_t *st = stacktrace_symbols_get();
 	size_t res;
 
-	res = NULL == stacktrace_symbols ?
-		0 : symbols_memory_size(stacktrace_symbols);
+	res = NULL == st ? 0 : symbols_memory_size(st);
 
 	if (stack_atoms != NULL)
 		res += hash_table_arena_memory(stack_atoms);
@@ -652,7 +716,27 @@ stacktrace_memory_used(void)
 void G_COLD
 stacktrace_close(void)
 {
-	symbols_free_null(&stacktrace_symbols);
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
+	uint state;
+
+	/*
+	 * Withdraw the published table before inspecting its reference count.
+	 * Do not wait for outstanding lightweight lookups: the threads doing
+	 * them may be suspended during shutdown.  If loading or a lookup is
+	 * still in progress, leave its table to be reclaimed at process exit.
+	 */
+
+	do {
+		state = atomic_uint_get(&ss->state);
+		if (STACKTRACE_SYMBOLS_CLOSED == state)
+			return;
+	} while (!atomic_uint_xchg_if_eq(&ss->state,
+		state, STACKTRACE_SYMBOLS_CLOSED));
+
+	atomic_mb();
+	if (STACKTRACE_SYMBOLS_READY == state && 0 == atomic_uint_get(&ss->users))
+		symbols_free_null(&ss->table);
+
 	if (stack_atoms != NULL) {
 		hash_table_destroy_real(stack_atoms);	/* Does not free keys/values */
 		stack_atoms = NULL;
@@ -665,29 +749,32 @@ stacktrace_close(void)
 void G_COLD
 stacktrace_load_symbols(void)
 {
-	static spinlock_t sym_load_slk = SPINLOCK_INIT;
+	struct stacktrace_symbols *ss = &stacktrace_symbols;
 	bool stale = FALSE;
 
-	/*
-	 * If we are called before the main thread has started, then bail out
-	 * as dl_util_get_path() will probably not be able to work correctly.
-	 */
-
-	if (!thread_main_has_started())
+	if G_LIKELY(STACKTRACE_SYMBOLS_NEW != atomic_uint_get(&ss->state))
 		return;
 
 	/*
-	 * Don't use the once_flag_run() mechanism here since this can be used
-	 * on the assertion failure path, and maybe called recursively.
+	 * Before the main thread has started, allow the explicit non-deferred
+	 * load from stacktrace_init(), but do not trigger deferred loading.
+	 * Without the executable path, dl_util_get_path() may not work yet.
 	 */
 
-	spinlock_hidden(&sym_load_slk);
-	if G_LIKELY(symbols_loaded) {
-		spinunlock_hidden(&sym_load_slk);
+	if (
+		!thread_main_has_started() &&
+		(ss->deferred || NULL == ss->program_path)
+	)
 		return;
-	}
-	symbols_loaded = TRUE;		/* Whatever happens, don't try again */
-	spinunlock_hidden(&sym_load_slk);
+
+	/*
+	 * Claim the loading operation, without waiting for any other loader.
+	 * We may be called recursively whilst loading the table.
+	 */
+
+	if (!atomic_uint_xchg_if_eq(&ss->state,
+		STACKTRACE_SYMBOLS_NEW, STACKTRACE_SYMBOLS_LOADING))
+		return;
 
 	/*
 	 * If we are being called before stacktrace_init(), then derive a proper
@@ -696,14 +783,14 @@ stacktrace_load_symbols(void)
 	 * program in the user's PATH environment variable.
 	 */
 
-	if G_UNLIKELY(NULL == program_path) {
+	if G_UNLIKELY(NULL == ss->program_path) {
 		const char *path = dl_util_get_path(func_to_pointer(stacktrace_init));
 		if (!file_exists(path)) {
 			char *fpath = file_locate_from_path(filepath_basename(path));
-			program_path = ostrdup_readonly(fpath != NULL ? fpath : path);
+			ss->program_path = ostrdup_readonly(fpath != NULL ? fpath : path);
 			HFREE_NULL(fpath);
 		} else {
-			program_path = ostrdup_readonly(path);
+			ss->program_path = ostrdup_readonly(path);
 		}
 	}
 
@@ -712,11 +799,12 @@ stacktrace_load_symbols(void)
 	 * there and has not been tampered with since we started.
 	 */
 
-	if (program_path != NULL) {
+	if (ss->program_path != NULL) {
 		filestat_t buf;
 
-		if (-1 == stat(program_path, &buf)) {
-			s_warning("%s(): cannot stat \"%s\": %m", G_STRFUNC, program_path);
+		if (-1 == stat(ss->program_path, &buf)) {
+			s_warning("%s(): cannot stat \"%s\": %m",
+				G_STRFUNC, ss->program_path);
 			goto error;
 		}
 
@@ -725,24 +813,38 @@ stacktrace_load_symbols(void)
 		 * the symbols are marked as stale.
 		 */
 
-		if (program_mtime != 0 && buf.st_mtime != program_mtime) {
+		if (ss->program_mtime != 0 && buf.st_mtime != ss->program_mtime) {
 			s_warning("%s(): executable file \"%s\" has been tampered with",
-				G_STRFUNC, program_path);
+				G_STRFUNC, ss->program_path);
 
 			stale = TRUE;
 
 			/* FALL THROUGH */
 		}
 
-		stacktrace_get_symbols(program_path, local_path, stale);
-	}
+		ss->table = stacktrace_get_symbols(
+			ss->program_path, ss->local_path, stale);
 
-	return;
+		/*
+		 * Publish the immutable table only after loading it.  In case
+		 * shutdown occurred during loading, the state is already CLOSED;
+		 * leave the table unadvertised rather than publishing it again.
+		 */
+
+		atomic_mb();
+		(void) atomic_uint_xchg_if_eq(&ss->state,
+			STACKTRACE_SYMBOLS_LOADING, STACKTRACE_SYMBOLS_READY);
+		return;
+	}
 
 error:
-	if (program_path != NULL) {
-		s_warning("%s(): cannot load symbols for %s", G_STRFUNC, program_path);
+	if (ss->program_path != NULL) {
+		s_warning("%s(): cannot load symbols for %s",
+			G_STRFUNC, ss->program_path);
 	}
+
+	(void) atomic_uint_xchg_if_eq(&ss->state,
+		STACKTRACE_SYMBOLS_LOADING, STACKTRACE_SYMBOLS_UNAVAILABLE);
 }
 
 /**
@@ -885,7 +987,7 @@ stack_print(int fd, void * const *stack, size_t count)
 	}
 
 	for (i = 0; i < count; i++) {
-		const char *where = symbols_name(stacktrace_symbols, stack[i], TRUE);
+		const char *where = symbols_name(stacktrace_symbols_get(), stack[i], TRUE);
 
 		if (!valid_ptr(stack[i]))
 			break;
@@ -933,7 +1035,7 @@ stack_log(logagent_t *la, void * const *stack, size_t count)
 	}
 
 	for (i = 0; i < count; i++) {
-		const char *where = symbols_name(stacktrace_symbols, stack[i], TRUE);
+		const char *where = symbols_name(stacktrace_symbols_get(), stack[i], TRUE);
 
 		if (!valid_ptr(stack[i]))
 			break;
@@ -975,7 +1077,7 @@ stack_safe_print(int fd, int stid, void * const *stack, size_t count)
 		locked = FALSE;
 
 	for (i = 0; i < count; i++) {
-		const char *where = symbols_name(stacktrace_symbols, stack[i], TRUE);
+		const char *where = symbols_name(stacktrace_symbols_get(), stack[i], TRUE);
 		char sbuf[UINT_DEC_BUFLEN];
 		const char *snum;
 		DECLARE_STR(6);
@@ -1235,6 +1337,7 @@ stack_print_decorated_to(struct sxfile *xf,
 
 	for (i = 0; i < count && !reached_main; i++) {
 		const void *pc = stack[i];
+		const symbols_t *st = stacktrace_symbols_get();
 		const char *sopath = "??";	/* Shared object path */
 		const void *base;			/* Mapping base for the shared object */
 		bfd_ctx_t *bc = NULL;
@@ -1274,7 +1377,7 @@ stack_print_decorated_to(struct sxfile *xf,
 			if (pathname != NULL) {
 				if (!is_absolute_path(pathname) && stack_is_our_text(pc)) {
 					if (!file_exists(pathname))
-						pathname = program_path;
+						pathname = stacktrace_symbols.program_path;
 				}
 			}
 
@@ -1326,9 +1429,8 @@ stack_print_decorated_to(struct sxfile *xf,
 		 * and there are symbols present in the executable that we could load.
 		 */
 
-		if (!located && stacktrace_symbols != NULL) {
-			const char *sym =
-				symbols_name_only(stacktrace_symbols, pc, !gdb_like);
+		if (!located && st != NULL) {
+			const char *sym = symbols_name_only(st, pc, !gdb_like);
 
 			if (sym != NULL) {
 				loc.function = sym;
@@ -1371,8 +1473,8 @@ stack_print_decorated_to(struct sxfile *xf,
 					str_bprintf(ARYLEN(name), "<%s%+ld>", sym, disp);
 				sym = name;
 			} else {
-				if (stacktrace_symbols != NULL) {
-					sym = symbols_name(stacktrace_symbols, pc, !gdb_like);
+				if (st != NULL) {
+					sym = symbols_name(st, pc, !gdb_like);
 					if (flags & STACKTRACE_F_MAIN_STOP) {
 						reached_main = 0 == strcmp(sym, "main") ||
 							(!gdb_like && is_strprefix(sym, "main+"));
@@ -1692,10 +1794,16 @@ stacktrace_caller_name(size_t n)
 const char *
 stacktrace_routine_name_light(const void *pc, size_t *offset)
 {
-	if (NULL == stacktrace_symbols)
+	const symbols_t *st = stacktrace_symbols_ref();
+	const char *name;
+
+	if (NULL == st)
 		return NULL;
 
-	return symbols_name_light(stacktrace_symbols, pc, offset);
+	name = symbols_name_light(st, pc, offset);
+	stacktrace_symbols_unref();
+
+	return name;	/* Symbol names in this table are permanent atoms */
 }
 
 /**
@@ -1711,14 +1819,15 @@ stacktrace_routine_name_light(const void *pc, size_t *offset)
 const char *
 stacktrace_routine_name(const void *pc, bool offset)
 {
+	const symbols_t *st;
 	const char *name;
 	bool in_sigh = signal_in_unsafe_handler();
 
 	if (!in_sigh)
 		stacktrace_load_symbols();
 
-	name = NULL == stacktrace_symbols ?
-		NULL : symbols_name_only(stacktrace_symbols, pc, offset);
+	st = stacktrace_symbols_get();
+	name = NULL == st ? NULL : symbols_name_only(st, pc, offset);
 
 	/*
 	 * This routine can be called from a signal handler.  We assume it will
@@ -1771,6 +1880,7 @@ stacktrace_routine_name(const void *pc, bool offset)
 void
 stacktrace_pc_info(const void *pc, stackinfo_t *info)
 {
+	const symbols_t *st;
 	bfd_env_t *be = NULL;
 	const void *base;		/* Mapping base for shared object */
 	bfd_ctx_t *bc = NULL;
@@ -1810,7 +1920,7 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 		if (pathname != NULL) {
 			if (!is_absolute_path(pathname) && stack_is_our_text(pc)) {
 				if (!file_exists(pathname))
-					pathname = program_path;
+					pathname = stacktrace_symbols.program_path;
 			}
 		}
 
@@ -1846,14 +1956,15 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 	 * with a line number staying at 0.
 	 */
 
-	if (stacktrace_symbols != NULL) {
-		const char *sym = symbols_name_only(stacktrace_symbols, pc, FALSE);
+	st = stacktrace_symbols_get();
+	if (st != NULL) {
+		const char *sym = symbols_name_only(st, pc, FALSE);
 
 		if (NULL == sym)
 			sym = dl_util_get_name(pc);
 
 		if (NULL == sym)
-			sym = symbols_name(stacktrace_symbols, pc, FALSE);
+			sym = symbols_name(st, pc, FALSE);
 
 		info->routine = sym;
 	} else {
@@ -1864,7 +1975,7 @@ stacktrace_pc_info(const void *pc, stackinfo_t *info)
 	/* Fake the shared object file or executable filename as source file */
 
 	if (NULL == pathname)
-		pathname = program_path;
+		pathname = stacktrace_symbols.program_path;
 
 	if (pathname != NULL)
 		info->file = filepath_basename(pathname);
@@ -1893,7 +2004,25 @@ stacktrace_routine_start(const void *pc)
 	if (!signal_in_unsafe_handler())
 		stacktrace_load_symbols();
 
-	return symbols_addr(stacktrace_symbols, pc);
+	return stacktrace_routine_start_light(pc);
+}
+
+/**
+ * Return start of routine without loading symbols or acquiring locks.
+ */
+const void *
+stacktrace_routine_start_light(const void *pc)
+{
+	const symbols_t *st = stacktrace_symbols_ref();
+	const void *p;
+
+	if (NULL == st)
+		return NULL;
+
+	p = symbols_addr(st, pc);
+	stacktrace_symbols_unref();
+
+	return p;
 }
 
 /**
@@ -1929,9 +2058,12 @@ stacktrace_where_print(FILE *f)
 static bool
 stacktrace_got_symbols(void)
 {
+	const symbols_t *st;
+
 	stacktrace_load_symbols();
-	return stacktrace_symbols != NULL &&
-		0 != symbols_count(stacktrace_symbols);
+	st = stacktrace_symbols_get();
+
+	return st != NULL && 0 != symbols_count(st);
 }
 
 /**

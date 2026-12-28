@@ -88,6 +88,7 @@ struct symbols {
 	unsigned garbage:1;			/**< Symbols are probably pure garbage */
 	unsigned sorted:1;			/**< Symbols were sorted */
 	unsigned once:1;			/**< Whether symbol names are "once" atoms */
+	bool immutable;			/**< Read locklessly: not a bitfield */
 	rwlock_t lock;				/**< Thread-safe lock */
 };
 
@@ -98,13 +99,38 @@ symbols_check(const struct symbols * const s)
 	g_assert(SYMBOLS_MAGIC == s->magic);
 }
 
-#define SYMBOLS_READ_LOCK(x)	rwlock_rlock(deconstify_pointer(&(x)->lock))
-#define SYMBOLS_READ_TRYLOCK(x)	rwlock_rlock_try(deconstify_pointer(&(x)->lock))
-#define SYMBOLS_READ_UNLOCK(x)	rwlock_runlock(deconstify_pointer(&(x)->lock))
+/*
+ * Once an immutable table has been published, there is no need to go through
+ * the thread's lock tracking machinery.  In particular, we can look up
+ * symbols when recording lock contention without acquiring any locks.
+ *
+ * The immutable flag can only be set whilst the table is still private.
+ * Therefore a read-lock operation and its corresponding unlock will always
+ * see the same value of the flag.
+ */
 
-#define SYMBOLS_WRITE_LOCK(x)	rwlock_wlock(&(x)->lock)
-#define SYMBOLS_WRITE_UNLOCK(x)	rwlock_wunlock(&(x)->lock)
-#define SYMBOLS_WRITE_LOCKED(x)	rwlock_is_busy(&(x)->lock)
+#define SYMBOLS_READ_LOCK(x) G_STMT_START {					\
+	if (!(x)->immutable)									\
+		rwlock_rlock(deconstify_pointer(&(x)->lock));		\
+} G_STMT_END
+
+#define SYMBOLS_READ_TRYLOCK(x)								\
+	((x)->immutable || rwlock_rlock_try(deconstify_pointer(&(x)->lock)))
+
+#define SYMBOLS_READ_UNLOCK(x) G_STMT_START {				\
+	if (!(x)->immutable)									\
+		rwlock_runlock(deconstify_pointer(&(x)->lock));		\
+} G_STMT_END
+
+#define SYMBOLS_WRITE_LOCK(x) G_STMT_START {				\
+	g_assert(!(x)->immutable);								\
+	rwlock_wlock(&(x)->lock);								\
+} G_STMT_END
+
+#define SYMBOLS_WRITE_UNLOCK(x) G_STMT_START {				\
+	g_assert(!(x)->immutable);								\
+	rwlock_wunlock(&(x)->lock);								\
+} G_STMT_END
 
 enum symbols_loadinfo_magic { SYMBOLS_LOADINFO_MAGIC = 0x4e1edc1d };
 
@@ -436,6 +462,26 @@ symbols_make(size_t capacity, bool once)
 }
 
 /**
+ * Make the symbol table immutable.
+ *
+ * The caller must have exclusive access to the table: it must not have been
+ * published to other threads yet and no lock may be held on it.  Once made
+ * immutable, the table must not be modified again.
+ *
+ * It is the caller's responsibility to safely publish the table afterwards
+ * and to ensure its lifetime covers all concurrent lookups.
+ */
+void
+symbols_make_immutable(symbols_t *st)
+{
+	symbols_check(st);
+	g_assert(!st->immutable);
+	g_assert(rwlock_is_free(&st->lock));
+
+	st->immutable = TRUE;
+}
+
+/**
  * Free symbol table.
  */
 static void
@@ -540,6 +586,7 @@ symbols_append(symbols_t *st, const void *addr, const char *name)
 
 	symbols_check(st);
 	g_assert(name != NULL);
+	g_assert(!st->immutable);
 	g_assert(rwlock_is_owned(&st->lock));
 
 	if (st->count >= st->size) {
@@ -585,6 +632,7 @@ symbols_remove(symbols_t *st, size_t i)
 {
 	symbols_check(st);
 	g_assert(size_is_non_negative(i));
+	g_assert(!st->immutable);
 	g_assert(rwlock_is_owned(&st->lock));
 
 	if (!st->once)
@@ -692,7 +740,7 @@ symbols_lookup(const symbols_t *st, const void *addr)
  * ignoring garbage / stale symbol tables.
  *
  * @attention
- * This routine must be called with the symbols read-locked at least.
+ * The table must be read-locked at least, or immutable.
  *
  * @param st		the symbol table
  * @param pc		the PC within the routine
@@ -705,6 +753,7 @@ symbols_find(const symbols_t *st, const void *pc)
 	struct symbol *s;
 
 	symbols_check(st);
+	g_assert(st->immutable || rwlock_is_taken(&st->lock));
 
 	if G_UNLIKELY(!st->sorted || 0 == st->count)
 		return NULL;
@@ -865,9 +914,11 @@ done:
 /**
  * Compute starting address of routine.
  *
+ * Mutable tables are read-locked.  Immutable tables can be searched without
+ * entering the lock tracking machinery.
+ *
  * @param st		the symbol table (may be NULL)
  * @param pc		the PC within the routine
- *
  * @return start of the routine, NULL if we cannot find it.
  */
 const void *
@@ -897,12 +948,11 @@ symbols_addr(const symbols_t *st, const void *pc)
  * the resources required to compute the information.
  *
  * This is light in that there is no need to format, and that we do not
- * attempt to lock the symbols, only bailing out when the symbols are
- * already write-locked.
+ * attempt to lock the symbols.  Consequently we only search immutable
+ * symbol tables, for which there can be no concurrent modification.
  *
- * This can cause races and this routine should only be used during crashing,
- * to help translate information about PC and stack traces into digestable
- * names.
+ * In particular, this routine can be used to translate PC addresses when
+ * recording lock contention or during crashing.
  *
  * @param st		the symbol table
  * @param pc		the PC to translate into symbolic form
@@ -917,8 +967,8 @@ symbols_name_light(const symbols_t *st, const void *pc, size_t *offset)
 
 	symbols_check(st);
 
-	if (SYMBOLS_WRITE_LOCKED(st))
-		return NULL;		/* Already locked, symbols being loaded */
+	if (!st->immutable)
+		return NULL;		/* Cannot safely search without locking */
 
 	s = symbols_find(st, pc);
 

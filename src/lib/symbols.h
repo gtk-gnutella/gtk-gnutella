@@ -82,6 +82,7 @@ void symbols_set_verbose(bool verbose);
 void symbols_load_foreach(cdata_fn_t cb, void *udata);
 const struct symbol_load_info *symbols_load_first(void);
 symbols_t *symbols_make(size_t capacity, bool once);
+void symbols_make_immutable(symbols_t *st);
 void symbols_free_null(symbols_t **st_ptr);
 const char *symbols_name(const symbols_t *st, const void *pc, bool offset);
 const char *symbols_name_only(const symbols_t *st, const void *pc, bool offset);

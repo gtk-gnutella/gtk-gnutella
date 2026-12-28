@@ -135,6 +135,7 @@ const void *stacktrace_caller(size_t n);
 const void *stacktrace_caller_fast(size_t n);
 bool stacktrace_caller_known(size_t offset);
 const void *stacktrace_routine_start(const void *pc);
+const void *stacktrace_routine_start_light(const void *pc);
 bool stacktrace_pc_within_our_text(const void *pc);
 
 void stacktrace_atom_circular_flush(void);
