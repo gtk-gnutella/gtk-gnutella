@@ -34,6 +34,8 @@
 #ifndef _dht_storage_h_
 #define _dht_storage_h_
 
+#include "kuid.h"
+
 typedef struct dht_storage dht_storage_t;
 
 struct dbmw;
@@ -50,6 +52,7 @@ uint64 dht_storage_allocate_dbkey(void);
 void dht_storage_compact(const struct dbmw *dw);
 void dht_storage_sync(void);
 void dht_storage_retire_value(uint64 dbkey);
+void dht_storage_retire_key(const kuid_t *id);
 bool dht_storage_value_retired(uint64 dbkey);
 size_t dht_storage_retired_count(void);
 void dht_storage_scan_schedule(void);

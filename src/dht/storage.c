@@ -90,16 +90,20 @@ enum dht_storage_state {
 enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
 
 /**
- * A value detached from its key, awaiting deletion in V/R.
+ * A detached value (V/R) or reclaimed key (K), awaiting deletion.
  *
  * The main thread collects these entries into a list, which it hands
  * over to the DBSTORE worker for deletion.  The worker records whether
  * the deletion succeeded before returning the list to the main thread.
  */
-struct dht_retired_value {
-	struct dht_retired_value *next;
-	uint64 dbkey;
-	bool deleted;
+struct dht_retirement {
+	struct dht_retirement *next;
+	bool is_key;			/**< KUID instead of DB key */
+	bool deleted;			/**< No further deletion required */
+	union {
+		uint64 dbkey;
+		kuid_t kuid;
+	} u;
 };
 
 /**
@@ -110,8 +114,9 @@ struct dht_retired_value {
  * it hands them off to the main thread.
  *
  * Once opened, the session owns the original K/V/R references.  The
- * main thread uses those handles until close.  All background access
- * to adopted databases is through the single-worker DBSTORE queue;
+ * main thread uses those handles until close.  The adopted key index
+ * is shared until close and then retained by the session for pending
+ * K deletions.  All background access to adopted databases is through the single-worker DBSTORE queue;
  * the allocator job only accesses the superblock once active.
  * The close job is queued behind all such database work.
  *
@@ -133,6 +138,7 @@ struct dht_storage {
 	unsigned slot;					/**< Slot holding high */
 	unsigned refs;					/**< Reference count */
 	dbmw_t *keys;					/**< Original K database reference */
+	hikset_t *index;				/**< Adopted key index, shared with main */
 	struct values_storage values;	/**< Original V/R references */
 	bool persist;					/**< Adopted databases must be saved */
 	struct keys_recovery *recovery;	/**< Unpublished key index and quotas */
@@ -142,10 +148,10 @@ struct dht_storage {
 
 	/* Main-thread retirement bookkeeping, transferred at close. */
 	hset_t *retired;				/**< DB keys not yet confirmed deleted */
-	struct dht_retired_value *deletes;	/**< Unsubmitted deletions */
-	struct dht_retired_value *retry;		/**< Failed deletions */
-	struct dht_retired_value *retry_tail;	/**< Last failed deletion */
-	struct dht_retired_value *deleting;	/**< Batch owned by DBSTORE job */
+	struct dht_retirement *deletes;	/**< Unsubmitted deletions */
+	struct dht_retirement *retry;	/**< Failed deletions */
+	struct dht_retirement *retry_tail;	/**< Last failed deletion */
+	struct dht_retirement *deleting;	/**< Batch owned by DBSTORE job */
 	cevent_t *delete_ev;				/**< Deferred batch submission */
 };
 
@@ -451,44 +457,93 @@ dht_storage_delete_record(dbmw_t *dw, const void *key)
 }
 
 /**
- * Delete a batch of detached values.  No DB key is ever reused within
- * the retained store, so there is no need to consult the key index.
- * Never hold a lock on both V and R at the same time.
+ * Delete a reclaimed KUID only if it is still absent from the key index.
+ *
+ * The main thread inserts new keyinfo before writing its K record.  Hold
+ * the index lock until the deletion is done, so that a new publication
+ * can neither be missed by the lookup nor have its K record deleted.
+ *
+ * Lock order: index, then K.  Never acquire the index with a DBMW locked.
+ *
+ * @return TRUE if no further deletion is needed (including republishing).
+ */
+static bool
+dht_storage_delete_key(dht_storage_t *ds, const kuid_t *id, bool *skipped)
+{
+	bool deleted;
+
+	hikset_lock(ds->index);
+	*skipped = hikset_contains(ds->index, id);
+	deleted = *skipped || dht_storage_delete_record(ds->keys, id);
+	hikset_unlock(ds->index);
+
+	if (GNET_PROPERTY(dht_storage_debug) > 3)
+		g_debug("DHT storage deletion of key %s: %s", kuid_to_hex_string(id),
+			*skipped ? "published again" : deleted ? "gone" : "failed");
+
+	return deleted;
+}
+
+/**
+ * Delete one detached value.  Its DB key cannot be reused, so there is
+ * no need to consult the key index.  Never lock V and R together.
+ */
+static bool
+dht_storage_delete_value(dht_storage_t *ds, uint64 dbkey)
+{
+	bool raw, value;
+
+	raw = dht_storage_delete_record(ds->values.raw, &dbkey);
+	value = dht_storage_delete_record(ds->values.value, &dbkey);
+
+	if (GNET_PROPERTY(dht_storage_debug) > 4)
+		g_debug("DHT storage deletion of DB key %s: R=%s, V=%s",
+			uint64_to_string(dbkey),
+			raw ? "gone" : "failed", value ? "gone" : "failed");
+
+	return raw && value;
+}
+
+/**
+ * Delete a batch of retired values and keys.  A republished KUID is not
+ * a failure: its new K record supersedes the one we intended to remove.
  */
 static void
-dht_storage_delete_values(dht_storage_t *ds, struct dht_retired_value *list)
+dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 {
-	struct dht_retired_value *v;
-	size_t deleted = 0, failed = 0;
+	struct dht_retirement *v;
+	size_t values = 0, keys = 0, skipped = 0, failed = 0;
 
 	for (v = list; v != NULL; v = v->next) {
-		bool raw, value;
+		if (v->is_key) {
+			bool republished;
 
-		raw = dht_storage_delete_record(ds->values.raw, &v->dbkey);
-		value = dht_storage_delete_record(ds->values.value, &v->dbkey);
-		v->deleted = raw && value;
+			v->deleted = dht_storage_delete_key(ds, &v->u.kuid, &republished);
+			if (republished)
+				skipped++;
+			else if (v->deleted)
+				keys++;
+		} else {
+			v->deleted = dht_storage_delete_value(ds, v->u.dbkey);
+			if (v->deleted)
+				values++;
+		}
 
-		if (v->deleted)
-			deleted++;
-		else
+		if (!v->deleted)
 			failed++;
-
-		if (GNET_PROPERTY(dht_storage_debug) > 4)
-			g_debug("DHT storage deletion of DB key %s: R=%s, V=%s",
-				uint64_to_string(v->dbkey),
-				raw ? "gone" : "failed", value ? "gone" : "failed");
 	}
 
 	if (failed)
-		s_warning("DHT storage could not delete %zu retired value%s "
+		s_warning("DHT storage could not process %zu retirement%s "
 			"(session=%p)", PLURAL(failed), (void *) ds);
 
 	if (
 		GNET_PROPERTY(dht_storage_debug) > 1 ||
-		(GNET_PROPERTY(dht_storage_debug) && deleted >= 64)
+		(GNET_PROPERTY(dht_storage_debug) && values + keys >= 64)
 	) {
-		g_debug("DHT storage deleted %zu retired value%s, %zu failed "
-			"(session=%p)", PLURAL(deleted), failed, (void *) ds);
+		g_debug("DHT storage deleted %zu retired value%s and %zu key%s, "
+			"%zu republished, %zu failed (session=%p)",
+			PLURAL(values), PLURAL(keys), skipped, failed, (void *) ds);
 	}
 }
 
@@ -516,7 +571,7 @@ dht_storage_delete_retry(dht_storage_t *ds)
 static void
 dht_storage_delete_pending(dht_storage_t *ds)
 {
-	struct dht_retired_value *v, *next;
+	struct dht_retirement *v, *next;
 
 	dht_storage_delete_retry(ds);
 
@@ -527,7 +582,7 @@ dht_storage_delete_pending(dht_storage_t *ds)
 		g_debug("DHT storage processing pending deletions at close (session=%p)",
 			(void *) ds);
 
-	dht_storage_delete_values(ds, ds->deletes);
+	dht_storage_delete_batch(ds, ds->deletes);
 
 	for (v = ds->deletes; v != NULL; v = next) {
 		next = v->next;
@@ -581,6 +636,7 @@ dht_storage_dispose(dht_storage_t *ds)
 	}
 	dht_storage_close_databases(&ds->keys, &ds->values,
 		ds->persist ? ds->dir : NULL);
+	keys_storage_free_index(&ds->index);
 }
 
 /**
@@ -947,7 +1003,7 @@ dht_storage_delete_job(void *arg)
 
 	dht_storage_check(ds);
 	g_assert(!thread_is_main());
-	dht_storage_delete_values(ds, ds->deleting);
+	dht_storage_delete_batch(ds, ds->deleting);
 	return NULL;
 }
 
@@ -964,7 +1020,7 @@ static void
 dht_storage_delete_done(void *unused, void *arg)
 {
 	dht_storage_t *ds = arg;
-	struct dht_retired_value *v, *next;
+	struct dht_retirement *v, *next;
 	bool active, more;
 
 	(void) unused;
@@ -984,13 +1040,13 @@ dht_storage_delete_done(void *unused, void *arg)
 				ds->retry_tail = v;
 		} else {
 			/* At close, the set is handed over to the close job. */
-			if (active) {
+			if (active && !v->is_key) {
 				const void *key;
 				bool found;
 
-				found = hset_contains_extended(ds->retired, &v->dbkey, &key);
+				found = hset_contains_extended(ds->retired, &v->u.dbkey, &key);
 				g_assert(found);
-				hset_remove(ds->retired, &v->dbkey);
+				hset_remove(ds->retired, &v->u.dbkey);
 				atom_uint64_free(key);
 			}
 			WFREE(v);
@@ -1015,7 +1071,7 @@ dht_storage_delete_done(void *unused, void *arg)
 static void
 dht_storage_delete_submit(dht_storage_t *ds)
 {
-	struct dht_retired_value *tail;
+	struct dht_retirement *tail;
 	unsigned n;
 
 	dht_storage_check(ds);
@@ -1068,6 +1124,21 @@ dht_storage_delete_event(cqueue_t *cq, void *arg)
 }
 
 /**
+ * Collect a retirement for batch deletion.  The one-shot event runs
+ * after the current traversal, when all reclaimed keys have actually
+ * been removed from the key index.
+ */
+static void
+dht_storage_retire(dht_storage_t *ds, struct dht_retirement *v)
+{
+	v->next = ds->deletes;
+	ds->deletes = v;
+
+	if (NULL == ds->deleting && NULL == ds->delete_ev)
+		ds->delete_ev = cq_main_insert(1, dht_storage_delete_event, ds);
+}
+
+/**
  * Record a DB key which the main thread has logically detached.
  *
  * Until the worker confirms its removal, even a stale keydata copy
@@ -1077,7 +1148,7 @@ void
 dht_storage_retire_value(uint64 dbkey)
 {
 	dht_storage_t *ds = dht_st;
-	struct dht_retired_value *v;
+	struct dht_retirement *v;
 
 	dht_storage_check(ds);
 	g_assert(thread_is_main());
@@ -1091,15 +1162,34 @@ dht_storage_retire_value(uint64 dbkey)
 	hset_insert(ds->retired, atom_uint64_get(&dbkey));
 
 	WALLOC0(v);
-	v->dbkey = dbkey;
-	v->next = ds->deletes;
-	ds->deletes = v;
+	v->u.dbkey = dbkey;
+	dht_storage_retire(ds, v);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 4)
 		g_debug("DHT storage retired DB key %s", uint64_to_string(dbkey));
+}
 
-	if (NULL == ds->deleting && NULL == ds->delete_ev)
-		ds->delete_ev = cq_main_insert(1, dht_storage_delete_event, ds);
+/**
+ * Record a reclaimed KUID by value, not by reference to keyinfo.
+ *
+ * A removal iterator may not yet have removed the entry from the
+ * key index.  Submission is deferred until the main thread is back
+ * in its scheduler, and the worker checks for republishing.
+ */
+void
+dht_storage_retire_key(const kuid_t *id)
+{
+	dht_storage_t *ds = dht_st;
+	struct dht_retirement *v;
+
+	dht_storage_check(ds);
+	g_assert(thread_is_main());
+	g_assert(dht_st_active);
+
+	WALLOC0(v);
+	v->is_key = TRUE;
+	v->u.kuid = *id;		/* Struct copy */
+	dht_storage_retire(ds, v);
 }
 
 /**
@@ -1334,6 +1424,7 @@ dht_storage_periodic(void *unused)
 			gnet_stats_set_general(GNR_DHT_VALUES_HELD, 0);
 			gnet_stats_set_general(GNR_DHT_CACHED_KEYS_HELD, 0);
 		}
+		ds->index = keys_storage_index();
 		dht_st_active = TRUE;
 
 		if (1 != start && !crash_was_restarted()) {

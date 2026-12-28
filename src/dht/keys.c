@@ -469,9 +469,13 @@ keys_reclaim(struct keyinfo *ki, bool can_remove)
 	if (GNET_PROPERTY(dht_storage_debug) > 2)
 		g_debug("DHT STORE key %s reclaimed", kuid_to_hex_string(ki->kuid));
 
-	dbmw_lock(db_keydata);
-	dbmw_delete(db_keydata, ki->kuid);
-	dbmw_unlock(db_keydata);
+	/*
+	 * Keep the reclaimed KUID for deferred deletion.  If called from an
+	 * iterator, the entry is still in the set until the callback returns.
+	 * The deletion job will not be submitted from within this traversal.
+	 */
+
+	dht_storage_retire_key(ki->kuid);
 
 	if (can_remove) {
 		bool found;
@@ -1357,7 +1361,13 @@ keys_periodic_load(void *unused_obj)
 	ZERO(&ctx);
 	ctx.now = tm_time();
 	ctx.scan = dht_storage_ready() && values_storage_can_scan();
+	/*
+	 * Do not let a deletion worker examine a keyinfo which the callback
+	 * has freed but the removal iterator has not yet unlinked.
+	 */
+	hikset_lock(keys);
 	hikset_foreach_remove(keys, keys_update_load, &ctx);
+	hikset_unlock(keys);
 
 	if (ctx.scan && ctx.due)
 		dht_storage_scan_schedule();
@@ -1510,8 +1520,8 @@ static void keys_free_kv(void *val, void *u_x);
 /**
  * Free a key index and the keyinfo entries it owns.
  */
-static void
-keys_free_index(hikset_t **set)
+void
+keys_storage_free_index(hikset_t **set)
 {
 	if (*set != NULL) {
 		hikset_foreach(*set, keys_free_kv, NULL);
@@ -1549,7 +1559,7 @@ keys_recovery_free(struct keys_recovery **rp)
 		return;
 
 	keys_recovery_check(r);
-	keys_free_index(&r->index);
+	keys_storage_free_index(&r->index);
 	values_recovery_free(&r->values);
 	r->magic = 0;
 	WFREE(r);
@@ -1757,8 +1767,9 @@ keys_recovery_adopt(struct keys_recovery **rp)
 	g_assert(r->index != NULL);
 	g_assert(0 == hikset_count(keys));
 
-	keys_free_index(&keys);
+	keys_storage_free_index(&keys);
 	keys = r->index;
+	hikset_thread_safe(keys);
 	r->index = NULL;
 	values_recovery_adopt(&r->values);
 	keys_recovery_free(rp);
@@ -1864,6 +1875,19 @@ keys_storage_count(void)
 }
 
 /**
+ * Give the storage session ownership of the adopted key index.
+ *
+ * Its ownership is transferred to the storage session on adoption,
+ * and it stays alive until all queued K deletions have finished.
+ */
+hikset_t *
+keys_storage_index(void)
+{
+	g_assert(thread_is_main());
+	return keys;
+}
+
+/**
  * Initialize local key management.
  */
 void G_COLD
@@ -1880,6 +1904,7 @@ keys_init(void)
 
 	keys = hikset_create(
 		offsetof(struct keyinfo, kuid), HASH_KEY_FIXED, KUID_RAW_SIZE);
+	hikset_thread_safe(keys);
 	install_periodic_kball(KBALL_FIRST);
 
 	db_keydata = keys_storage_open(NULL, TRUE);
@@ -2059,11 +2084,18 @@ keys_close(void)
 	dht_storage_t *storage;
 	struct values_storage vs;
 
+	/*
+	 * The active index belongs to the storage session and will be freed
+	 * after its last K deletion.  Only a temporary index stays here.
+	 */
+	if (dht_storage_ready())
+		keys = NULL;
+
 	values_storage_detach(&vs);
 	storage = dht_storage_close(&db_keydata, &vs);
 	values_close();
 
-	keys_free_index(&keys);
+	keys_storage_free_index(&keys);
 
 	kuid_atom_free_null(&kball.furthest);
 	kuid_atom_free_null(&kball.closest);
