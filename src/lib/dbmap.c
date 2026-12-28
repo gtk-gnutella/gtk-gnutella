@@ -53,6 +53,7 @@
 #include "misc.h"				/* For english_strerror() */
 #include "pmsg.h"
 #include "pslist.h"
+#include "spinlock.h"
 #include "stringify.h"			/* For compact_time() */
 #include "thread.h"
 #include "tm.h"
@@ -88,6 +89,7 @@ struct dbmap {
 			DBM *sdbm;
 			time_t last_check;		/**< When we last checked keys */
 			ssize_t delta;			/**< SDBM delta at the last count */
+			spinlock_t io_lck;		/**< I/O error status lock */
 			struct dbmap_io_status *errors;	/**< Allocated on first I/O error */
 		} s;
 	} u;
@@ -110,9 +112,8 @@ dbmap_check(const dbmap_t *dm)
 }
 
 /*
- * Protect the shared diagnostic and the lazy array with the existing
- * recursive SDBM lock.  A raw SDBM reference can make the underlying
- * handle thread-safe before the wrapper itself is marked thread-safe.
+ * Protect operations and state that need the SDBM lock, even if only
+ * the underlying handle was made thread-safe for an asynchronous rebuild.
  */
 static inline void
 dbmap_sdbm_lock(const dbmap_t *dm)
@@ -126,6 +127,83 @@ dbmap_sdbm_unlock(const dbmap_t *dm)
 {
 	if (DBMAP_SDBM == dm->type && sdbm_is_thread_safe(dm->u.s.sdbm))
 		sdbm_unlock(dm->u.s.sdbm);
+}
+
+/*
+ * The wrapper's thread-safe status is established before it is shared.
+ * A thread-safe underlying SDBM alone does not make the wrapper shared.
+ * Only SDBM-backed maps use the I/O diagnostics.
+ */
+static inline void
+dbmap_io_lock(const dbmap_t *dm)
+{
+	if (DBMAP_SDBM == dm->type && dm->thread_safe) {
+		dbmap_t *w = deconstify_pointer(dm);
+
+		spinlock(&w->u.s.io_lck);
+	}
+}
+
+static inline void
+dbmap_io_unlock(const dbmap_t *dm)
+{
+	if (DBMAP_SDBM == dm->type && dm->thread_safe) {
+		dbmap_t *w = deconstify_pointer(dm);
+
+		spinunlock(&w->u.s.io_lck);
+	}
+}
+
+/**
+ * Record the status of an SDBM operation in the wrapper.  The shared
+ * diagnostic also remembers ordinary failures, whereas the thread's
+ * private code is only for I/O errors.
+ *
+ * Never allocate or free storage or call SDBM under the spinlock.
+ */
+static void
+dbmap_set_ioerr(dbmap_t *dm, int failure, int error)
+{
+	struct dbmap_io_status *errors = NULL;
+	unsigned stid = 0;
+	uint64 gen = 0;
+
+	if (dm->thread_safe) {
+		stid = thread_small_id();
+		if (error)
+			gen = thread_generation();
+	}
+
+	dbmap_io_lock(dm);
+
+	if (dm->thread_safe && error && NULL == dm->u.s.errors) {
+		dbmap_io_unlock(dm);
+		WALLOC0_ARRAY(errors, THREAD_MAX);
+		dbmap_io_lock(dm);
+
+		if (NULL == dm->u.s.errors) {
+			dm->u.s.errors = errors;
+			errors = NULL;
+		}
+	}
+
+	dm->error = error ? error : failure;
+	dm->ioerr = error;
+	if (error)
+		dm->had_ioerr = TRUE;
+
+	if (dm->thread_safe && dm->u.s.errors != NULL) {
+		struct dbmap_io_status *s = &dm->u.s.errors[stid];
+
+		if (error)
+			s->generation = gen;
+		s->error = error;
+	}
+
+	dbmap_io_unlock(dm);
+
+	if (errors != NULL)
+		WFREE_ARRAY_NULL(errors, THREAD_MAX);
 }
 
 /*
@@ -154,32 +232,27 @@ dbmap_sdbm_publish(const dbmap_t *dm, int failure, int prior, bool io_failure)
 	DBM *db = dm->u.s.sdbm;
 	int current, error;
 
-	dbmap_sdbm_lock(dm);
 	current = sdbm_get_ioerr(db);
+
+	/*
+	 * Only actual SDBM errors can require volatile database recovery.
+	 * Do not hold the database lock simply to publish a diagnostic.
+	 */
+
+	if (current)
+		dbmap_sdbm_lock(dm);
 	error = prior ? prior : current;
 	if (0 == error && io_failure)
 		error = failure;
 
-	w->error = error ? error : failure;
-	w->ioerr = error;
-	if (error)
-		w->had_ioerr = TRUE;
-
-	if (dm->thread_safe && (error || w->u.s.errors != NULL)) {
-		struct dbmap_io_status *s;
-
-		if G_UNLIKELY(NULL == w->u.s.errors)
-			WALLOC0_ARRAY(w->u.s.errors, THREAD_MAX);
-		s = &w->u.s.errors[thread_small_id()];
-		if (error)
-			s->generation = thread_generation();
-		s->error = error;
-	}
+	dbmap_set_ioerr(w, failure, error);
 
 	/* Recover volatile databases only after saving our own diagnostic. */
-	if (current && sdbm_is_volatile(db))
-		sdbm_clearerr(db);
-	dbmap_sdbm_unlock(dm);
+	if (current) {
+		if (sdbm_is_volatile(db))
+			sdbm_clearerr(db);
+		dbmap_sdbm_unlock(dm);
+	}
 
 	errno = error ? error : failure;
 }
@@ -272,8 +345,11 @@ dbmap_sdbm_store_superblock(dbmap_t *dm)
 	mb = pmsg_new(PMSG_P_DATA, NULL, 512);
 	dbmap_sdbm_lock(dm);
 	count = dbmap_count(dm);
+
+	dbmap_io_lock(dm);
 	if (dm->had_ioerr)
 		flags |= DBMAP_SF_KEYCHECK;		/* Request check next time */
+	dbmap_io_unlock(dm);
 
 	/*
 	 * Superblock stored in the superkey.
@@ -565,9 +641,9 @@ dbmap_has_ioerr(const dbmap_t *dm)
 	bool failed;
 
 	dbmap_check(dm);
-	dbmap_sdbm_lock(dm);
+	dbmap_io_lock(dm);
 	failed = 0 != dm->ioerr;
-	dbmap_sdbm_unlock(dm);
+	dbmap_io_unlock(dm);
 	errno = saved_errno;
 	return failed;
 }
@@ -583,21 +659,28 @@ dbmap_get_ioerr(const dbmap_t *dm)
 {
 	int saved_errno = errno;
 	int error = 0;
+	unsigned stid = 0;
+	uint64 gen = 0;
 
 	dbmap_check(dm);
 	if (DBMAP_MAP == dm->type)
 		return 0;
 
-	dbmap_sdbm_lock(dm);
+	if (dm->thread_safe) {
+		stid = thread_small_id();
+		gen = thread_generation();
+	}
+
+	dbmap_io_lock(dm);
 	if (!dm->thread_safe) {
 		error = dm->ioerr;
 	} else if (dm->u.s.errors != NULL) {
-		const struct dbmap_io_status *s = &dm->u.s.errors[thread_small_id()];
+		const struct dbmap_io_status *s = &dm->u.s.errors[stid];
 
-		if (s->error && s->generation == thread_generation())
+		if (s->error && s->generation == gen)
 			error = s->error;
 	}
-	dbmap_sdbm_unlock(dm);
+	dbmap_io_unlock(dm);
 	errno = saved_errno;
 	return error;
 }
@@ -612,9 +695,9 @@ dbmap_strerror(const dbmap_t *dm)
 	int error;
 
 	dbmap_check(dm);
-	dbmap_sdbm_lock(dm);
+	dbmap_io_lock(dm);
 	error = dm->error;
-	dbmap_sdbm_unlock(dm);
+	dbmap_io_unlock(dm);
 	return english_strerror(error);
 }
 
@@ -1167,8 +1250,14 @@ dbmap_free(dbmap_t *dm)
 		}
 		WFREE_ARRAY_NULL(dm->u.m.returned, THREAD_MAX);
 	}
-	if (DBMAP_SDBM == dm->type && dm->u.s.errors != NULL)
-		WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
+	if (DBMAP_SDBM == dm->type) {
+		if (dm->thread_safe) {
+			spinlock(&dm->u.s.io_lck);
+			spinlock_destroy(&dm->u.s.io_lck);
+		}
+		if (dm->u.s.errors != NULL)
+			WFREE_ARRAY_NULL(dm->u.s.errors, THREAD_MAX);
+	}
 	dm->type = DBMAP_MAXTYPE;
 	dm->magic = 0;
 	WFREE(dm);
@@ -2087,6 +2176,7 @@ dbmap_thread_safe(dbmap_t *dm)
 		break;
 	case DBMAP_SDBM:
 		sdbm_thread_safe(dm->u.s.sdbm, TRUE);
+		spinlock_init(&dm->u.s.io_lck);
 		break;
 	case DBMAP_MAXTYPE:
 		g_assert_not_reached();
