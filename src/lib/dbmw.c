@@ -142,9 +142,16 @@
  *
  *     dbmw_lost_writes()    -- cumulative number of discarded failed writes
  *     dbmw_dirty_count()    -- number of keys awaiting write-back
+ *     dbmw_cache_size()     -- effective cache capacity
  *
- * Both include deletions.  A failed flush leaves the key dirty if DBMW
- * can retry it.  Only when the update is abandoned is it counted as lost.
+ * dbmw_delete_deferred() admits a logical deletion without DBMAP access
+ * or dirty eviction, refusing when the target is busy or no clean slot
+ * is available.  dbmw_sync_sliced() is a non-strict cache flush which
+ * releases the cache lock between bounded sets of keys.
+ *
+ * The loss and dirty counters include deletions.  A failed flush leaves the
+ * key dirty if DBMW can retry it.  Only when the update is abandoned is it
+ * counted as lost.
  * Reading either counter leaves it unchanged.
  *
  * To check a batch of updates, save dbmw_lost_writes(dw) before starting.
@@ -776,6 +783,20 @@ dbmw_lost_writes(const dbmw_t *dw)
 	dbmw_check(dw);
 
 	return AU64_VALUE(&dw->lost_flush);
+}
+
+/**
+ * @return the effective cache capacity, as a number of entries.
+ *
+ * The capacity is set at creation and does not change.  The actual
+ * occupancy may temporarily exceed it when entries are user-locked.
+ */
+size_t
+dbmw_cache_size(const dbmw_t *dw)
+{
+	dbmw_check(dw);
+
+	return dw->max_cached;
 }
 
 /**
@@ -1944,6 +1965,13 @@ dbmw_remove_entry(dbmw_t *dw, const void *key, bool dispose, bool flush)
 			dbmw_flush_error(dw, error, TRUE, G_STRFUNC);
 	}
 
+	/*
+	 * A lookup may have read the backing value before this deletion.
+	 * Once the negative entry is gone it can no longer mask that result.
+	 */
+	if (old->absent)
+		dw->remove_gen++;
+
 	/* Discard any remaining adjustment, including a failed eviction flush. */
 	dbmw_account(dw, old, -1);
 	hash_list_remove(dw->keys, key);
@@ -2065,7 +2093,9 @@ dbmw_verify_crc32_entry(const dbmw_t *dw,
  * Prefer clean entries in LRU order, including negative and unloaded
  * entries.  Only flush dirty entries when no eligible clean entry remains.
  * In particular, avoid scanning the whole list for each insertion when
- * every entry is dirty.
+ * every entry is dirty.  With clean_only, reclaim only clean, unpinned
+ * entries and never flush a dirty one.  If the cache is over capacity,
+ * we may reclaim excess clean entries but still be unable to admit a key.
  *
  * The cache can exceed its limit when all entries are busy.  Reclaim any
  * excess on the next allocation, as far as the user locks permit.
@@ -2073,7 +2103,7 @@ dbmw_verify_crc32_entry(const dbmw_t *dw,
  * @return the last victim for reuse if requested and available, else NULL.
  */
 static struct cached *
-dbmw_make_room(dbmw_t *dw, bool reuse)
+dbmw_make_room(dbmw_t *dw, bool reuse, bool clean_only)
 {
 	size_t count = hash_list_length(dw->keys);
 	unsigned pass;
@@ -2083,7 +2113,7 @@ dbmw_make_room(dbmw_t *dw, bool reuse)
 	g_assert(count >= dw->max_cached);
 	g_assert(dw->ndirty <= count);
 
-	for (pass = 0; pass < 2; pass++) {
+	for (pass = 0; pass < (clean_only ? 1U : 2U); pass++) {
 		void *key, *next;
 
 		if (0 == pass && dw->ndirty == count)
@@ -2119,6 +2149,7 @@ dbmw_make_room(dbmw_t *dw, bool reuse)
  * @param dw		the DBM wrapper
  * @param key		key we want a cache entry for
  * @param filled	optionally, a new cache entry already filled with the data
+ * @param clean_only	whether to refuse dirty eviction and cache overflow
  *
  * @attention
  * An older cache entry structure can be returned, and it will still
@@ -2126,16 +2157,19 @@ dbmw_make_room(dbmw_t *dw, bool reuse)
  * immediately to make sure these stale data are not associated wrongly
  * with the new key, or supply his own filled structure directly.
  *
- * @return a cache entry object that can be filled with the value.
+ * @return a cache entry object that can be filled with the value, or NULL
+ * if clean_only and there was no room without a dirty eviction.
  */
 static struct cached *
-dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
+dbmw_allocate_entry_internal(dbmw_t *dw, const void *key,
+	struct cached *filled, bool clean_only)
 {
 	struct cached *entry = NULL;
 	void *saved_key;
 
 	dbmw_assert_is_locked(dw);
 
+	g_assert(!clean_only || NULL == filled);
 	g_assert(!hash_list_contains(dw->keys, key));
 	g_assert(!map_contains(dw->values, key));
 	g_assert(!filled || (!filled->len == !filled->data));
@@ -2145,8 +2179,13 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 
 	saved_key = wcopy(key, dbmw_keylen(dw, key));
 
-	if (hash_list_length(dw->keys) >= dw->max_cached)
-		entry = dbmw_make_room(dw, NULL == filled);
+	if (hash_list_length(dw->keys) >= dw->max_cached) {
+		entry = dbmw_make_room(dw, NULL == filled, clean_only);
+		if (clean_only && NULL == entry) {
+			wfree(saved_key, dbmw_keylen(dw, saved_key));
+			return NULL;
+		}
+	}
 
 	if (filled != NULL) {
 		entry = filled;
@@ -2179,6 +2218,15 @@ dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
 	map_insert(dw->values, saved_key, entry);
 
 	return entry;
+}
+
+/**
+ * Allocate a cache entry, allowing dirty eviction as usual.
+ */
+static struct cached *
+dbmw_allocate_entry(dbmw_t *dw, const void *key, struct cached *filled)
+{
+	return dbmw_allocate_entry_internal(dw, key, filled, FALSE);
 }
 
 /**
@@ -2452,29 +2500,129 @@ dbmw_flush_dirty(void *key, void *value, void *data)
 }
 
 /**
- * Synchronize dirty values.
- *
- * The ``which'' argument is a bitfield indicating the set of things to
- * synchronize:
- *
- * DBMW_SYNC_CACHE requests that dirty values from the local DBMW cache
- * be flushed to the DB map layer immediately.
- *
- * DBMW_SYNC_MAP requests that the DB map layer be flushed, if it is backed
- * by disk data.
- *
- * If DBMW_DELETED_ONLY is specified along with DBMW_SYNC_CACHE, only the
- * dirty values that are marked as pending deletion are flushed.
- *
- * Busy entries are skipped.  After a failure we still try the remaining
- * entries and the requested map sync.
- *
- * @return number of values and pages flushed, or -1 with errno set to
- * the first error encountered.  The first I/O error is also recorded
- * in the DBMW object.
+ * Snapshot of dirty keys to consider in a sliced synchronization.
+ * Never retain pointers to cache entries across a cache unlock.
  */
-ssize_t
-dbmw_sync(dbmw_t *dw, int which)
+struct dbmw_flush_keys {
+	dbmw_t *dw;
+	void **keys;
+	size_t capacity;
+	size_t count;
+	bool deleted_only;
+};
+
+/**
+ * Copy a dirty key matching the synchronization mode.
+ * Both the cache read lock and the DBMW mutex are held.
+ */
+static void
+dbmw_flush_collect(void *key, void *value, void *arg)
+{
+	const struct cached *entry = value;
+	struct dbmw_flush_keys *ks = arg;
+
+	if (entry->dirty && (!ks->deleted_only || entry->absent)) {
+		g_assert(ks->count < ks->capacity);
+		ks->keys[ks->count++] = wcopy(key, dbmw_keylen(ks->dw, key));
+	}
+}
+
+/**
+ * Snapshot the dirty keys without accessing DBMAP.  The mutex protects
+ * the dirty flags and count against concurrent cache synchronization.
+ */
+static void
+dbmw_flush_snapshot(struct dbmw_flush_keys *ks)
+{
+	dbmw_t *dw = ks->dw;
+
+	DBMW_READ_LOCK(dw);
+	DBMW_LOCK(dw);
+
+	ks->capacity = dw->ndirty;
+	if (ks->capacity != 0) {
+		WALLOC0_ARRAY(ks->keys, ks->capacity);
+		map_foreach(dw->values, dbmw_flush_collect, ks);
+	}
+
+	DBMW_UNLOCK(dw);
+	DBMW_READ_UNLOCK(dw);
+}
+
+/**
+ * Flush the dirty-key snapshot in slices, releasing the cache read lock
+ * between them.  Re-look up each key: it may have been evicted or
+ * overwritten since we collected it.  In deleted-only mode, a new value
+ * written in the meantime must not be deleted.
+ *
+ * Bound the number of keys considered per lock acquisition, including
+ * failures and busy entries.  Each snapshot key is considered once,
+ * so a failing entry cannot starve the rest of the cache.
+ */
+static void
+dbmw_flush_sliced(struct flush_context *ctx, size_t slice)
+{
+	dbmw_t *dw = ctx->dw;
+	struct dbmw_flush_keys ks;
+	size_t i = 0;
+
+	ZERO(&ks);
+	ks.dw = dw;
+	ks.deleted_only = ctx->deleted_only;
+	dbmw_flush_snapshot(&ks);
+
+	while (i < ks.count) {
+		size_t end = i + MIN(slice, ks.count - i);
+
+		DBMW_READ_LOCK(dw);
+
+		for (; i < end; i++) {
+			void *key = ks.keys[i];
+			struct cached *entry = map_lookup(dw->values, key);
+
+			if (entry != NULL)
+				dbmw_flush_dirty(key, entry, ctx);
+		}
+
+		DBMW_READ_UNLOCK(dw);
+		if (dw->mt != NULL && i < ks.count)
+			thread_yield();
+	}
+
+	for (i = 0; i < ks.count; i++) {
+		void *key = ks.keys[i];
+
+		wfree(key, dbmw_keylen(dw, key));
+	}
+
+	if (ks.keys != NULL)
+		WFREE_ARRAY_NULL(ks.keys, ks.capacity);
+}
+
+/**
+ * Flush the local cache, either under one read lock (as required during
+ * strict operations) or using a loose snapshot with bounded read locks.
+ */
+static void
+dbmw_flush_cache(struct flush_context *ctx, size_t slice)
+{
+	dbmw_t *dw = ctx->dw;
+
+	if (slice != 0) {
+		dbmw_flush_sliced(ctx, slice);
+	} else {
+		DBMW_READ_LOCK(dw);
+		map_foreach(dw->values, dbmw_flush_dirty, ctx);
+		DBMW_READ_UNLOCK(dw);
+	}
+}
+
+/**
+ * Synchronize the requested layers and preserve the first error,
+ * independently of the cache traversal method.
+ */
+static ssize_t
+dbmw_sync_internal(dbmw_t *dw, int which, size_t slice)
 {
 	ssize_t amount = 0;
 	size_t pages = 0, values = 0;
@@ -2495,17 +2643,7 @@ dbmw_sync(dbmw_t *dw, int which)
 				G_STRFUNC, ctx.deleted_only ? " (deleted only)" : "");
 		}
 
-		/*
-		 * Because dbmw_write_back() does not require the cache write-lock
-		 * and we're only traversing the data structure, the cache read-lock
-		 * is both necessary and sufficient here.
-		 */
-
-		DBMW_READ_LOCK(dw);
-
-		map_foreach(dw->values, dbmw_flush_dirty, &ctx);
-
-		DBMW_READ_UNLOCK(dw);
+		dbmw_flush_cache(&ctx, slice);
 
 		amount += ctx.amount;
 		values = ctx.amount;
@@ -2549,6 +2687,58 @@ dbmw_sync(dbmw_t *dw, int which)
 		return -1;
 	}
 	return amount;
+}
+
+/**
+ * Synchronize dirty values.
+ *
+ * The ``which'' argument is a bitfield indicating the set of things to
+ * synchronize:
+ *
+ * DBMW_SYNC_CACHE requests that dirty values from the local DBMW cache
+ * be flushed to the DB map layer immediately.
+ *
+ * DBMW_SYNC_MAP requests that the DB map layer be flushed, if it is backed
+ * by disk data.
+ *
+ * If DBMW_DELETED_ONLY is specified along with DBMW_SYNC_CACHE, only the
+ * dirty values that are marked as pending deletion are flushed.
+ *
+ * Busy entries are skipped.  After a failure we still try the remaining
+ * entries and the requested map sync.
+ *
+ * @return number of values and pages flushed, or -1 with errno set to
+ * the first error encountered.  The first I/O error is also recorded
+ * in the DBMW object.
+ */
+ssize_t
+dbmw_sync(dbmw_t *dw, int which)
+{
+	return dbmw_sync_internal(dw, which, 0);
+}
+
+/**
+ * Synchronize with at most slice cached keys considered per acquisition
+ * of the cache read lock.  Same flags and return convention as dbmw_sync().
+ *
+ * The caller must not already hold the cache lock.  A snapshot of dirty
+ * keys is taken without I/O, then each slice is processed independently.
+ *
+ * Between slices give waiting threads a chance to acquire the lock.
+ * Concurrent writes may be missed or supersede snapshot entries, and
+ * busy or failing entries remain dirty.  This is not a strict flush
+ * barrier.  DBMW_SYNC_MAP, if requested, still synchronizes DBMAP as
+ * a single operation.
+ */
+ssize_t
+dbmw_sync_sliced(dbmw_t *dw, int which, size_t slice)
+{
+	dbmw_check(dw);
+	g_assert(slice != 0);
+	g_assert_log(NULL == dw->mt || !DBMW_IS_WRITE_LOCKED(dw),
+		"%s(): DBMW \"%s\" already write-locked", G_STRFUNC, dw->name);
+
+	return dbmw_sync_internal(dw, which, slice);
 }
 
 /**
@@ -4285,6 +4475,7 @@ dbmw_delete_uncached(dbmw_t *dw, const void *key, const char *caller)
 			caller, dbg_ds_keystr(dw->dbg, key, (size_t) -1));
 	}
 
+	dw->remove_gen++;		/* Invalidate in-flight backing lookups */
 	errno = 0;
 	if G_UNLIKELY(!dbmap_remove(dw->dm, key)) {
 		int saved_errno = errno;
@@ -4315,6 +4506,19 @@ dbmw_delete_uncached(dbmw_t *dw, const void *key, const char *caller)
 }
 
 /**
+ * Mark a cached value as absent and update its LRU position.
+ * The caller holds the cache write lock.
+ */
+static void
+dbmw_delete_cached(dbmw_t *dw, const void *key, struct cached *entry,
+	bool unlock)
+{
+	if (!entry->absent)
+		dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
+	dbmw_mutation_done(dw, key, entry, unlock);
+}
+
+/**
  * Delete key from database.
  *
  * @param dw		the DBM wrapper
@@ -4337,9 +4541,7 @@ dbmw_delete_internal(dbmw_t *dw, const void *key, uint flags, const char *caller
 		DBG_DSF_DELETE, caller, G_STRFUNC);
 
 	if (entry != NULL) {
-		if (!entry->absent)
-			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
-		dbmw_mutation_done(dw, key, entry,
+		dbmw_delete_cached(dw, key, entry,
 			0 != (flags & DBMW_DELETE_F_UNLOCK));
 	} else {
 		dbmw_delete_uncached(dw, key, caller);
@@ -4369,6 +4571,58 @@ dbmw_delete(dbmw_t *dw, const void *key)
 	}
 
 	return dbmw_delete_internal(dw, key, 0, G_STRFUNC);
+}
+
+/**
+ * Record a deletion in the cache without accessing DBMAP, even for an
+ * uncached key.  Never evict a dirty entry to make room, and never wait
+ * for a user lock.  A new negative entry has unknown backing presence.
+ *
+ * As with dbmw_delete(), a thread-safe DBMW must be write-locked by the
+ * caller.  This lets a caller serialize admission with other updates.
+ * The I/O status is left untouched; TRUE means logical deletion only.
+ *
+ * @return TRUE if the key is now logically absent, FALSE with errno set
+ * to EAGAIN if there is no clean cache slot, or EBUSY if the key is busy.
+ * On refusal the target key is not modified.
+ */
+bool
+dbmw_delete_deferred(dbmw_t *dw, const void *key)
+{
+	struct cached *entry;
+	int error = 0;
+
+	dbmw_check(dw);
+	g_assert(key != NULL);
+
+	if G_UNLIKELY(!DBMW_IS_WRITE_LOCKED(dw)) {
+		s_carp_once("%s(): should not be called on thread-safe "
+			"DBMW \"%s\" unlocked", G_STRFUNC, dw->name);
+	}
+
+	AU64_INC(&dw->w_access);
+	DBMW_WRITE_LOCK(dw);
+
+	entry = dbmw_mutation_lookup(dw, key, FALSE,
+		DBG_DSF_DELETE, G_STRFUNC, G_STRFUNC);
+
+	if (entry != NULL) {
+		if (dbmw_entry_is_busy(entry))
+			error = EBUSY;
+		else
+			dbmw_delete_cached(dw, key, entry, FALSE);
+	} else {
+		entry = dbmw_allocate_entry_internal(dw, key, NULL, TRUE);
+		if (NULL == entry)
+			error = EAGAIN;
+		else
+			dbmw_fill_entry(dw, entry, NULL, 0, TRUE);
+	}
+
+	DBMW_WRITE_UNLOCK(dw);
+	errno = error;
+
+	return 0 == error;
 }
 
 /**
