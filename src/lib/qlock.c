@@ -1042,6 +1042,18 @@ qlock_rotate_from(qlock_t *q, bool hidden, const char *file, unsigned line)
 		hidden ? "hidden" : "tracked", file, line);
 
 	/*
+	 * A recursive lock held more than once cannot be released by
+	 * a single ungrab, hence rotation would be pointless.
+	 *
+	 * Moreover, if facing a hidden lock, it prevents a nasty bug whereby
+	 * we would process signals below, despite not having exited from
+	 * the critical section!
+	 */
+
+	if (QLOCK_RECURSIVE_MAGIC == q->magic && q->depth > 1)
+		return;
+
+	/*
 	 * We do not need to grab the internal lock to know whether there are
 	 * other threads waiting, we just look at the queued thread count.
 	 *
