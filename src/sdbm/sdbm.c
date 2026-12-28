@@ -10,7 +10,9 @@
  * On a thread-safe handle, sdbm_get_ioerr() reports the last I/O error
  * recorded by the calling thread.  Use sdbm_clear_ioerr() before an
  * operation to isolate its diagnostic without lifting a write restriction.
- * Only sdbm_clearerr() clears the shared flags as well.
+ * Only sdbm_clearerr() clears the shared flags as well.  The shared
+ * flags and shared error code stay protected by the database lock on
+ * a thread-safe handle, but per-thread diagnostics use a separate spinlock.
  */
 
 #include "common.h"
@@ -468,6 +470,9 @@ success:
 /**
  * Set database thread-safe status.
  *
+ * The caller must have exclusive access when changing this status.
+ * The lock and diagnostic storage remain valid whilst the handle is shared.
+ *
  * @param db	the database for which we change the thread-safe status
  * @param on	if TRUE, set thread-safe, otherwise turn it off
  *
@@ -489,6 +494,7 @@ sdbm_thread_safe(DBM *db, bool on)
 				G_STRFUNC, sdbm_name(db), db->refcnt);
 		}
 		(void) sdbm_name(db);	/* Initialize before publishing the lock */
+		spinlock_init(&db->io_lck);
 		WALLOC0(db->lock);
 		qlock_recursive_init(db->lock);
 		XMALLOC0_ARRAY(db->returned, THREAD_MAX);
@@ -502,6 +508,8 @@ sdbm_thread_safe(DBM *db, bool on)
 				G_STRFUNC, sdbm_name(db), db->refcnt);
 		}
 		sdbm_returns_free_null(&db->returned);
+		spinlock(&db->io_lck);
+		spinlock_destroy(&db->io_lck);
 		if (db->errors != NULL)
 			WFREE_ARRAY_NULL(db->errors, THREAD_MAX);
 		qlock_destroy(db->lock);
@@ -3689,27 +3697,50 @@ sdbm_error(const DBM *db)
 
 #ifdef THREADS
 /**
- * Record or clear the calling thread's diagnostic under the database lock.
- * Small IDs are recycled, so tag each error with the thread generation.
+ * Record or clear the calling thread's diagnostic without acquiring
+ * the database lock.  Small IDs are recycled, so tag each error with the
+ * thread generation.  Allocate the diagnostic array outside the spinlock.
+ *
+ * Do not change flags or the shared error code here: both affect database
+ * operation and are still governed by the database lock.
  */
 void
 sdbm_set_thread_ioerr(DBM *db, int error)
 {
-	struct dbm_io_status *s;
+	struct dbm_io_status *errors = NULL;
+	int saved_errno = errno;
+	unsigned stid = thread_small_id();
+	uint64 gen = error ? thread_generation() : 0;
 
-	assert_sdbm_locked(db);
 	g_assert(db->lock != NULL);
 
-	if G_UNLIKELY(NULL == db->errors) {
-		if (0 == error)
-			return;
-		WALLOC0_ARRAY(db->errors, THREAD_MAX);
+	spinlock(&db->io_lck);
+
+	if (error && NULL == db->errors) {
+		spinunlock(&db->io_lck);
+		WALLOC0_ARRAY(errors, THREAD_MAX);
+		spinlock(&db->io_lck);
+
+		if (NULL == db->errors) {
+			db->errors = errors;
+			errors = NULL;
+		}
 	}
 
-	s = &db->errors[thread_small_id()];
-	if (error != 0)
-		s->generation = thread_generation();
-	s->error = error;
+	if (db->errors != NULL) {
+		struct dbm_io_status *s = &db->errors[stid];
+
+		if (error)
+			s->generation = gen;
+		s->error = error;
+	}
+
+	spinunlock(&db->io_lck);
+
+	if (errors != NULL)
+		WFREE_ARRAY_NULL(errors, THREAD_MAX);
+
+	errno = saved_errno;
 }
 #endif	/* THREADS */
 
@@ -3725,19 +3756,23 @@ sdbm_get_ioerr(const DBM *db)
 	int error = 0;
 
 	sdbm_check(db);
-	sdbm_synchronize(db);
 #ifdef THREADS
 	if (db->lock != NULL) {
-		if (db->errors != NULL) {
-			const struct dbm_io_status *s = &db->errors[thread_small_id()];
+		DBM *wdb = deconstify_pointer(db);
+		unsigned stid = thread_small_id();
+		uint64 gen = thread_generation();
 
-			if (s->error && s->generation == thread_generation())
+		spinlock(&wdb->io_lck);
+		if (db->errors != NULL) {
+			const struct dbm_io_status *s = &db->errors[stid];
+
+			if (s->error && s->generation == gen)
 				error = s->error;
 		}
+		spinunlock(&wdb->io_lck);
 	} else
 #endif
 		error = db->io_error;
-	sdbm_unsynchronize(db);
 
 	errno = saved_errno;
 	return error;
@@ -3752,14 +3787,12 @@ sdbm_clear_ioerr(DBM *db)
 	int saved_errno = errno;
 
 	sdbm_check(db);
-	sdbm_synchronize(db);
 #ifdef THREADS
 	if (db->lock != NULL)
 		sdbm_set_thread_ioerr(db, 0);
 	else
 #endif
 		db->io_error = 0;
-	sdbm_unsynchronize(db);
 	errno = saved_errno;
 }
 

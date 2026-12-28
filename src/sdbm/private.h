@@ -4,6 +4,10 @@
  * author: Raphael Manfredi <Raphael_Manfredi@pobox.com>
  */
 
+#ifdef THREADS
+#include "lib/spinlock.h"
+#endif
+
 struct DBMBIG;
 struct qlock;			/* Avoid including "qlock.h" here */
 struct lru_cache;
@@ -89,6 +93,7 @@ struct DBM {
 #endif
 #ifdef THREADS
 	struct dbm_returns *returned;	/* per-thread returned values */
+	spinlock_t io_lck;				/* protects per-thread I/O errors */
 	struct dbm_io_status *errors;	/* per-thread I/O errors, allocated lazily */
 	uint iterid;		/* thread small ID for iterating */
 #endif
