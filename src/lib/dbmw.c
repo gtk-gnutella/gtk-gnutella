@@ -132,7 +132,8 @@
  * On a thread-safe DBMW each update to the shared I/O status also updates
  * the calling thread's status for that database.  Other threads cannot
  * clear it.  Use english_strerror() on the code returned by dbmw_get_ioerr()
- * to report the same error.  Reading the status leaves it unchanged.
+ * to report the same error.  A separate spinlock protects both diagnostics,
+ * without waiting for DBMAP accesses.  Reading the status leaves it unchanged.
  * A cache hit that performs no I/O leaves it unchanged as well.
  *
  * DEFERRED WRITES
@@ -276,6 +277,7 @@ struct dbmw_threaded {
 	pmsg_t *mb;					/**< Message block used for CRC32 computation */
 	rwlock_t cache_lock;		/**< R/W lock for the DBMW cache */
 	mutex_t lock;				/**< DBMW object lock */
+	spinlock_t io_lck;			/**< I/O error status lock */
 	struct dbmw_returns *ret;	/**< Array of per-thread returned values */
 	struct dbmw_io_status *errors;	/**< Allocated on the first I/O error */
 };
@@ -675,41 +677,79 @@ dbmw_keylen(const dbmw_t *dw, const void *key)
 }
 
 /*
- * All updates to the shared and thread-private status come through here.
- * Preserve the last shared error code for dbmw_strerror() after success.
+ * The multi-threaded extension is installed before sharing the object
+ * and remains there until destruction.  No DBMW lock is needed to test
+ * for its presence.
  */
 static inline void
-dbmw_set_ioerr_locked(dbmw_t *dw, int error)
+dbmw_io_lock(const dbmw_t *dw)
+{
+	if (dw->mt != NULL)
+		spinlock(&dw->mt->io_lck);
+}
+
+static inline void
+dbmw_io_unlock(const dbmw_t *dw)
+{
+	if (dw->mt != NULL)
+		spinunlock(&dw->mt->io_lck);
+}
+
+/**
+ * Record the shared and thread-private I/O status without acquiring the
+ * cache lock or the DBMW mutex.  Preserve the last shared error code for
+ * dbmw_strerror() after success.
+ *
+ * The diagnostic array is allocated lazily on the first error.  Do not
+ * allocate or free it whilst holding the spinlock.
+ */
+static void
+dbmw_set_ioerr(dbmw_t *dw, int error)
 {
 	struct dbmw_threaded *dmt = dw->mt;
+	struct dbmw_io_status *errors = NULL;
+	int saved_errno = errno;
+	unsigned stid = 0;
+	uint64 gen = 0;
 
-	assert_dbmw_is_locked(dw);
+	if (dmt != NULL) {
+		stid = thread_small_id();
+		if (error)
+			gen = thread_generation();
+	}
+
+	dbmw_io_lock(dw);
+
+	if (dmt != NULL && error && NULL == dmt->errors) {
+		dbmw_io_unlock(dw);
+		WALLOC0_ARRAY(errors, THREAD_MAX);
+		dbmw_io_lock(dw);
+
+		/* Another thread may have allocated the array in the meantime. */
+		if (NULL == dmt->errors) {
+			dmt->errors = errors;
+			errors = NULL;
+		}
+	}
 
 	dw->ioerr = 0 != error;
 	if (error)
 		dw->error = error;
 
-	if (dmt != NULL && (error || dmt->errors != NULL)) {
-		unsigned stid = thread_small_id();
-		struct dbmw_io_status *s;
+	if (dmt != NULL && dmt->errors != NULL) {
+		struct dbmw_io_status *s = &dmt->errors[stid];
 
-		if G_UNLIKELY(NULL == dmt->errors)
-			WALLOC0_ARRAY(dmt->errors, THREAD_MAX);
-
-		s = &dmt->errors[stid];
 		if (error)
-			s->generation = thread_generation();
+			s->generation = gen;
 		s->error = error;
 	}
-}
 
-/* Lookups drop the cache lock before calling DBMAP. */
-static inline void
-dbmw_set_ioerr(dbmw_t *dw, int error)
-{
-	DBMW_LOCK(dw);
-	dbmw_set_ioerr_locked(dw, error);
-	DBMW_UNLOCK(dw);
+	dbmw_io_unlock(dw);
+
+	if (errors != NULL)
+		WFREE_ARRAY_NULL(errors, THREAD_MAX);
+
+	errno = saved_errno;
 }
 
 /*
@@ -736,21 +776,27 @@ dbmw_get_ioerr(const dbmw_t *dw)
 	const struct dbmw_threaded *dmt;
 	int saved_errno = errno;
 	int error = 0;
+	unsigned stid = 0;
+	uint64 gen = 0;
 
 	dbmw_check(dw);
 	dmt = dw->mt;
 
-	DBMW_LOCK(dw);
+	if (dmt != NULL) {
+		stid = thread_small_id();
+		gen = thread_generation();
+	}
+
+	dbmw_io_lock(dw);
 	if (NULL == dmt) {
 		error = dw->ioerr ? dw->error : 0;
 	} else if (dmt->errors != NULL) {
-		unsigned stid = thread_small_id();
 		const struct dbmw_io_status *s = &dmt->errors[stid];
 
-		if (s->error && s->generation == thread_generation())
+		if (s->error && s->generation == gen)
 			error = s->error;
 	}
-	DBMW_UNLOCK(dw);
+	dbmw_io_unlock(dw);
 
 	errno = saved_errno;
 	return error;
@@ -767,9 +813,9 @@ dbmw_has_ioerr(const dbmw_t *dw)
 
 	dbmw_check(dw);
 
-	DBMW_LOCK(dw);
+	dbmw_io_lock(dw);
 	ioerr = dw->ioerr;
-	DBMW_UNLOCK(dw);
+	dbmw_io_unlock(dw);
 
 	return ioerr;
 }
@@ -831,9 +877,9 @@ dbmw_strerror(const dbmw_t *dw)
 
 	dbmw_check(dw);
 
-	DBMW_LOCK(dw);
+	dbmw_io_lock(dw);
 	error = dw->error;
-	DBMW_UNLOCK(dw);
+	dbmw_io_unlock(dw);
 
 	return english_strerror(error);
 }
@@ -1152,7 +1198,7 @@ dbmw_count(dbmw_t *dw)
 
 		/* Keep unresolved keys for retry on I/O error. */
 		if (!retry && ctx.n != 0)
-			dbmw_set_ioerr_locked(dw, error);
+			dbmw_set_ioerr(dw, error);
 		if (!retry && !error)
 			delta = dbmw_count_reconcile(&ctx, delta, publish);
 
@@ -1324,6 +1370,7 @@ dbmw_thread_safe(dbmw_t *dw)
 		mt->mb = pmsg_new(PMSG_P_DATA, NULL, dw->value_data_size + 1);
 	rwlock_init(&mt->cache_lock);
 	mutex_init(&mt->lock);
+	spinlock_init(&mt->io_lck);
 
 	dbmap_thread_safe(dw->dm);
 }
@@ -1727,7 +1774,7 @@ dbmw_write_back_commit(dbmw_t *dw, const void *key, struct cached *value,
 		dbmap_remove(dw->dm, key) : dbmap_insert(dw->dm, key, *dval);
 	saved_errno = errno;
 	error = dbmap_get_ioerr(dw->dm);
-	dbmw_set_ioerr_locked(dw, error);
+	dbmw_set_ioerr(dw, error);
 	if (ioerr != NULL)
 		*ioerr = error;
 
@@ -4777,6 +4824,9 @@ dbmw_threaded_destroy_null(const dbmw_t *dw, struct dbmw_threaded **dmt_ptr)
 		pmsg_free_null(&dmt->mb);
 		rwlock_destroy(&dmt->cache_lock);
 		mutex_destroy(&dmt->lock);
+
+		spinlock(&dmt->io_lck);
+		spinlock_destroy(&dmt->io_lck);
 
 		if (dmt->errors != NULL)
 			WFREE_ARRAY_NULL(dmt->errors, THREAD_MAX);
