@@ -79,6 +79,7 @@
 
 #define DHT_DBKEY_LOW		1024U
 #define DHT_DELETE_BATCH	256U	/**< Bound main-thread completion work */
+#define DHT_DELETE_SLICE	16U		/**< Max records per cache lock */
 
 enum dht_storage_state {
 	DHT_STORAGE_STARTING,			/**< Opening or recovering the store */
@@ -88,6 +89,12 @@ enum dht_storage_state {
 };
 
 enum dht_storage_magic { DHT_STORAGE_MAGIC = 0x0c04e102 };
+
+enum dht_retirement_target {
+	DHT_RETIRE_K = 1U << 0,
+	DHT_RETIRE_V = 1U << 1,
+	DHT_RETIRE_R = 1U << 2
+};
 
 /**
  * A detached value (V/R) or reclaimed key (K), awaiting deletion.
@@ -100,6 +107,8 @@ struct dht_retirement {
 	struct dht_retirement *next;
 	bool is_key;			/**< KUID instead of DB key */
 	bool deleted;			/**< No further deletion required */
+	bool skipped;			/**< KUID has been published again */
+	unsigned failed;		/**< Databases requiring a retry */
 	union {
 		uint64 dbkey;
 		kuid_t kuid;
@@ -440,73 +449,239 @@ dht_storage_job(void *arg)
 }
 
 /**
- * Delete a retired record and confirm its logical absence from DBMW.
- *
- * DBMW deletion returns no status.  An uncached deletion may fail, so
- * check the result before we forget the retired ID.  A cached deletion
- * will be flushed to disk by the normal DBMW synchronization.
+ * Target at most half the effective DBMW cache for a round of deletions.
+ * Keep using the actual capacity, including for a one-entry cache.
  */
-static bool
-dht_storage_delete_record(dbmw_t *dw, const void *key)
+static size_t
+dht_storage_delete_limit(const dbmw_t *dw)
 {
+	return MAX((size_t) 1, dbmw_cache_size(dw) / 2);
+}
+
+/**
+ * Bound the amount of work done per cache lock, independently of the
+ * configured cache size.
+ */
+static size_t
+dht_storage_cache_slice(const dbmw_t *dw)
+{
+	return MIN(dht_storage_delete_limit(dw), (size_t) DHT_DELETE_SLICE);
+}
+
+/**
+ * Admit a slice of deletions without DBMAP access or dirty eviction.
+ *
+ * For K, the HIKSET lock protects the membership check and the cache
+ * mutation together.  A new publication inserts its keyinfo before
+ * writing K.  If it wins the index lock, skip the retirement; otherwise
+ * its subsequent DBMW write supersedes the pending deletion.
+ *
+ * Lock order: index, then K.  With V/R we only need the one DBMW lock.
+ * A busy key is left for the next maintenance pass.  On cache pressure
+ * stop before consuming the current item, so it can be tried again
+ * after flushing, with a fresh membership check in the K case.
+ *
+ * @return the number of items consumed (including skips and busy keys).
+ */
+static size_t
+dht_storage_delete_admit(dht_storage_t *ds, dbmw_t *dw,
+	enum dht_retirement_target target, struct dht_retirement * const *items,
+	size_t count, size_t *admitted)
+{
+	bool keys = DHT_RETIRE_K == target;
+	size_t i;
+
+	if (keys)
+		hikset_lock(ds->index);
 	dbmw_lock(dw);
-	dbmw_delete(dw, key);
+
+	for (i = 0; i < count; i++) {
+		struct dht_retirement *v = items[i];
+		const void *key;
+
+		if (keys) {
+			if (hikset_contains(ds->index, &v->u.kuid)) {
+				v->skipped = TRUE;
+				continue;
+			}
+			key = &v->u.kuid;
+		} else {
+			key = &v->u.dbkey;
+		}
+
+		if (dbmw_delete_deferred(dw, key)) {
+			(*admitted)++;
+		} else if (EAGAIN == errno) {
+			break;		/* No clean cache slot available */
+		} else {
+			g_assert(EBUSY == errno);
+			v->failed |= target;
+		}
+	}
+
 	dbmw_unlock(dw);
+	if (keys)
+		hikset_unlock(ds->index);
 
-	return !dbmw_exists(dw, key) && 0 == errno;
+	return i;
 }
 
 /**
- * Delete a reclaimed KUID only if it is still absent from the key index.
+ * Keep the selected retirements for another maintenance pass.
+ * Republished keys need no further deletion, whatever the flush result.
+ */
+static void
+dht_storage_delete_failed(struct dht_retirement * const *items,
+	size_t count, enum dht_retirement_target target)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (!items[i]->skipped)
+			items[i]->failed |= target;
+	}
+}
+
+/**
+ * Flush admitted deletions with neither the HIKSET nor the DBMW locked.
  *
- * The main thread inserts new keyinfo before writing its K record.  Hold
- * the index lock until the deletion is done, so that a new publication
- * can neither be missed by the lookup nor have its K record deleted.
- *
- * Lock order: index, then K.  Never acquire the index with a DBMW locked.
- *
- * @return TRUE if no further deletion is needed (including republishing).
+ * Only flush deletions unless cache pressure requires flushing ordinary
+ * dirty entries as well.  DBMAP synchronization is left to the periodic
+ * sync job.  If the cache flush fails, or dirty eviction lost an update
+ * in the meantime, conservatively retain this round for retry.  A loss
+ * may actually relate to a different record; it cannot be attributed
+ * to a particular retirement.
  */
 static bool
-dht_storage_delete_key(dht_storage_t *ds, const kuid_t *id, bool *skipped)
+dht_storage_delete_flush(dbmw_t *dw, enum dht_retirement_target target,
+	struct dht_retirement * const *items, size_t count, uint64 lost, bool all)
 {
-	bool deleted;
+	ssize_t n;
+	int flags = DBMW_SYNC_CACHE;
 
-	hikset_lock(ds->index);
-	*skipped = hikset_contains(ds->index, id);
-	deleted = *skipped || dht_storage_delete_record(ds->keys, id);
-	hikset_unlock(ds->index);
+	if (!all)
+		flags |= DBMW_DELETED_ONLY;
 
-	if (GNET_PROPERTY(dht_storage_debug) > 3)
-		g_debug("DHT storage deletion of key %s: %s", kuid_to_hex_string(id),
-			*skipped ? "published again" : deleted ? "gone" : "failed");
+	n = dbmw_sync_sliced(dw, flags, dht_storage_cache_slice(dw));
 
-	return deleted;
+	if (-1 == n) {
+		s_warning("DHT storage could not flush DBMW \"%s\": %m",
+			dbmw_name(dw));
+	} else if (GNET_PROPERTY(dht_storage_debug) > 2) {
+		g_debug("DHT storage flushed %zu entr%s in DBMW \"%s\" (%s)",
+			(size_t) n, plural_y(n), dbmw_name(dw),
+			all ? "cache pressure" : "deletions only");
+	}
+
+	if (lost != dbmw_lost_writes(dw)) {
+		s_warning("DHT storage lost writes whilst deleting from DBMW \"%s\"",
+			dbmw_name(dw));
+		n = -1;
+	}
+
+	if (-1 == n) {
+		dht_storage_delete_failed(items, count, target);
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 /**
- * Delete one detached value.  Its DB key cannot be reused, so there is
- * no need to consult the key index.  Never lock V and R together.
+ * Process a cache-sized round of retirements using short admission locks.
+ *
+ * If admission runs out of clean slots, release all locks and flush
+ * the cache before retrying the blocked item.  Give up on that round
+ * if a retry makes no progress, or the flush itself fails: a persistent
+ * I/O error or user lock must not keep the worker spinning.
  */
-static bool
-dht_storage_delete_value(dht_storage_t *ds, uint64 dbkey)
+static void
+dht_storage_delete_round(dht_storage_t *ds, dbmw_t *dw,
+	enum dht_retirement_target target, struct dht_retirement * const *items,
+	size_t count)
 {
-	bool raw, value;
+	size_t i = 0, first = 0, admitted = 0;
+	size_t slice = dht_storage_cache_slice(dw);
+	uint64 lost = dbmw_lost_writes(dw);
+	bool retried = FALSE;
 
-	raw = dht_storage_delete_record(ds->values.raw, &dbkey);
-	value = dht_storage_delete_record(ds->values.value, &dbkey);
+	while (i < count) {
+		size_t n = MIN(slice, count - i);
+		size_t done = dht_storage_delete_admit(ds, dw, target,
+			&items[i], n, &admitted);
 
-	if (GNET_PROPERTY(dht_storage_debug) > 4)
-		g_debug("DHT storage deletion of DB key %s: R=%s, V=%s",
-			uint64_to_string(dbkey),
-			raw ? "gone" : "failed", value ? "gone" : "failed");
+		i += done;
 
-	return raw && value;
+		if (done == n) {
+			retried = FALSE;
+			if (i < count)
+				thread_yield();
+			continue;
+		}
+
+		if (GNET_PROPERTY(dht_storage_debug) > 3)
+			g_debug("DHT storage DBMW \"%s\" cache pressure (%zu of %zu)",
+				dbmw_name(dw), i, count);
+
+		/*
+		 * A full cache flush is needed if live dirty values are
+		 * occupying the slots needed for admission.
+		 */
+		if (
+			(retried && 0 == done) ||
+			!dht_storage_delete_flush(dw, target,
+				&items[first], i - first, lost, TRUE)
+		) {
+			dht_storage_delete_failed(&items[i], count - i, target);
+			return;
+		}
+
+		first = i;
+		admitted = 0;
+		lost = dbmw_lost_writes(dw);
+		retried = TRUE;
+	}
+
+	if (admitted != 0)
+		dht_storage_delete_flush(dw, target,
+			&items[first], count - first, lost, FALSE);
 }
 
 /**
- * Delete a batch of retired values and keys.  A republished KUID is not
- * a failure: its new K record supersedes the one we intended to remove.
+ * Retire the records belonging to one database, in rounds of at most
+ * half its cache capacity.  The job-size limit also bounds the local
+ * pointer array (and applies when draining a longer list at close).
+ * Selecting the relevant items does not require either lock.
+ */
+static void
+dht_storage_delete_database(dht_storage_t *ds, dbmw_t *dw,
+	enum dht_retirement_target target, struct dht_retirement *list)
+{
+	struct dht_retirement *items[DHT_DELETE_BATCH];
+	size_t limit = MIN(N_ITEMS(items), dht_storage_delete_limit(dw));
+	size_t count = 0;
+	struct dht_retirement *v;
+	bool keys = DHT_RETIRE_K == target;
+
+	for (v = list; v != NULL; v = v->next) {
+		if (keys != v->is_key)
+			continue;
+
+		items[count++] = v;
+		if (count == limit) {
+			dht_storage_delete_round(ds, dw, target, items, count);
+			count = 0;
+		}
+	}
+
+	if (count != 0)
+		dht_storage_delete_round(ds, dw, target, items, count);
+}
+
+/**
+ * Delete a batch of retired values and keys.  Process each database
+ * separately: no DBMW locks are nested, and K never holds its HIKSET
+ * lock during disk access.  Both V and R must succeed for a value.
  */
 static void
 dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
@@ -515,22 +690,38 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 	size_t values = 0, keys = 0, skipped = 0, failed = 0;
 
 	for (v = list; v != NULL; v = v->next) {
-		if (v->is_key) {
-			bool republished;
+		v->failed = 0;
+		v->skipped = FALSE;
+	}
 
-			v->deleted = dht_storage_delete_key(ds, &v->u.kuid, &republished);
-			if (republished)
-				skipped++;
-			else if (v->deleted)
-				keys++;
-		} else {
-			v->deleted = dht_storage_delete_value(ds, v->u.dbkey);
-			if (v->deleted)
-				values++;
-		}
+	dht_storage_delete_database(ds, ds->values.raw, DHT_RETIRE_R, list);
+	dht_storage_delete_database(ds, ds->values.value, DHT_RETIRE_V, list);
+	dht_storage_delete_database(ds, ds->keys, DHT_RETIRE_K, list);
+
+	for (v = list; v != NULL; v = v->next) {
+		v->deleted = 0 == v->failed;
 
 		if (!v->deleted)
 			failed++;
+		else if (v->skipped)
+			skipped++;
+		else if (v->is_key)
+			keys++;
+		else
+			values++;
+
+		if (v->is_key) {
+			if (GNET_PROPERTY(dht_storage_debug) > 3)
+				g_debug("DHT storage deletion of key %s: %s",
+					kuid_to_hex_string(&v->u.kuid),
+					v->skipped ? "published again" :
+					v->deleted ? "gone" : "retry");
+		} else if (GNET_PROPERTY(dht_storage_debug) > 4) {
+			g_debug("DHT storage deletion of DB key %s: R=%s, V=%s",
+				uint64_to_string(v->u.dbkey),
+				v->failed & DHT_RETIRE_R ? "retry" : "gone",
+				v->failed & DHT_RETIRE_V ? "retry" : "gone");
+		}
 	}
 
 	if (failed)
@@ -1244,9 +1435,9 @@ dht_storage_sync_job(void *arg)
 
 	if (kd != NULL) {
 		g_assert(vs.value != NULL && vs.raw != NULL);
-		dbstore_sync_flush(kd);
-		dbstore_sync_flush(vs.value);
-		dbstore_sync_flush(vs.raw);
+		dbstore_sync_flush_sliced(kd, dht_storage_cache_slice(kd));
+		dbstore_sync_flush_sliced(vs.value, dht_storage_cache_slice(vs.value));
+		dbstore_sync_flush_sliced(vs.raw, dht_storage_cache_slice(vs.raw));
 	}
 
 	return NULL;

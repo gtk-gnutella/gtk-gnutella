@@ -344,14 +344,11 @@ dbstore_sync(dbmw_t *dw)
 }
 
 /**
- * Synchronize a DBMW database, flushing its local cache.
+ * Report the outcome of a local cache flush.
  */
-void
-dbstore_flush(dbmw_t *dw)
+static void
+dbstore_flush_report(dbmw_t *dw, ssize_t n)
 {
-	ssize_t n;
-
-	n = dbmw_sync(dw, DBMW_SYNC_CACHE);
 	if (-1 == n) {
 		g_warning("DBSTORE could not flush cache for DBMW \"%s\": %m",
 			dbmw_name(dw));
@@ -362,6 +359,15 @@ dbstore_flush(dbmw_t *dw)
 }
 
 /**
+ * Synchronize a DBMW database, flushing its local cache.
+ */
+void
+dbstore_flush(dbmw_t *dw)
+{
+	dbstore_flush_report(dw, dbmw_sync(dw, DBMW_SYNC_CACHE));
+}
+
+/**
  * Fully synchronize DBMW database: flush local cache, then the SDBM layer.
  */
 void
@@ -369,6 +375,17 @@ dbstore_sync_flush(dbmw_t *dw)
 {
 	dbstore_flush(dw);		/* Flush cached dirty values... */
 	dbstore_sync(dw);		/* ...then sync database layer */
+}
+
+/**
+ * Synchronize both caches, releasing the DBMW cache lock after considering
+ * at most slice keys.  The underlying DBMAP sync is unchanged.
+ */
+void
+dbstore_sync_flush_sliced(dbmw_t *dw, size_t slice)
+{
+	dbstore_flush_report(dw, dbmw_sync_sliced(dw, DBMW_SYNC_CACHE, slice));
+	dbstore_sync(dw);
 }
 
 /**

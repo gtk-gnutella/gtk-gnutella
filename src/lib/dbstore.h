@@ -87,6 +87,7 @@ dbmw_t *dbstore_open_strict(const char *name, const char *dir, const char *base,
 void dbstore_sync(dbmw_t *dw);
 void dbstore_flush(dbmw_t *dw);
 void dbstore_sync_flush(dbmw_t *dw);
+void dbstore_sync_flush_sliced(dbmw_t *dw, size_t slice);
 void dbstore_close(dbmw_t *dw, const char *dir, const char *base);
 void dbstore_delete(dbmw_t *dw);
 void dbstore_compact(dbmw_t *dw);
