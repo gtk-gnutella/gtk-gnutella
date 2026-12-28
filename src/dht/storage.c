@@ -201,7 +201,7 @@ dht_storage_log_state(const dht_storage_t *ds,
 
 	if (GNET_PROPERTY(dht_storage_debug)) {
 		g_debug("DHT storage state: %s (session=%p)",
-			dht_storage_state_to_string(state), (const void *) ds);
+			dht_storage_state_to_string(state), ds);
 	}
 }
 
@@ -377,7 +377,7 @@ dht_storage_start(dht_storage_t *ds)
 	if (NULL == kd) {
 		dht_storage_log_state(ds, DHT_STORAGE_OPENED);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage closed during startup (session=%p)", (void *) ds);
+		g_debug("DHT storage closed during startup (session=%p)", ds);
 	}
 
 discard:
@@ -726,7 +726,7 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 
 	if (failed)
 		s_warning("DHT storage could not process %zu retirement%s "
-			"(session=%p)", PLURAL(failed), (void *) ds);
+			"(session=%p)", PLURAL(failed), ds);
 
 	if (
 		GNET_PROPERTY(dht_storage_debug) > 1 ||
@@ -734,7 +734,7 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 	) {
 		g_debug("DHT storage deleted %zu retired value%s and %zu key%s, "
 			"%zu republished, %zu failed (session=%p)",
-			PLURAL(values), PLURAL(keys), skipped, failed, (void *) ds);
+			PLURAL(values), PLURAL(keys), skipped, failed, ds);
 	}
 }
 
@@ -770,8 +770,8 @@ dht_storage_delete_pending(dht_storage_t *ds)
 		return;
 
 	if (GNET_PROPERTY(dht_storage_debug))
-		g_debug("DHT storage processing pending deletions at close (session=%p)",
-			(void *) ds);
+		g_debug("DHT storage processing pending deletions at close "
+			"(session=%p)", ds);
 
 	dht_storage_delete_batch(ds, ds->deletes);
 
@@ -873,7 +873,7 @@ dht_storage_unref(dht_storage_t *ds)
 		spinunlock(&dht_st_lck);
 
 		if (owner && GNET_PROPERTY(dht_storage_debug))
-			g_debug("DHT storage session %p released", (void *) ds);
+			g_debug("DHT storage session %p released", ds);
 
 		HFREE_NULL(ds->dir);
 		HFREE_NULL(ds->path);
@@ -910,7 +910,7 @@ dht_storage_close_job(void *arg)
 	g_assert(DHT_STORAGE_CLOSED == ds->state);
 
 	if (GNET_PROPERTY(dht_storage_debug))
-		g_debug("DHT storage closing asynchronously (session=%p)", (void *) ds);
+		g_debug("DHT storage closing asynchronously (session=%p)", ds);
 
 	dht_storage_dispose(ds);
 	return NULL;
@@ -1021,7 +1021,8 @@ dht_storage_scan_discard(dht_storage_t *ds, bgtask_t *bt)
  * scheduler shutdown.  No live database or keyinfo is accessed here.
  */
 static void
-dht_storage_scan_task_done(bgtask_t *bt, void *arg, bgstatus_t status, void *unused)
+dht_storage_scan_task_done(bgtask_t *bt, void *arg,
+	bgstatus_t status, void *unused)
 {
 	(void) status;
 	(void) unused;
@@ -1068,7 +1069,8 @@ dht_storage_scan_done(void *unused, void *arg)
 
 		g_assert(dht_st == ds);
 		bt = bg_task_create_stopped(NULL, "DHT expiration reclamation",
-			&step, 1, ds, dht_storage_scan_task_free, dht_storage_scan_task_done, NULL);
+			&step, 1, ds, dht_storage_scan_task_free,
+			dht_storage_scan_task_done, NULL);
 
 		if (bt != NULL) {
 			spinlock(&dht_st_lck);
@@ -1138,8 +1140,7 @@ dht_storage_scan_schedule(void)
 		values_scan_free(scan);
 		dht_storage_unref(ds);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage expiration scan queued (session=%p)",
-			(void *) ds);
+		g_debug("DHT storage expiration scan queued (session=%p)", ds);
 	}
 }
 
@@ -1177,7 +1178,7 @@ dht_storage_compact(const dbmw_t *dw)
 		dht_storage_unref(ds);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
 		g_debug("DHT storage compaction queued for \"%s\" (session=%p)",
-			dbmw_name(dw), (void *) ds);
+			dbmw_name(dw), ds);
 	}
 }
 
@@ -1292,11 +1293,10 @@ dht_storage_delete_submit(dht_storage_t *ds)
 		tail->next = ds->deletes;
 		ds->deletes = ds->deleting;
 		ds->deleting = NULL;
-		s_warning("DHT storage deletion job refused (session=%p)", (void *) ds);
+		s_warning("DHT storage deletion job refused (session=%p)", ds);
 		dht_storage_unref(ds);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 2) {
-		g_debug("DHT storage deletion batch of %u queued (session=%p)",
-			n, (void *) ds);
+		g_debug("DHT storage deletion batch of %u queued (session=%p)", n, ds);
 	}
 }
 
@@ -1477,7 +1477,7 @@ dht_storage_sync(void)
 	) {
 		dht_storage_unref(ds);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage synchronization queued (session=%p)", (void *) ds);
+		g_debug("DHT storage synchronization queued (session=%p)", ds);
 	}
 }
 
@@ -1745,7 +1745,7 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 				ds, dht_storage_done, ds)
 		) {
 			/* Only the last reference can safely close the databases. */
-			s_warning("DHT storage close job refused (session=%p)", (void *) ds);
+			s_warning("DHT storage close job refused (session=%p)", ds);
 			dht_storage_unref(ds);
 		}
 	}
