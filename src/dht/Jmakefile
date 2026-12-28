@@ -40,6 +40,7 @@ SRC = \
 	routing.c \
 	rpc.c \
 	stable.c \
+	stats.c \
 	storage.c \
 	superblock.c \
 	tcache.c \

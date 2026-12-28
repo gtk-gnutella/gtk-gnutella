@@ -65,6 +65,7 @@
 #include "values.h"
 #include "acct.h"
 #include "keys.h"
+#include "stats.h"
 #include "storage.h"
 #include "kmsg.h"
 #include "knode.h"
@@ -198,6 +199,7 @@ struct values_scan {
 	dbmw_t *dw;				/**< DBMW reference for the worker */
 	struct values_scan_candidates *ids;	/**< Candidate IDs */
 	size_t count;			/**< Candidates recorded */
+	size_t visited;			/**< Loose iteration callbacks */
 	size_t offset;			/**< Candidates processed in main thread */
 	size_t reclaimed;		/**< Values actually reclaimed */
 	time_t now;				/**< Expiration scan cutoff */
@@ -1168,6 +1170,12 @@ values_reclaim_dbkey(uint64 dbkey, time_t now, bool scanned)
 	return TRUE;
 }
 
+struct values_reclaim_context {
+	time_t now;
+	size_t checked;
+	size_t reclaimed;
+};
+
 /**
  * Hash table iterator callback to reclaim an expired DB key.
  * Always discard the candidate, as before: if an I/O failure prevented
@@ -1177,9 +1185,11 @@ static bool
 reclaim_dbkey(const void *key, void *u_data)
 {
 	const uint64 *dbatom = key;
-	const time_t *now = u_data;
+	struct values_reclaim_context *ctx = u_data;
 
-	values_reclaim_dbkey(*dbatom, *now, FALSE);
+	ctx->checked++;
+	if (values_reclaim_dbkey(*dbatom, ctx->now, FALSE))
+		ctx->reclaimed++;
 	atom_uint64_free(dbatom);
 	return TRUE;
 }
@@ -1190,9 +1200,13 @@ reclaim_dbkey(const void *key, void *u_data)
 void
 values_reclaim_expired(void)
 {
-	time_t now = tm_time();
+	struct values_reclaim_context ctx;
 
-	hset_foreach_remove(expired, reclaim_dbkey, &now);
+	ZERO(&ctx);
+	ctx.now = tm_time();
+	hset_foreach_remove(expired, reclaim_dbkey, &ctx);
+	DHT_STATS_ADD(recorded_candidates_checked, ctx.checked);
+	DHT_STATS_ADD(recorded_values_reclaimed, ctx.reclaimed);
 }
 
 /**
@@ -1238,6 +1252,7 @@ values_scan_expired(void *key, void *value, size_t len, void *arg)
 	const uint64 *dbkey = key;
 
 	values_scan_check(scan);
+	scan->visited++;
 
 	if (
 		len != sizeof *vd ||
@@ -1271,9 +1286,18 @@ values_scan_run(struct values_scan *scan, bool active)
 	g_assert(scan->dw != NULL);
 
 	if (active) {
+		tm_t begin;
+
 		scan->ids = halloc(sizeof *scan->ids);
 		scan->now = tm_time();
+		DHT_STATS_INC(scan_runs);
+		tm_current_time(&begin);
 		dbmw_loose_foreach(scan->dw, FALSE, values_scan_expired, scan);
+		DHT_STATS_ADD(scan_time_us, dht_stats_elapsed_us(&begin));
+		DHT_STATS_ADD(scan_values_visited, scan->visited);
+		DHT_STATS_ADD(scan_candidates, scan->count);
+		if (scan->full)
+			DHT_STATS_INC(scan_truncated);
 
 		if (
 			GNET_PROPERTY(dht_storage_debug) > 1 ||
@@ -1305,6 +1329,7 @@ bool
 values_scan_reclaim(struct values_scan *scan, int ticks, int *used)
 {
 	int i;
+	size_t reclaimed;
 	time_t now = tm_time();
 
 	values_scan_check(scan);
@@ -1313,10 +1338,15 @@ values_scan_reclaim(struct values_scan *scan, int ticks, int *used)
 	g_assert(ticks > 0);
 	g_assert(used != NULL);
 
+	reclaimed = scan->reclaimed;
+
 	for (i = 0; i < ticks && scan->offset < scan->count; i++) {
 		if (values_reclaim_dbkey(scan->ids->dbkeys[scan->offset++], now, TRUE))
 			scan->reclaimed++;
 	}
+
+	DHT_STATS_ADD(scan_candidates_checked, i);
+	DHT_STATS_ADD(scan_values_reclaimed, scan->reclaimed - reclaimed);
 
 	*used = i;
 	if (scan->offset != scan->count)
@@ -2480,6 +2510,7 @@ values_recovery_retain(struct values_recovery *vr,
 struct values_purge_context {
 	dbmw_t *dw;
 	const hset_t *keep;
+	size_t removed;
 	bool ok;
 };
 
@@ -2496,6 +2527,8 @@ values_recovery_purge_key(void *key, void *arg)
 		dbmw_delete(ctx->dw, key);
 		dbmw_unlock(ctx->dw);
 		ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
+		if (ctx->ok)
+			ctx->removed++;
 	}
 }
 
@@ -2505,7 +2538,7 @@ values_recovery_purge_key(void *key, void *arg)
  * deletions and verify that no write was lost and the count matches.
  */
 static bool
-values_recovery_purge(struct values_recovery *vr, dbmw_t *dw)
+values_recovery_purge(struct values_recovery *vr, dbmw_t *dw, size_t *removed)
 {
 	struct values_purge_context ctx;
 	pslist_t *list;
@@ -2516,16 +2549,23 @@ values_recovery_purge(struct values_recovery *vr, dbmw_t *dw)
 
 	ctx.dw = dw;
 	ctx.keep = vr->dbkeys;
+	ctx.removed = 0;
 	ctx.ok = TRUE;
 	pslist_foreach(list, values_recovery_purge_key, &ctx);
 	dbmw_free_all_keys(dw, list);
 
-	return
+	if (
 		ctx.ok &&
 		dbmw_sync(dw, DBMW_SYNC_CACHE | DBMW_SYNC_MAP) >= 0 &&
 		0 == dbmw_get_ioerr(dw) &&
 		0 == dbmw_dirty_count(dw) && 0 == dbmw_lost_writes(dw) &&
-		vr->count == dbmw_count(dw) && 0 == dbmw_get_ioerr(dw);
+		vr->count == dbmw_count(dw) && 0 == dbmw_get_ioerr(dw)
+	) {
+		*removed = ctx.removed;
+		return TRUE;
+	}
+
+	return FALSE;
 }
 
 /**
@@ -2549,13 +2589,19 @@ bool
 values_recovery_finish(struct values_recovery *vr,
 	const struct values_storage *vs)
 {
+	size_t removed;
+
 	values_recovery_check(vr);
 
-	if (
-		!values_recovery_purge(vr, vs->raw) ||
-		!values_recovery_purge(vr, vs->value)
-	)
+	if (!values_recovery_purge(vr, vs->raw, &removed))
 		return FALSE;
+
+	DHT_STATS_ADD(recovery_raw_purged, removed);
+
+	if (!values_recovery_purge(vr, vs->value, &removed))
+		return FALSE;
+
+	DHT_STATS_ADD(recovery_values_purged, removed);
 
 	values_recovery_free_ids(vr);
 	return TRUE;

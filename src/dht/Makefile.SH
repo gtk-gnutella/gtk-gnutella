@@ -51,9 +51,9 @@ SED = $sed
 # Automatically generated parameters -- do not edit
 
 USRINC = $usrinc
-GLIB_CFLAGS =  $glibcflags
 SOURCES =   \$(SRC)
 OBJECTS =   \$(OBJ)
+GLIB_CFLAGS =  $glibcflags
 
 ########################################################################
 # New suffixes and associated building rules -- edit with care
@@ -93,6 +93,7 @@ SRC = \
 	routing.c \
 	rpc.c \
 	stable.c \
+	stats.c \
 	storage.c \
 	superblock.c \
 	tcache.c \
@@ -113,6 +114,7 @@ OBJ = \
 	routing.o \
 	rpc.o \
 	stable.o \
+	stats.o \
 	storage.o \
 	superblock.o \
 	tcache.o \

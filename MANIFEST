@@ -516,6 +516,8 @@ src/dht/rpc.c
 src/dht/rpc.h
 src/dht/stable.c
 src/dht/stable.h
+src/dht/stats.c
+src/dht/stats.h
 src/dht/storage.c
 src/dht/storage.h
 src/dht/superblock.c
@@ -1151,6 +1153,7 @@ src/shell/cmd.h
 src/shell/cmd.inc
 src/shell/command.c
 src/shell/date.c
+src/shell/dht.c
 src/shell/download.c
 src/shell/downloads.c
 src/shell/echo.c

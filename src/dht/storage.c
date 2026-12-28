@@ -47,6 +47,7 @@
 #include "storage.h"
 #include "keys.h"
 #include "routing.h"
+#include "stats.h"
 #include "superblock.h"
 #include "values.h"
 
@@ -73,6 +74,7 @@
 #include "lib/spinlock.h"
 #include "lib/stringify.h"
 #include "lib/thread.h"
+#include "lib/tm.h"
 #include "lib/walloc.h"
 
 #include "lib/override.h"		/* Must be the last header included */
@@ -145,6 +147,7 @@ struct dht_storage {
 	uint64 next;					/**< Next DB key to allocate */
 	uint64 high;					/**< Synchronized exclusive limit */
 	unsigned slot;					/**< Slot holding high */
+	tm_t opened;					/**< Time of startup publication */
 	unsigned refs;					/**< Reference count */
 	dbmw_t *keys;					/**< Original K database reference */
 	hikset_t *index;				/**< Adopted key index, shared with main */
@@ -264,6 +267,29 @@ dht_storage_starting(const dht_storage_t *ds)
 }
 
 /**
+ * Extend a durable DB key reservation and account for its outcome.
+ * This is used both at startup and for later replenishment.
+ */
+static bool
+dht_storage_reserve(const char *path, uint64 *high, unsigned *slot)
+{
+	bool ok;
+	int saved_errno;
+	tm_t begin;
+
+	DHT_STATS_INC(dbkey_reserve_attempts);
+	tm_current_time(&begin);
+	ok = dht_superblock_reserve(path, high, slot);
+	saved_errno = errno;
+	DHT_STATS_ADD(dbkey_reserve_time_us, dht_stats_elapsed_us(&begin));
+	if (!ok)
+		DHT_STATS_INC(dbkey_reserve_failed);
+	errno = saved_errno;
+
+	return ok;
+}
+
+/**
  * Open and reconcile the persistent store in the background, reserving
  * an initial range.
  *
@@ -281,14 +307,21 @@ dht_storage_start(dht_storage_t *ds)
 	dbmw_t *kd;
 	uint64 start, high;
 	unsigned slot;
+	tm_t begin, phase, opened;
+	bool ok;
 
 	dht_storage_check(ds);
+	DHT_STATS_INC(startup_attempts);
+	tm_current_time(&begin);
 
 	status = dht_superblock_read(ds->path, &high, &slot);
-	if (DHT_SB_ERROR == status)
+	if (DHT_SB_ERROR == status) {
+		DHT_STATS_INC(superblock_read_errors);
 		goto failed;
+	}
 
 	if (DHT_SB_INVALID == status) {
+		DHT_STATS_INC(superblock_invalid);
 		s_warning("DHT superblock missing or invalid: "
 			"discarding persisted storage");
 
@@ -305,6 +338,7 @@ dht_storage_start(dht_storage_t *ds)
 			goto failed;
 		if (!dht_superblock_sync_dir(ds->dir))
 			goto failed;
+		DHT_STATS_INC(superblock_created);
 	} else {
 		/*
 		 * A previous attempt may have created the file but not yet
@@ -325,15 +359,16 @@ dht_storage_start(dht_storage_t *ds)
 			 * three databases.
 			 */
 
-			if (!dht_superblock_reserve(ds->path, &high, &slot))
+			if (!dht_storage_reserve(ds->path, &high, &slot))
 				goto failed;
 
+			DHT_STATS_INC(superblock_repaired);
 			s_warning("DHT superblock repaired slot=%u, high=%s: "
 				"skipping one reservation", slot, uint64_to_gstring(high));
 		}
 
 		start = high;
-		if (!dht_superblock_reserve(ds->path, &high, &slot)) {
+		if (!dht_storage_reserve(ds->path, &high, &slot)) {
 			s_warning("DHT cannot reserve DB keys: %m");
 			/* Existing values can still be restored and updated. */
 		}
@@ -341,26 +376,33 @@ dht_storage_start(dht_storage_t *ds)
 
 	ZERO(&vs);
 	recovery = NULL;
+	DHT_STATS_INC(startup_db_opens);
+	tm_current_time(&phase);
 	kd = keys_storage_open(ds->dir, ds->incore);
 	values_storage_open(&vs, ds->dir, ds->incore);
+	DHT_STATS_ADD(startup_db_open_us, dht_stats_elapsed_us(&phase));
 
 	if (NULL == kd || NULL == vs.value || NULL == vs.raw)
 		goto recovery_failed;
 
-	if (
-		1 != start &&
-		!keys_recovery_run(ds, &ds->our_kuid, kd, &vs,
-			start, &recovery)
-	)
-		goto recovery_failed;
+	if (1 != start) {
+		DHT_STATS_INC(startup_reconciliations);
+		tm_current_time(&phase);
+		ok = keys_recovery_run(ds, &ds->our_kuid, kd, &vs, start, &recovery);
+		DHT_STATS_ADD(startup_reconcile_us, dht_stats_elapsed_us(&phase));
+		if (!ok)
+			goto recovery_failed;
+	}
 
 	/*
 	 * Publish the private databases, index, accounting and range together.
 	 * Do not touch the objects again after the handoff.
 	 */
 
+	tm_current_time(&opened);
 	spinlock(&dht_st_lck);
 	if (DHT_STORAGE_STARTING == ds->state) {
+		ds->opened = opened;
 		ds->keys = kd;
 		ds->values = vs;
 		ds->recovery = recovery;
@@ -375,24 +417,34 @@ dht_storage_start(dht_storage_t *ds)
 	spinunlock(&dht_st_lck);
 
 	if (NULL == kd) {
+		DHT_STATS_INC(startup_opened);
 		dht_storage_log_state(ds, DHT_STORAGE_OPENED);
-	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage closed during startup (session=%p)", ds);
+	} else {
+		DHT_STATS_INC(startup_cancelled);
+		if (GNET_PROPERTY(dht_storage_debug) > 1)
+			g_debug("DHT storage closed during startup (session=%p)", ds);
 	}
 
 discard:
 	keys_recovery_free(&recovery);
 	dbmw_unref(&kd);
 	values_storage_discard(&vs);
+	DHT_STATS_ADD(startup_worker_us, dht_stats_elapsed_us(&begin));
 	return;
 
 recovery_failed:
-	if (dht_storage_starting(ds))
+	if (dht_storage_starting(ds)) {
+		DHT_STATS_INC(startup_failed);
 		s_warning("DHT cannot reconcile persisted storage, will retry");
+	} else {
+		DHT_STATS_INC(startup_cancelled);
+	}
 	goto discard;
 
 failed:
 	s_warning("DHT cannot initialize superblock at \"%s\": %m", ds->path);
+	DHT_STATS_INC(startup_failed);
+	DHT_STATS_ADD(startup_worker_us, dht_stats_elapsed_us(&begin));
 }
 
 /**
@@ -424,7 +476,7 @@ dht_storage_job(void *arg)
 	if (DHT_STORAGE_STARTING == state) {
 		dht_storage_start(ds);
 	} else if (DHT_STORAGE_ACTIVE == state) {
-		if (dht_superblock_reserve(ds->path, &high, &slot)) {
+		if (dht_storage_reserve(ds->path, &high, &slot)) {
 			spinlock(&dht_st_lck);
 			if (DHT_STORAGE_ACTIVE == ds->state) {
 				ds->high = high;
@@ -489,7 +541,7 @@ dht_storage_delete_admit(dht_storage_t *ds, dbmw_t *dw,
 	size_t count, size_t *admitted)
 {
 	bool keys = DHT_RETIRE_K == target;
-	size_t i;
+	size_t i, busy = 0;
 
 	if (keys)
 		hikset_lock(ds->index);
@@ -516,12 +568,15 @@ dht_storage_delete_admit(dht_storage_t *ds, dbmw_t *dw,
 		} else {
 			g_assert(EBUSY == errno);
 			v->failed |= target;
+			busy++;
 		}
 	}
 
 	dbmw_unlock(dw);
 	if (keys)
 		hikset_unlock(ds->index);
+
+	DHT_STATS_ADD(retirement_busy_entries, busy);
 
 	return i;
 }
@@ -580,6 +635,7 @@ dht_storage_delete_flush(dbmw_t *dw, enum dht_retirement_target target,
 	}
 
 	if (-1 == n) {
+		DHT_STATS_INC(retirement_flush_failed);
 		dht_storage_delete_failed(items, count, target);
 		return FALSE;
 	}
@@ -619,6 +675,7 @@ dht_storage_delete_round(dht_storage_t *ds, dbmw_t *dw,
 			continue;
 		}
 
+		DHT_STATS_INC(retirement_cache_pressure);
 		if (GNET_PROPERTY(dht_storage_debug) > 3)
 			g_debug("DHT storage DBMW \"%s\" cache pressure (%zu of %zu)",
 				dbmw_name(dw), i, count);
@@ -688,6 +745,10 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 {
 	struct dht_retirement *v;
 	size_t values = 0, keys = 0, skipped = 0, failed = 0;
+	tm_t begin;
+
+	DHT_STATS_INC(retirement_batches);
+	tm_current_time(&begin);
 
 	for (v = list; v != NULL; v = v->next) {
 		v->failed = 0;
@@ -723,6 +784,12 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 				v->failed & DHT_RETIRE_V ? "retry" : "gone");
 		}
 	}
+
+	DHT_STATS_ADD(retirement_values_deleted, values);
+	DHT_STATS_ADD(retirement_keys_deleted, keys);
+	DHT_STATS_ADD(retirement_keys_republished, skipped);
+	DHT_STATS_ADD(retirement_failed_attempts, failed);
+	DHT_STATS_ADD(retirement_time_us, dht_stats_elapsed_us(&begin));
 
 	if (failed)
 		s_warning("DHT storage could not process %zu retirement%s "
@@ -891,6 +958,7 @@ dht_storage_unref(dht_storage_t *ds)
 		HFREE_NULL(ds->path);
 		ds->magic = 0;
 		WFREE(ds);
+		DHT_STATS_INC(sessions_released);
 	}
 }
 
@@ -924,6 +992,7 @@ dht_storage_close_job(void *arg)
 	if (GNET_PROPERTY(dht_storage_debug))
 		g_debug("DHT storage closing asynchronously (session=%p)", ds);
 
+	DHT_STATS_INC(close_jobs_run);
 	dht_storage_dispose(ds);
 	return NULL;
 }
@@ -1001,6 +1070,9 @@ dht_storage_scan_step(bgtask_t *bt, void *arg, int ticks)
 
 	g_assert(dht_st == ds);
 	done = values_scan_reclaim(scan, ticks, &used);
+	DHT_STATS_INC(scan_reclaim_slices);
+	if (done)
+		DHT_STATS_INC(scan_reclaim_completed);
 	bg_task_ticks_used(bt, used);
 	return done ? BGR_DONE : BGR_MORE;
 }
@@ -1129,8 +1201,10 @@ dht_storage_scan_schedule(void)
 	busy = ds->scan != NULL;
 	spinunlock(&dht_st_lck);
 
-	if (busy)
+	if (busy) {
+		DHT_STATS_INC(scan_busy);
 		return;
+	}
 
 	scan = values_scan_create();
 
@@ -1149,11 +1223,26 @@ dht_storage_scan_schedule(void)
 		ds->scan = NULL;
 		ds->scan_running = FALSE;
 		spinunlock(&dht_st_lck);
+		DHT_STATS_INC(scan_refused);
 		values_scan_free(scan);
 		dht_storage_unref(ds);
-	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage expiration scan queued (session=%p)", ds);
+	} else {
+		DHT_STATS_INC(scan_queued);
+		if (GNET_PROPERTY(dht_storage_debug) > 1) {
+			g_debug("DHT storage expiration scan queued (session=%p)", ds);
+		}
 	}
+}
+
+/**
+ * Count the completion notification, regardless of the rebuild result.
+ * DBSTORE does not return the result through its notification.
+ */
+static void
+dht_storage_compact_done(void *unused, void *arg)
+{
+	DHT_STATS_INC(compaction_completed);
+	dht_storage_done(unused, arg);
 }
 
 /**
@@ -1186,11 +1275,15 @@ dht_storage_compact(const dbmw_t *dw)
 	if (!active)
 		return;
 
-	if (!dbstore_compact_background_full(dw, dht_storage_done, ds)) {
+	if (!dbstore_compact_background_full(dw, dht_storage_compact_done, ds)) {
+		DHT_STATS_INC(compaction_not_queued);
 		dht_storage_unref(ds);
-	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage compaction queued for \"%s\" (session=%p)",
-			dbmw_name(dw), ds);
+	} else {
+		DHT_STATS_INC(compaction_queued);
+		if (GNET_PROPERTY(dht_storage_debug) > 1) {
+			g_debug("DHT storage compaction queued for \"%s\" (session=%p)",
+				dbmw_name(dw), ds);
+		}
 	}
 }
 
@@ -1305,6 +1398,7 @@ dht_storage_delete_submit(dht_storage_t *ds)
 		tail->next = ds->deletes;
 		ds->deletes = ds->deleting;
 		ds->deleting = NULL;
+		DHT_STATS_INC(retirement_job_refused);
 		s_warning("DHT storage deletion job refused (session=%p)", ds);
 		dht_storage_unref(ds);
 	} else if (GNET_PROPERTY(dht_storage_debug) > 2) {
@@ -1367,6 +1461,7 @@ dht_storage_retire_value(uint64 dbkey)
 	WALLOC0(v);
 	v->u.dbkey = dbkey;
 	dht_storage_retire(ds, v);
+	DHT_STATS_INC(retired_values);
 
 	if (GNET_PROPERTY(dht_storage_debug) > 4)
 		g_debug("DHT storage retired DB key %s", uint64_to_string(dbkey));
@@ -1393,6 +1488,7 @@ dht_storage_retire_key(const kuid_t *id)
 	v->is_key = TRUE;
 	v->u.kuid = *id;		/* Struct copy */
 	dht_storage_retire(ds, v);
+	DHT_STATS_INC(retired_keys);
 }
 
 /**
@@ -1446,10 +1542,15 @@ dht_storage_sync_job(void *arg)
 	spinunlock(&dht_st_lck);
 
 	if (kd != NULL) {
+		tm_t begin;
+
 		g_assert(vs.value != NULL && vs.raw != NULL);
+		DHT_STATS_INC(sync_runs);
+		tm_current_time(&begin);
 		dbstore_sync_flush_sliced(kd, dht_storage_cache_slice(kd));
 		dbstore_sync_flush_sliced(vs.value, dht_storage_cache_slice(vs.value));
 		dbstore_sync_flush_sliced(vs.raw, dht_storage_cache_slice(vs.raw));
+		DHT_STATS_ADD(sync_time_us, dht_stats_elapsed_us(&begin));
 	}
 
 	return NULL;
@@ -1487,9 +1588,13 @@ dht_storage_sync(void)
 		!jq_insert_full(dbstore_job_queue(), dht_storage_sync_job,
 			ds, dht_storage_done, ds)
 	) {
+		DHT_STATS_INC(sync_refused);
 		dht_storage_unref(ds);
-	} else if (GNET_PROPERTY(dht_storage_debug) > 1) {
-		g_debug("DHT storage synchronization queued (session=%p)", ds);
+	} else {
+		DHT_STATS_INC(sync_queued);
+		if (GNET_PROPERTY(dht_storage_debug) > 1) {
+			g_debug("DHT storage synchronization queued (session=%p)", ds);
+		}
 	}
 }
 
@@ -1537,8 +1642,10 @@ dht_storage_schedule(dht_storage_t *ds)
 	if (
 		need &&
 		!jq_insert_full(jq_main(), dht_storage_job, ds, dht_storage_done, ds)
-	)
+	) {
+		DHT_STATS_INC(dbkey_job_refused);
 		dht_storage_unref(ds);
+	}
 }
 
 /**
@@ -1564,6 +1671,11 @@ dht_storage_allocate_dbkey(void)
 		key = ds->next++;
 	refill = ds->high - ds->next <= DHT_DBKEY_LOW;
 	spinunlock(&dht_st_lck);
+
+	if (key != 0)
+		DHT_STATS_INC(dbkeys_allocated);
+	else
+		DHT_STATS_INC(dbkey_allocation_failed);
 
 	if (refill)
 		dht_storage_schedule(ds);
@@ -1613,6 +1725,8 @@ dht_storage_periodic(void *unused)
 		/* First transition to the DHT_STORAGE_ACTIVE state */
 		dbmw_t *value = vs.value, *raw = vs.raw;
 
+		DHT_STATS_ADD(startup_adopt_delay_us,
+			dht_stats_elapsed_us(&ds->opened));
 		dht_storage_log_state(ds, DHT_STORAGE_ACTIVE);
 		keys_storage_adopt(kd);
 		values_storage_adopt(&vs);
@@ -1629,6 +1743,9 @@ dht_storage_periodic(void *unused)
 		}
 		ds->index = keys_storage_index();
 		dht_st_active = TRUE;
+		DHT_STATS_INC(startup_adopted);
+		DHT_STATS_ADD(recovery_keys_retained, keys_storage_count());
+		DHT_STATS_ADD(recovery_values_retained, values_count());
 
 		if (1 != start && !crash_was_restarted()) {
 			dht_storage_compact(raw);
@@ -1680,6 +1797,7 @@ dht_storage_init(void)
 	ds->our_kuid = *get_our_kuid();
 	ds->state = DHT_STORAGE_STARTING;
 	dht_st = ds;
+	DHT_STATS_INC(sessions_started);
 
 	dht_storage_log_state(ds, DHT_STORAGE_STARTING);
 
@@ -1738,6 +1856,7 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 
 	spinunlock(&dht_st_lck);
 
+	DHT_STATS_INC(sessions_closed);
 	dht_storage_log_state(ds, DHT_STORAGE_CLOSED);
 
 	dht_st = NULL;
@@ -1756,6 +1875,7 @@ dht_storage_close(dbmw_t **kd, struct values_storage *vs)
 			!jq_insert_full(dbstore_job_queue(), dht_storage_close_job,
 				ds, dht_storage_done, ds)
 		) {
+			DHT_STATS_INC(close_job_refused);
 			/* Only the last reference can safely close the databases. */
 			s_warning("DHT storage close job refused (session=%p)", ds);
 			dht_storage_unref(ds);

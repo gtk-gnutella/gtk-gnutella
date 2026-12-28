@@ -83,6 +83,7 @@ all:: .FORCE_DEPEND
 SRC = \
 	command.c \
 	date.c \
+	dht.c \
 	download.c \
 	downloads.c \
 	echo.c \
@@ -118,6 +119,7 @@ SRC = \
 OBJ = \
 	command.o \
 	date.o \
+	dht.o \
 	download.o \
 	downloads.o \
 	echo.o \

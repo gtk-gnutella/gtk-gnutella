@@ -12,6 +12,7 @@
 
 SHELL_CMD(command,		FALSE)
 SHELL_CMD(date,			FALSE)
+SHELL_GRAMMAR_CMD(dht,		TRUE)
 SHELL_CMD(download,		FALSE)
 SHELL_CMD(downloads,	FALSE)
 SHELL_CMD(echo,			FALSE)

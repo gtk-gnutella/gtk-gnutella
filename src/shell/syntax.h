@@ -124,6 +124,17 @@ typedef struct shell_command_def {
 		_WHERE_, __LINE__ }
 
 /**
+ * A final token leaf accepting its own options.
+ *
+ * @param n		the name of the leaf token
+ * @param opts	a static shell_option_desc_t array, one entry per option
+ * @param fn	the callback to invoke to process the full command
+ */
+#define SHELL_LEAF_OPTS(n, opts, fn) \
+	{ (n), SHELL_SYNTAX_KEYWORD, NULL, 0, (opts), N_ITEMS(opts), (fn), NULL, \
+		_WHERE_, __LINE__ }
+
+/**
  * A final token leaf, along with its legacy invocation callback matching
  * the signature of shell_cmd_handler_t.
  *

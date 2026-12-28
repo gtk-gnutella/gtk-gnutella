@@ -74,6 +74,7 @@
 #include "knode.h"
 #include "publish.h"
 #include "routing.h"
+#include "stats.h"
 #include "storage.h"
 #include "values.h"
 
@@ -1575,6 +1576,9 @@ struct keys_recovery_context {
 	uint64 dbkey_limit;
 	time_t now;
 	bool ok;
+	size_t removed;		/**< K deletions accepted by DBMW */
+	size_t expired;		/**< Associations expired according to K */
+	size_t dropped;		/**< Other rejected associations */
 };
 
 /**
@@ -1633,19 +1637,25 @@ keys_recovery_key(void *key, void *arg)
 		enum values_recovery_status status;
 		time_t expire;
 
-		if (
-			0 == dbkey || dbkey >= ctx->dbkey_limit ||
-			delta_time(ctx->now, old.expire[i]) >= 0
-		)
+		if (0 == dbkey || dbkey >= ctx->dbkey_limit) {
+			ctx->dropped++;
 			continue;
+		}
+
+		if (delta_time(ctx->now, old.expire[i]) >= 0) {
+			ctx->expired++;
+			continue;
+		}
 
 		/* Creator IDs must be unique and sorted within a key. */
 
 		if (
 			kd.values != 0 &&
 			kuid_cmp(&kd.creators[kd.values - 1], &old.creators[i]) >= 0
-		)
+		) {
+			ctx->dropped++;
 			continue;
+		}
 
 		status = values_recovery_retain(ctx->recovery->values, ctx->vs,
 			id, &old.creators[i], dbkey, ctx->now, &expire);
@@ -1655,8 +1665,10 @@ keys_recovery_key(void *key, void *arg)
 			return;
 		}
 
-		if (DHT_RECOVERY_DROP == status)
+		if (DHT_RECOVERY_DROP == status) {
+			ctx->dropped++;
 			continue;
+		}
 
 		if (expire != old.expire[i]) {
 			g_warning("DHT KEYS expiration mismatch for key %s, DB key %s",
@@ -1693,6 +1705,8 @@ remove:
 	dbmw_delete(ctx->dw, id);
 	ctx->ok = 0 == dbmw_get_ioerr(ctx->dw);
 	dbmw_unlock(ctx->dw);
+	if (ctx->ok)
+		ctx->removed++;
 }
 
 /**
@@ -1730,6 +1744,7 @@ keys_recovery_run(const dht_storage_t *storage, const kuid_t *our_kuid,
 	ctx.dbkey_limit = limit;
 	ctx.now = tm_time();
 	ctx.ok = TRUE;
+	ctx.removed = ctx.expired = ctx.dropped = 0;
 
 	if (GNET_PROPERTY(dht_storage_debug) > 1)
 		g_debug("DHT storage reconciling persisted keys and values");
@@ -1740,6 +1755,10 @@ keys_recovery_run(const dht_storage_t *storage, const kuid_t *our_kuid,
 
 	pslist_foreach(list, keys_recovery_key, &ctx);
 	dbmw_free_all_keys(dw, list);
+
+	DHT_STATS_ADD(recovery_key_removals, ctx.removed);
+	DHT_STATS_ADD(recovery_associations_expired, ctx.expired);
+	DHT_STATS_ADD(recovery_associations_dropped, ctx.dropped);
 
 	if (
 		!ctx.ok || !dht_storage_starting(storage) ||

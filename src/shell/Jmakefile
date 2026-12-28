@@ -30,6 +30,7 @@
 SRC = \
 	command.c \
 	date.c \
+	dht.c \
 	download.c \
 	downloads.c \
 	echo.c \
