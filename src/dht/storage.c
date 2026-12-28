@@ -732,9 +732,21 @@ dht_storage_delete_batch(dht_storage_t *ds, struct dht_retirement *list)
 		GNET_PROPERTY(dht_storage_debug) > 1 ||
 		(GNET_PROPERTY(dht_storage_debug) && values + keys >= 64)
 	) {
-		g_debug("DHT storage deleted %zu retired value%s and %zu key%s, "
-			"%zu republished, %zu failed (session=%p)",
-			PLURAL(values), PLURAL(keys), skipped, failed, ds);
+		/*
+		 * Emit a failed deletions only when there are actual failures
+		 *
+		 * This helps setups where the logfilter is used to color messages
+		 * in red when the word "failed" appears.
+		 */
+		if (failed != 0) {
+			g_debug("DHT storage deleted %zu retired value%s and %zu key%s, "
+				"%zu republished, %zu failed (session=%p)",
+				PLURAL(values), PLURAL(keys), skipped, failed, ds);
+		} else {
+			g_debug("DHT storage deleted %zu retired value%s and %zu key%s, "
+				"%zu republished (session=%p)",
+				PLURAL(values), PLURAL(keys), skipped, ds);
+		}
 	}
 }
 
