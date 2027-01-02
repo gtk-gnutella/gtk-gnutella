@@ -94,6 +94,7 @@
 #define T_MXIE  FOURCC_NATIVE('M','X','I','E')
 #define T_NAPS	FOURCC_NATIVE('N','A','P','S')
 #define T_NGET  FOURCC_NATIVE('N','G','E','T')
+#define T_NIUM  FOURCC_NATIVE('N','I','U','M')
 #define T_NOOG  FOURCC_NATIVE('N','O','O','G')
 #define T_NOVA  FOURCC_NATIVE('N','O','V','A')
 #define T_OCFG	FOURCC_NATIVE('O','C','F','G')
